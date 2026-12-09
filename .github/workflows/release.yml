@@ -29,6 +29,10 @@ jobs:
           - os: macos-latest
             artifact: gemlatch-macos-aarch64
             binary: target/release/gemlatch
+          - os: macos-latest
+            artifact: gemlatch-macos-x86_64
+            binary: target/x86_64-apple-darwin/release/gemlatch
+            target: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v4
 
@@ -41,6 +45,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y musl-tools
           rustup target add x86_64-unknown-linux-musl
+
+      - name: Install macOS Intel target (macOS x86_64 only)
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: rustup target add x86_64-apple-darwin
 
       - name: Cache cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
@@ -63,6 +71,16 @@ jobs:
             exit 1
           fi
           echo "statically linked"
+
+      - name: Verify the macOS x86_64 binary is Intel
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: |
+          file "${{ matrix.binary }}"
+          if ! file "${{ matrix.binary }}" | grep -q "x86_64"; then
+            echo "::error::binary is not x86_64"
+            exit 1
+          fi
+          echo "x86_64 confirmed"
 
       - name: Rename binary for release
         shell: bash
@@ -137,7 +155,19 @@ jobs:
           cp README.md README.zh-CN.md LICENSE "build/${MAC_DIR}/"
           ( cd build && tar -czf "../out/${MAC_DIR}.tar.gz" "${MAC_DIR}" )
 
-          # ---- Checksums for the three archives ----
+          # ---- macOS Intel (unpack-and-run) ----
+          MAC_X64_DIR="gemlatch-${TAG}-macos-x86_64"
+          mkdir -p "build/${MAC_X64_DIR}/examples" "build/${MAC_X64_DIR}/docs"
+          cp dist/gemlatch-macos-x86_64 "build/${MAC_X64_DIR}/gemlatch"
+          chmod +x "build/${MAC_X64_DIR}/gemlatch"
+          cp allowlist.toml "build/${MAC_X64_DIR}/allowlist.toml"
+          cp -r examples/. "build/${MAC_X64_DIR}/examples/"
+          chmod +x "build/${MAC_X64_DIR}/examples/dispatch-delegate.sh"
+          cp docs/*.md "build/${MAC_X64_DIR}/docs/"
+          cp README.md README.zh-CN.md LICENSE "build/${MAC_X64_DIR}/"
+          ( cd build && tar -czf "../out/${MAC_X64_DIR}.tar.gz" "${MAC_X64_DIR}" )
+
+          # ---- Checksums for the four archives ----
           ( cd out && sha256sum *.zip *.tar.gz > SHA256SUMS.txt )
 
           echo "===== Release contents ====="
