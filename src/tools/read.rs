@@ -93,7 +93,7 @@ impl AgentTools {
         }
         let (tree, mut hits) = self.redactor.redact_counted(TextKind::Source, &tree);
         let tree = truncate_utf8(&tree, 20 * 1024, "\n[tree folded; narrow subpath]");
-        let git_target = if self.sandbox.is_unrestricted() {
+        let git_target = if self.sandbox.is_unrestricted() || self.sandbox.is_in_write_root(path) {
             if path.is_dir() {
                 path
             } else {

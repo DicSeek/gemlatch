@@ -10,6 +10,8 @@ pub enum SandboxError {
     InvalidRoot,
     #[error("invalid read root: {0}")]
     InvalidReadRoot(String),
+    #[error("invalid write root: {0}")]
+    InvalidWriteRoot(String),
     #[error("path must not contain a parent traversal segment: {0}")]
     ParentTraversal(PathBuf),
     #[error("path is empty")]
@@ -51,6 +53,7 @@ pub struct SandboxPath {
     unrestricted: bool,
     protected_paths: Vec<PathBuf>,
     read_roots: Vec<ReadRoot>,
+    write_roots: Vec<PathBuf>,
     allow_broad_read_root: bool,
 }
 
@@ -71,6 +74,7 @@ impl SandboxPath {
             unrestricted: false,
             protected_paths: Vec::new(),
             read_roots: Vec::new(),
+            write_roots: Vec::new(),
             allow_broad_read_root: false,
         })
     }
@@ -191,12 +195,99 @@ impl SandboxPath {
         Ok(self)
     }
 
+    pub fn with_write_roots(
+        mut self,
+        roots: impl IntoIterator<Item = PathBuf>,
+    ) -> Result<Self, SandboxError> {
+        let roots: Vec<PathBuf> = roots.into_iter().collect();
+        if roots.is_empty() {
+            self.write_roots.clear();
+            return Ok(self);
+        }
+
+        let mut resolved_roots = Vec::with_capacity(roots.len());
+        let home_dirs = canonical_home_dirs();
+
+        for path in roots {
+            if path.as_os_str().is_empty() {
+                return Err(SandboxError::InvalidWriteRoot(
+                    "write root path cannot be empty".into(),
+                ));
+            }
+            let canonical_root = fs::canonicalize(&path).map_err(|error| {
+                SandboxError::InvalidWriteRoot(format!(
+                    "write root ({}) could not be resolved: {error}",
+                    path.display()
+                ))
+            })?;
+            if !canonical_root.is_dir() {
+                return Err(SandboxError::InvalidWriteRoot(format!(
+                    "write root ({}) must be a directory",
+                    strip_verbatim_prefix(&canonical_root).display()
+                )));
+            }
+
+            let stripped = strip_verbatim_prefix(&canonical_root);
+            if canonical_root.parent().is_none() || stripped.parent().is_none() {
+                return Err(SandboxError::InvalidWriteRoot(
+                    "write root cannot be a filesystem/drive/UNC root".into(),
+                ));
+            }
+            for home in &home_dirs {
+                if path_covers(&canonical_root, home) {
+                    return Err(SandboxError::InvalidWriteRoot(
+                        "write root cannot be the user home directory or an ancestor of it".into(),
+                    ));
+                }
+            }
+
+            for protected in &self.protected_paths {
+                if path_covers(&canonical_root, protected)
+                    || path_covers(protected, &canonical_root)
+                {
+                    return Err(SandboxError::InvalidWriteRoot(format!(
+                        "write root cannot cover or reside inside protected gateway path {}",
+                        strip_verbatim_prefix(protected).display()
+                    )));
+                }
+            }
+
+            if !resolved_roots.contains(&canonical_root) {
+                resolved_roots.push(canonical_root);
+            }
+        }
+
+        self.write_roots = resolved_roots;
+        Ok(self)
+    }
+
     pub fn is_unrestricted(&self) -> bool {
         self.unrestricted
     }
 
     pub fn read_roots(&self) -> &[ReadRoot] {
         &self.read_roots
+    }
+
+    pub fn write_roots(&self) -> &[PathBuf] {
+        &self.write_roots
+    }
+
+    /// The configured extra write root that contains `resolved`, if any.
+    pub fn write_root_for(&self, resolved: &Path) -> Option<&Path> {
+        let stripped = strip_verbatim_prefix(resolved);
+        self.write_roots
+            .iter()
+            .filter(|write_root| {
+                resolved.starts_with(write_root)
+                    || stripped.starts_with(strip_verbatim_prefix(write_root))
+            })
+            .max_by_key(|write_root| write_root.components().count())
+            .map(PathBuf::as_path)
+    }
+
+    pub fn is_in_write_root(&self, resolved: &Path) -> bool {
+        self.write_root_for(resolved).is_some()
     }
 
     pub fn protected_paths(&self) -> &[PathBuf] {
@@ -277,7 +368,7 @@ impl SandboxPath {
         let candidate = self.candidate(path)?;
         let canonical_root = fs::canonicalize(&self.root)?;
         let canonical_candidate = fs::canonicalize(&candidate)?;
-        self.ensure_inside(&canonical_root, &canonical_candidate)?;
+        self.ensure_inside_any_write_root(&canonical_root, &canonical_candidate)?;
         self.ensure_not_in_read_mount(&canonical_candidate)?;
         self.ensure_not_protected(&canonical_candidate)?;
         Ok(canonical_candidate)
@@ -363,6 +454,14 @@ impl SandboxPath {
             });
         }
 
+        if self.is_in_write_root(&canonical_candidate) {
+            return Ok(ReadablePath {
+                display_path: self.display_path(&canonical_candidate),
+                path: canonical_candidate,
+                in_extra_read_root: false,
+            });
+        }
+
         for read_root in &self.read_roots {
             if self
                 .ensure_inside(&read_root.root, &canonical_candidate)
@@ -423,10 +522,10 @@ impl SandboxPath {
         let candidate = self.candidate(path)?;
         let canonical_root = fs::canonicalize(&self.root)?;
 
-        // Existing targets (including symlinks) must resolve within the root.
+        // Existing targets (including symlinks) must resolve within the root or an extra write root.
         if fs::symlink_metadata(&candidate).is_ok() {
             let canonical_candidate = fs::canonicalize(&candidate)?;
-            self.ensure_inside(&canonical_root, &canonical_candidate)?;
+            self.ensure_inside_any_write_root(&canonical_root, &canonical_candidate)?;
             self.ensure_not_in_read_mount(&canonical_candidate)?;
             self.ensure_not_protected(&canonical_candidate)?;
             return Ok(canonical_candidate);
@@ -453,7 +552,7 @@ impl SandboxPath {
         // Canonicalizing the nearest existing entry detects both ordinary and
         // dangling symlink escapes before missing path components are appended.
         let canonical_ancestor = fs::canonicalize(ancestor)?;
-        self.ensure_inside(&canonical_root, &canonical_ancestor)?;
+        self.ensure_inside_any_write_root(&canonical_root, &canonical_ancestor)?;
         let mut resolved = canonical_ancestor;
         for segment in missing_segments.iter().rev() {
             resolved.push(segment);
@@ -501,6 +600,22 @@ impl SandboxPath {
         } else {
             self.root.join(path)
         })
+    }
+
+    fn ensure_inside_any_write_root(
+        &self,
+        canonical_root: &Path,
+        candidate: &Path,
+    ) -> Result<(), SandboxError> {
+        if self.ensure_inside(canonical_root, candidate).is_ok() {
+            return Ok(());
+        }
+        for write_root in &self.write_roots {
+            if self.ensure_inside(write_root, candidate).is_ok() {
+                return Ok(());
+            }
+        }
+        Err(SandboxError::OutsideRoot(candidate.to_path_buf()))
     }
 
     fn ensure_inside(&self, canonical_root: &Path, candidate: &Path) -> Result<(), SandboxError> {

@@ -61,6 +61,9 @@ struct AllowlistConfig {
     /// Optional extra read-only directories for `read_image` (array or `[extra_read_roots]` table).
     #[serde(default, deserialize_with = "deserialize_extra_read_roots")]
     extra_read_roots: Vec<ReadRootSpec>,
+    /// Optional extra writable root directories allowed alongside `--root`.
+    #[serde(default)]
+    extra_write_roots: Vec<PathBuf>,
     /// Secret redaction of tool output and local ledgers. On by default.
     #[serde(default)]
     redaction: RedactionConfig,
@@ -156,6 +159,7 @@ pub struct AllowlistExecutor {
     allow_unrestricted_fs: bool,
     allow_read_image: bool,
     extra_read_roots: Vec<ReadRootSpec>,
+    extra_write_roots: Vec<PathBuf>,
     redaction: RedactionConfig,
     redactor: std::sync::Arc<Redactor>,
     write_fence: WriteFence,
@@ -231,6 +235,11 @@ impl AllowlistExecutor {
         let unrestricted = cli_unrestricted || config.allow_unrestricted_fs;
         if !unrestricted {
             Self::ensure_outside_root(root.as_ref(), config_path.as_ref())?;
+            for extra_root in &config.extra_write_roots {
+                if extra_root.exists() {
+                    Self::ensure_outside_root(extra_root, config_path.as_ref())?;
+                }
+            }
         }
         if config.max_timeout_ms == 0 || config.max_response_bytes == 0 || config.presets.is_empty()
         {
@@ -287,6 +296,7 @@ impl AllowlistExecutor {
             allow_unrestricted_fs: config.allow_unrestricted_fs,
             allow_read_image: config.allow_read_image,
             extra_read_roots: config.extra_read_roots,
+            extra_write_roots: config.extra_write_roots,
             redaction,
             redactor: std::sync::Arc::new(redactor),
             write_fence,
@@ -340,6 +350,11 @@ impl AllowlistExecutor {
     /// Extra read-only root specs configured in allowlist.toml.
     pub fn extra_read_roots(&self) -> &[ReadRootSpec] {
         &self.extra_read_roots
+    }
+
+    /// Extra writable root directories configured in allowlist.toml.
+    pub fn extra_write_roots(&self) -> &[PathBuf] {
+        &self.extra_write_roots
     }
 
     pub fn validate(&self, preset: &str, args: &[String]) -> Result<(), ExecError> {
