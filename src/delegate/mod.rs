@@ -172,6 +172,8 @@ pub struct DelegateOptions {
     pub ui_mode: Option<String>,
     pub web_model_candidates: Vec<String>,
     pub continue_chat: bool,
+    #[serde(default)]
+    pub session_name: Option<String>,
     pub force: bool,
     pub timeout_sec: u64,
     pub approval_timeout_sec: u64,

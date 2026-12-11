@@ -2,8 +2,8 @@ use serde_json::Value;
 use tempfile::tempdir;
 
 use super::session::{
-    DelegateSession, is_fresh_gemini_app_url, load_session, maybe_update_session_chat_url,
-    save_session,
+    DelegateSession, gemini_chat_id, is_fresh_gemini_app_url, load_session,
+    maybe_update_session_chat_url, save_session, validate_session_name,
 };
 use super::*;
 use crate::task_bus::TaskStatus;
@@ -63,13 +63,14 @@ fn session_chat_url_updates_only_for_specific_urls_without_regression() {
         web_model: Some("Hydrogen".into()),
         updated_at: "t0".into(),
     };
-    save_session(dir.path(), &session).unwrap();
+    save_session(dir.path(), None, &session).unwrap();
     let mut last_saved = String::new();
 
     // Bare /app never overwrites.
     maybe_update_session_chat_url(
         true,
         Some(dir.path()),
+        None,
         &mut session,
         &mut last_saved,
         "https://gemini.google.com/app?hl=en",
@@ -82,36 +83,122 @@ fn session_chat_url_updates_only_for_specific_urls_without_regression() {
     maybe_update_session_chat_url(
         true,
         Some(dir.path()),
+        None,
         &mut session,
         &mut last_saved,
         specific,
     );
     assert_eq!(session.chat_url, specific);
     assert_eq!(last_saved, specific);
-    let reloaded = load_session(dir.path()).unwrap();
+    let reloaded = load_session(dir.path(), None).unwrap();
     assert_eq!(reloaded.chat_url, specific);
 
     // Subsequent bare /app never regresses saved specific URL.
     maybe_update_session_chat_url(
         true,
         Some(dir.path()),
+        None,
         &mut session,
         &mut last_saved,
         "https://gemini.google.com/app",
     );
     assert_eq!(session.chat_url, specific);
-    assert_eq!(load_session(dir.path()).unwrap().chat_url, specific);
+    assert_eq!(load_session(dir.path(), None).unwrap().chat_url, specific);
 
     // persist_session = false updates in-memory only, never overwrites disk.
     let other = "https://gemini.google.com/app/1111111111111111";
     maybe_update_session_chat_url(
         false,
         Some(dir.path()),
+        None,
         &mut session,
         &mut last_saved,
         other,
     );
-    assert_eq!(load_session(dir.path()).unwrap().chat_url, specific);
+    assert_eq!(load_session(dir.path(), None).unwrap().chat_url, specific);
+}
+
+#[test]
+fn validate_session_name_rejects_traversal_and_invalid_chars() {
+    assert_eq!(validate_session_name("alpha").unwrap(), "alpha");
+    assert_eq!(
+        validate_session_name("  math-world_1.2  ").unwrap(),
+        "math-world_1.2"
+    );
+    for bad in [
+        "",
+        "   ",
+        ".",
+        "..",
+        ".hidden",
+        "../escape",
+        "a/b",
+        "a\\b",
+        "two words",
+        &"x".repeat(65),
+    ] {
+        assert!(validate_session_name(bad).is_err(), "should reject: {bad}");
+    }
+}
+
+#[test]
+fn named_sessions_are_isolated_from_default_and_each_other() {
+    let dir = tempdir().unwrap();
+    let make = |tab: &str, url: &str| DelegateSession {
+        target_id: tab.into(),
+        chat_url: url.into(),
+        mentioned_app: Some("gemlatch".into()),
+        ui_mode: None,
+        web_model: Some("Carbon High".into()),
+        updated_at: "t0".into(),
+    };
+    let default_sess = make("TAB_DEF", "https://gemini.google.com/app/default111");
+    let alpha_sess = make("TAB_A", "https://gemini.google.com/app/alpha222?hl=en");
+    let beta_sess = make("TAB_B", "https://gemini.google.com/u/1/app/beta333");
+
+    save_session(dir.path(), None, &default_sess).unwrap();
+    save_session(dir.path(), Some("alpha"), &alpha_sess).unwrap();
+    save_session(dir.path(), Some("beta"), &beta_sess).unwrap();
+
+    assert!(
+        dir.path()
+            .join(".mcp-trash/delegate-session.json")
+            .is_file()
+    );
+    assert!(
+        dir.path()
+            .join(".mcp-trash/delegate-sessions/alpha.json")
+            .is_file()
+    );
+    assert!(
+        dir.path()
+            .join(".mcp-trash/delegate-sessions/beta.json")
+            .is_file()
+    );
+
+    assert_eq!(
+        load_session(dir.path(), None).unwrap().chat_url,
+        default_sess.chat_url
+    );
+    assert_eq!(
+        load_session(dir.path(), Some("alpha")).unwrap().chat_url,
+        alpha_sess.chat_url
+    );
+    assert_eq!(
+        load_session(dir.path(), Some("beta")).unwrap().chat_url,
+        beta_sess.chat_url
+    );
+    assert!(load_session(dir.path(), Some("missing")).is_none());
+
+    assert_eq!(
+        gemini_chat_id("https://gemini.google.com/app/alpha222?hl=en"),
+        Some("alpha222")
+    );
+    assert_eq!(
+        gemini_chat_id("https://gemini.google.com/u/1/app/beta333#frag"),
+        Some("beta333")
+    );
+    assert_eq!(gemini_chat_id("https://gemini.google.com/app?hl=en"), None);
 }
 
 #[test]

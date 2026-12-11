@@ -272,6 +272,7 @@ async fn main() {
                 ui_mode,
                 web_model_candidates,
                 continue_chat: args.continue_chat,
+                session_name: args.session_name,
                 force: args.force,
                 timeout_sec: args.timeout_sec,
                 approval_timeout_sec: args.approval_timeout_sec,

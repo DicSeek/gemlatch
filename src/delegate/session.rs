@@ -16,6 +16,30 @@ use crate::task_bus::{McpHeartbeat, TaskRecord, TaskStatus};
 use super::{DelegateError, DelegateErrorKind, GEMINI_APP_URL};
 
 const SESSION_REL_PATH: &str = ".mcp-trash/delegate-session.json";
+const SESSIONS_DIR_REL_PATH: &str = ".mcp-trash/delegate-sessions";
+const MAX_SESSION_NAME_LEN: usize = 64;
+
+pub(crate) fn validate_session_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--session name must not be empty".into());
+    }
+    if trimmed.len() > MAX_SESSION_NAME_LEN {
+        return Err(format!(
+            "--session name exceeds {MAX_SESSION_NAME_LEN} characters: '{trimmed}'"
+        ));
+    }
+    if trimmed.starts_with('.')
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(format!(
+            "invalid --session name '{trimmed}': use 1..={MAX_SESSION_NAME_LEN} ASCII letters, digits, '-', '_', or '.' (not starting with '.')"
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct WebSessionMeta {
@@ -136,14 +160,14 @@ pub(super) fn classify_dom_error(err: DomError) -> DelegateError {
     DelegateError::new(kind, err.to_string())
 }
 
-pub fn is_specific_gemini_chat_url(url: &str) -> bool {
+pub fn gemini_chat_id(url: &str) -> Option<&str> {
     let trimmed = url.trim();
     let rest = trimmed
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))
         .unwrap_or("");
     if rest.is_empty() {
-        return false;
+        return None;
     }
     let (authority, path_and_query) = match rest.find(['/', '?', '#']) {
         Some(idx) => (&rest[..idx], &rest[idx..]),
@@ -151,17 +175,25 @@ pub fn is_specific_gemini_chat_url(url: &str) -> bool {
     };
     let host = authority.split(':').next().unwrap_or("");
     if !host.eq_ignore_ascii_case("gemini.google.com") {
-        return false;
+        return None;
     }
     let path = path_and_query.split(['?', '#']).next().unwrap_or("");
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     match segments.as_slice() {
-        ["app", id] => !id.is_empty(),
-        ["u", user_idx, "app", id] => {
-            !user_idx.is_empty() && user_idx.bytes().all(|b| b.is_ascii_digit()) && !id.is_empty()
+        ["app", id] if !id.is_empty() => Some(*id),
+        ["u", user_idx, "app", id]
+            if !user_idx.is_empty()
+                && user_idx.bytes().all(|b| b.is_ascii_digit())
+                && !id.is_empty() =>
+        {
+            Some(*id)
         }
-        _ => false,
+        _ => None,
     }
+}
+
+pub fn is_specific_gemini_chat_url(url: &str) -> bool {
+    gemini_chat_id(url).is_some()
 }
 
 pub fn is_fresh_gemini_app_url(url: &str) -> bool {
@@ -195,6 +227,7 @@ pub fn is_fresh_gemini_app_url(url: &str) -> bool {
 pub(super) fn maybe_update_session_chat_url(
     persist_session: bool,
     workspace_root: Option<&Path>,
+    session_name: Option<&str>,
     session: &mut DelegateSession,
     last_saved_url: &mut String,
     candidate_url: &str,
@@ -205,7 +238,7 @@ pub(super) fn maybe_update_session_chat_url(
     session.chat_url = candidate_url.to_owned();
     session.updated_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
     if persist_session && let Some(root) = workspace_root {
-        let _ = save_session(root, session);
+        let _ = save_session(root, session_name, session);
     }
     *last_saved_url = candidate_url.to_owned();
 }
@@ -215,6 +248,7 @@ pub(super) async fn refresh_final_chat_url(
     cdp: &CdpClient,
     current_url: &mut String,
     workspace_root: Option<&Path>,
+    session_name: Option<&str>,
     session: &mut DelegateSession,
     last_saved_url: &mut String,
 ) {
@@ -222,6 +256,7 @@ pub(super) async fn refresh_final_chat_url(
         maybe_update_session_chat_url(
             persist_session,
             workspace_root,
+            session_name,
             session,
             last_saved_url,
             current_url,
@@ -241,6 +276,7 @@ pub(super) async fn refresh_final_chat_url(
         maybe_update_session_chat_url(
             persist_session,
             workspace_root,
+            session_name,
             session,
             last_saved_url,
             fresh_url,
@@ -260,12 +296,26 @@ pub(super) async fn select_or_open_tab(
         .filter(|t| t.target_type == "page" && t.web_socket_debugger_url.is_some())
         .collect();
     if continue_chat {
-        if let Some(sess) = session
-            && let Some(found) = pages
-                .iter()
-                .find(|t| t.id == sess.target_id || t.url == sess.chat_url)
-        {
-            return Ok(((*found).clone(), true, false));
+        if let Some(sess) = session {
+            let saved_chat_id = gemini_chat_id(&sess.chat_url);
+            if let Some(found) = pages.iter().find(|t| {
+                t.id == sess.target_id
+                    || t.url == sess.chat_url
+                    || (saved_chat_id.is_some() && gemini_chat_id(&t.url) == saved_chat_id)
+            }) {
+                return Ok(((*found).clone(), true, false));
+            }
+            if is_specific_gemini_chat_url(&sess.chat_url) {
+                return open_tab(cdp_port, &sess.chat_url, Duration::from_secs(5))
+                    .await
+                    .map(|tab| (tab, true, true))
+                    .map_err(|e| {
+                        format!(
+                            "failed to reopen saved Gemini session tab '{}' via CDP: {e}",
+                            sess.chat_url
+                        )
+                    });
+            }
         }
         return Err(
             "no matching previous delegate session tab found for --continue; start a fresh chat with --new-chat".into(),
@@ -349,24 +399,40 @@ pub(super) async fn finalize_remote(
     .map_err(|e| e.to_string())
 }
 
-fn session_path(root: &Path) -> Option<PathBuf> {
+fn session_path(root: &Path, session_name: Option<&str>) -> Option<PathBuf> {
     let trash = root.join(".mcp-trash");
-    let file = root.join(SESSION_REL_PATH);
-    for p in [&trash, &file] {
-        if fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
-            return None;
+    if fs::symlink_metadata(&trash).is_ok_and(|m| m.file_type().is_symlink()) {
+        return None;
+    }
+    let file = match session_name {
+        None => root.join(SESSION_REL_PATH),
+        Some(raw) => {
+            let valid = validate_session_name(raw).ok()?;
+            let dir = root.join(SESSIONS_DIR_REL_PATH);
+            if fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+                return None;
+            }
+            dir.join(format!("{valid}.json"))
         }
+    };
+    if fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_symlink()) {
+        return None;
     }
     Some(file)
 }
 
-pub(super) fn load_session(root: &Path) -> Option<DelegateSession> {
-    let path = session_path(root)?;
+pub(super) fn load_session(root: &Path, session_name: Option<&str>) -> Option<DelegateSession> {
+    let path = session_path(root, session_name)?;
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
-pub(super) fn save_session(root: &Path, session: &DelegateSession) -> Result<(), String> {
-    let path = session_path(root).ok_or_else(|| "unsafe session storage path".to_owned())?;
+pub(super) fn save_session(
+    root: &Path,
+    session_name: Option<&str>,
+    session: &DelegateSession,
+) -> Result<(), String> {
+    let path =
+        session_path(root, session_name).ok_or_else(|| "unsafe session storage path".to_owned())?;
     let parent = path.parent().ok_or_else(|| "missing parent".to_owned())?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let mut temp = NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;

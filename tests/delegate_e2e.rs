@@ -3174,3 +3174,242 @@ async fn delegate_attach_validates_policy_uploads_before_send_and_fails_closed_o
         "must never send prompt when attachment preview fails: {evs_fail:?}"
     );
 }
+
+#[tokio::test]
+async fn named_sessions_isolate_chats_and_reopen_closed_tabs_on_continue() {
+    let gw = GatewayGuard::spawn(true).await;
+
+    // 1. Invalid --session fails closed at preflight with exit code 1.
+    let bad_out = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "invalid session".into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        "9222".into(),
+        "--session".into(),
+        "../escape".into(),
+    ])
+    .await;
+    assert_eq!(bad_out.status.code(), Some(1));
+
+    // 2. Start two separate named sessions (alpha and beta); neither touches default session.
+    let (cdp_port, _) = spawn_mock_chrome(gw.port, gw.key.clone(), MockMode::NormalMcp).await;
+    let alpha_out = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "start alpha session".into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        cdp_port.to_string(),
+        "--session".into(),
+        "alpha".into(),
+        "--timeout-sec".into(),
+        "15".into(),
+    ])
+    .await;
+    assert_eq!(
+        alpha_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&alpha_out.stderr)
+    );
+    let beta_out = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "start beta session".into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        cdp_port.to_string(),
+        "--session".into(),
+        "beta".into(),
+        "--timeout-sec".into(),
+        "15".into(),
+    ])
+    .await;
+    assert_eq!(
+        beta_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&beta_out.stderr)
+    );
+
+    let root = gw._dir.path().join("root");
+    let alpha_path = root.join(".mcp-trash/delegate-sessions/alpha.json");
+    let beta_path = root.join(".mcp-trash/delegate-sessions/beta.json");
+    assert!(alpha_path.is_file());
+    assert!(beta_path.is_file());
+    assert!(!root.join(".mcp-trash/delegate-session.json").exists());
+
+    // Give alpha a unique saved URL so we can verify exact reopen target on --continue.
+    let mut alpha_sess: Value = serde_json::from_slice(&fs::read(&alpha_path).unwrap()).unwrap();
+    let saved_alpha_url = "https://gemini.google.com/app/alpha_saved_999";
+    alpha_sess["target_id"] = json!("CLOSED_TAB_OLD");
+    alpha_sess["chat_url"] = json!(saved_alpha_url);
+    fs::write(&alpha_path, serde_json::to_vec_pretty(&alpha_sess).unwrap()).unwrap();
+
+    // 3. Continue alpha when Chrome has NO matching open tab -> must reopen saved_alpha_url via /json/new.
+    let http_listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
+    let reopen_cdp = http_listener.local_addr().unwrap().port();
+    let ws_listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+    let opened_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let opened_paths_srv = opened_paths.clone();
+    let inserted_texts = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = http_listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 1024];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let req_line = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req_line.lines().next().unwrap_or("");
+            let body = if first_line.contains("/json/new?") {
+                opened_paths_srv.lock().unwrap().push(first_line.to_owned());
+                json!({
+                    "id": "REOPENED_ALPHA_TAB",
+                    "type": "page",
+                    "title": "Gemini",
+                    "url": saved_alpha_url,
+                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/page/REOPENED_ALPHA_TAB")
+                })
+                .to_string()
+            } else if first_line.contains("/json/list") {
+                // Only an unrelated tab is currently open; alpha's old tab is closed.
+                json!([{
+                    "id": "UNRELATED_TAB",
+                    "type": "page",
+                    "title": "Other",
+                    "url": "https://gemini.google.com/app/beta_other_tab",
+                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/page/UNRELATED_TAB")
+                }])
+                .to_string()
+            } else {
+                "{}".into()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let recorded = inserted_texts.clone();
+    let gw_port = gw.port;
+    let gw_key = gw.key.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = ws_listener.accept().await else {
+                break;
+            };
+            let recorded = recorded.clone();
+            let gw_key = gw_key.clone();
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                let mut prompt_sent = false;
+                let nonce_replies = Arc::new(Mutex::new(None));
+                while let Some(Ok(msg)) = ws.next().await {
+                    let Message::Text(text) = msg else { continue };
+                    let req: Value = serde_json::from_str(&text).unwrap();
+                    let id = req["id"].as_u64().unwrap();
+                    let method = req["method"].as_str().unwrap_or("");
+                    let result = match method {
+                        "Input.insertText" => {
+                            let s = req["params"]["text"].as_str().unwrap_or("").to_owned();
+                            recorded.lock().unwrap().push(s.clone());
+                            if let Some(tid) = s
+                                .split("task_id=\"")
+                                .nth(1)
+                                .and_then(|rest| rest.split('"').next())
+                                && !prompt_sent
+                            {
+                                prompt_sent = true;
+                                let tid = tid.to_owned();
+                                let key = gw_key.clone();
+                                let nr = nonce_replies.clone();
+                                tokio::spawn(async move {
+                                    respond_to_task(gw_port, &key, &tid, MockMode::NormalMcp, &nr)
+                                        .await;
+                                });
+                            }
+                            json!({})
+                        }
+                        "Runtime.evaluate" => {
+                            let expr = req["params"]["expression"].as_str().unwrap_or("");
+                            let val = if expr.contains("loginRedirect") {
+                                json!({
+                                    "url": saved_alpha_url,
+                                    "ready_state": "complete",
+                                    "logged_in": true,
+                                    "login_redirect": false,
+                                    "captcha_or_rate_limit": false,
+                                    "input_ready": true,
+                                    "send_enabled": true,
+                                    "generating": false,
+                                    "approval_card_visible": false,
+                                    "reply_count": 1,
+                                    "last_reply_len": 10,
+                                    "last_reply_preview": "prior reply",
+                                    "ui_mode": null,
+                                    "web_model": "Carbon High"
+                                })
+                            } else {
+                                json!(true)
+                            };
+                            json!({ "result": { "value": val } })
+                        }
+                        _ => json!({}),
+                    };
+                    let resp = json!({ "id": id, "result": result }).to_string();
+                    let _ = ws.send(Message::Text(resp.into())).await;
+                }
+            });
+        }
+    });
+
+    let cont_out = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "continue alpha after tab closed".into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        reopen_cdp.to_string(),
+        "--session".into(),
+        "alpha".into(),
+        "--continue".into(),
+        "--timeout-sec".into(),
+        "15".into(),
+    ])
+    .await;
+    assert_eq!(
+        cont_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&cont_out.stderr)
+    );
+
+    let opened = opened_paths.lock().unwrap();
+    assert!(
+        opened
+            .iter()
+            .any(|line| line.contains(&format!("/json/new?{saved_alpha_url}"))),
+        "expected CDP reopen of saved chat URL, got: {opened:?}"
+    );
+    let texts = inserted_texts.lock().unwrap();
+    assert!(
+        !texts.iter().any(|t| t == "@"),
+        "reopened --continue chat must skip @-mention: {texts:?}"
+    );
+    let updated_alpha: Value = serde_json::from_slice(&fs::read(&alpha_path).unwrap()).unwrap();
+    assert_eq!(updated_alpha["target_id"], "REOPENED_ALPHA_TAB");
+    assert_eq!(updated_alpha["chat_url"], saved_alpha_url);
+}
