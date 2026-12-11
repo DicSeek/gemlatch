@@ -141,6 +141,7 @@ enum MockMode {
     FallbackModelPro,
     FallbackModelCarbonDisabledNeon,
     FallbackModelAlreadyActiveHydrogen,
+    Gemini4ThinkingLevelNeonHigh,
     RedirectToSpecificChat,
     CrossReviewApprove,
     CrossReviewBlocker,
@@ -362,6 +363,7 @@ async fn spawn_mock_chrome(
                                         | MockMode::FallbackModelPro
                                         | MockMode::FallbackModelCarbonDisabledNeon
                                         | MockMode::FallbackModelAlreadyActiveHydrogen
+                                        | MockMode::Gemini4ThinkingLevelNeonHigh
                                         | MockMode::RedirectToSpecificChat
                                         | MockMode::CrossReviewApprove
                                         | MockMode::CrossReviewBlocker
@@ -465,6 +467,14 @@ async fn spawn_mock_chrome(
                                             .unwrap_or_else(|| "Hydrogen".into());
                                         (json!("task"), json!(cur))
                                     }
+                                    MockMode::Gemini4ThinkingLevelNeonHigh => {
+                                        let cur = selected_model
+                                            .lock()
+                                            .unwrap()
+                                            .clone()
+                                            .unwrap_or_else(|| "GeminiHydrogen".into());
+                                        (json!("task"), json!(cur))
+                                    }
                                     MockMode::WrongModeChatNeon => (json!("chat"), json!("Neon")),
                                     MockMode::RateLimited => (json!("task"), json!("Pro")),
                                     _ => (Value::Null, Value::Null),
@@ -533,6 +543,12 @@ async fn spawn_mock_chrome(
                                         {"label": "Code & complex work 4 Carbon", "disabled": false},
                                         {"label": "Hydrogen", "disabled": false}
                                     ]),
+                                    MockMode::Gemini4ThinkingLevelNeonHigh => json!([
+                                        {"label": "Auto Adapts to your needs", "disabled": false},
+                                        {"label": "Everyday help 4 Hydrogen", "disabled": false},
+                                        {"label": "Deeper analysis 4 Neon", "disabled": false},
+                                        {"label": "Code & complex work 4 Carbon", "disabled": false}
+                                    ]),
                                     MockMode::WrongModeChatNeon => json!(["Neon", "Flash"]),
                                     _ => json!(["Hydrogen", "Pro"]),
                                 }
@@ -555,9 +571,24 @@ async fn spawn_mock_chrome(
                                 {
                                     // Carbon is visible/enabled (upsell) but clicking it does not switch away from Hydrogen.
                                     json!({"x": 10.0, "y": 10.0, "w": 20.0, "h": 20.0})
+                                } else if matches!(mode, MockMode::Gemini4ThinkingLevelNeonHigh)
+                                    && expr.contains("\"neon\"")
+                                {
+                                    *selected_model.lock().unwrap() = Some("Neon Medium".into());
+                                    json!({"x": 10.0, "y": 30.0, "w": 20.0, "h": 20.0})
                                 } else {
                                     Value::Null
                                 }
+                            } else if matches!(mode, MockMode::Gemini4ThinkingLevelNeonHigh)
+                                && expr.contains("thinking level")
+                                && expr.contains("headerTarget")
+                            {
+                                json!({"x": 15.0, "y": 40.0, "w": 20.0, "h": 20.0, "expanded": false})
+                            } else if matches!(mode, MockMode::Gemini4ThinkingLevelNeonHigh)
+                                && expr.contains("const target = \"high\"")
+                            {
+                                *selected_model.lock().unwrap() = Some("Neon High".into());
+                                json!({"x": 15.0, "y": 60.0, "w": 20.0, "h": 20.0, "selected": false})
                             } else if expr.contains("assistant_message")
                                 || expr.contains("model-response")
                             {
@@ -2110,6 +2141,38 @@ async fn candidate_model_fallback_cross_review_and_batch_queue_work() {
     );
     let fb_active_rep: Value = serde_json::from_slice(&fb_active_out.stdout).unwrap();
     assert_eq!(fb_active_rep["web_model"], "Hydrogen");
+
+    // 1d. Gemini 4 CamelCase + Thinking level two-step selection: GeminiHydrogen -> 4 Neon -> High.
+    let (g4_cdp, _) = spawn_mock_chrome(
+        gw.port,
+        gw.key.clone(),
+        MockMode::Gemini4ThinkingLevelNeonHigh,
+    )
+    .await;
+    let g4_out = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "gemini4 thinking level test".into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        g4_cdp.to_string(),
+        "--ui-mode".into(),
+        "task".into(),
+        "--web-model".into(),
+        "NeonHigh".into(),
+        "--timeout-sec".into(),
+        "15".into(),
+    ])
+    .await;
+    assert_eq!(
+        g4_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&g4_out.stderr)
+    );
+    let g4_rep: Value = serde_json::from_slice(&g4_out.stdout).unwrap();
+    assert_eq!(g4_rep["web_model"], "Neon High");
 
     // 2. Cross-review APPROVE: exit 0, primary session URL NOT overwritten by review session.
     let (rev_ok_cdp, _) =

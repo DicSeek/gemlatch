@@ -59,6 +59,7 @@ pub struct DomSelectors {
     pub mode_button: Vec<String>,
     pub model_picker: Vec<String>,
     pub model_option: Vec<String>,
+    pub thinking_level_toggle: Vec<String>,
     pub upload_button: Vec<String>,
     pub upload_menu_item: Vec<String>,
     pub file_input: Vec<String>,
@@ -111,12 +112,19 @@ impl Default for DomSelectors {
             model_picker: vec![
                 "button[data-test-id=\"bard-mode-menu-button\"]".into(),
                 "button[aria-label*=\"mode picker\"]".into(),
+                "[data-test-id=\"bard-mode-menu-button\"] button".into(),
+                "[data-test-id=\"bard-mode-menu-button\"]".into(),
             ],
             model_option: vec![
                 "[role=\"menuitemradio\"]".into(),
                 "gem-menu-item".into(),
                 "[data-test-id^=\"bard-mode-option-\"]".into(),
                 "[role=\"menuitem\"]".into(),
+            ],
+            thinking_level_toggle: vec![
+                "gem-menu-item[value=\"thinking_level\"]".into(),
+                "[role=\"menuitem\"][value=\"thinking_level\"]".into(),
+                "gem-menu-item.expandable[aria-expanded]".into(),
             ],
             upload_button: vec![
                 "button[aria-label*=\"Upload & tools\"]".into(),
@@ -344,13 +352,22 @@ async fn probe_page_inner(
             let webModel = null;
             const picker = firstVis(sel.model_picker);
             if (picker) {{
-                const txt = (picker.innerText || '').trim().replace(/\s+/g, ' ');
-                if (txt) {{
-                    webModel = txt;
+                const innerAriaBtn = picker.querySelector ? picker.querySelector('button[aria-label]') : null;
+                const aria = picker.getAttribute('aria-label') || (innerAriaBtn ? innerAriaBtn.getAttribute('aria-label') : '') || '';
+                const m = aria.match(/currently\s+(.+)$/i);
+                if (m && m[1]) {{
+                    webModel = m[1].trim();
                 }} else {{
-                    const aria = picker.getAttribute('aria-label') || '';
-                    const m = aria.match(/currently\s+(.+)$/i);
-                    if (m && m[1]) webModel = m[1].trim();
+                    const parts = Array.from(picker.querySelectorAll('.picker-primary-text, .picker-secondary-text'))
+                        .filter(isVis)
+                        .map(el => (el.innerText || '').trim())
+                        .filter(Boolean);
+                    const txt = parts.length > 0
+                        ? parts.join(' ')
+                        : (picker.innerText || '').trim().replace(/\s+/g, ' ');
+                    if (txt) {{
+                        webModel = txt;
+                    }}
                 }}
             }}
             return {{
@@ -593,11 +610,58 @@ async fn input_is_empty(cdp: &CdpClient, selectors: &DomSelectors) -> Result<boo
         .ok_or_else(|| CdpError::Protocol("invalid input confirmation response".into()).into())
 }
 
+const THINKING_LEVELS: &[&str] = &["low", "medium", "high"];
+
 fn normalized_tokens(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter(|tok| !tok.is_empty())
-        .map(|tok| tok.to_ascii_lowercase())
-        .collect()
+    let mut out = Vec::new();
+    for chunk in text.split(|c: char| !c.is_alphanumeric()) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let chars: Vec<char> = chunk.chars().collect();
+        let mut start = 0;
+        for i in 1..chars.len() {
+            let prev = chars[i - 1];
+            let curr = chars[i];
+            let next = chars.get(i + 1).copied();
+            let camel_split = (prev.is_lowercase() && curr.is_uppercase())
+                || (prev.is_uppercase()
+                    && curr.is_uppercase()
+                    && next.is_some_and(char::is_lowercase));
+            if camel_split {
+                out.push(chars[start..i].iter().collect::<String>().to_lowercase());
+                start = i;
+            }
+        }
+        out.push(chars[start..].iter().collect::<String>().to_lowercase());
+    }
+    out
+}
+
+pub(crate) fn split_model_and_thinking_level(expected: &str) -> (Vec<String>, Option<String>) {
+    let tokens = normalized_tokens(expected);
+    if tokens.len() >= 2
+        && let Some(last) = tokens.last()
+        && THINKING_LEVELS.contains(&last.as_str())
+    {
+        let level = last.clone();
+        let model_tokens = tokens[..tokens.len() - 1].to_vec();
+        return (model_tokens, Some(level));
+    }
+    (tokens, None)
+}
+
+fn web_model_tokens_match(observed: Option<&str>, expected_tokens: &[String]) -> bool {
+    if expected_tokens.is_empty() {
+        return true;
+    }
+    let Some(obs) = observed else {
+        return false;
+    };
+    let obs_tokens = normalized_tokens(obs);
+    expected_tokens
+        .iter()
+        .all(|needle| obs_tokens.iter().any(|hay| hay == needle))
 }
 
 pub fn ui_mode_matches(observed: Option<&str>, expected: &str) -> bool {
@@ -610,16 +674,7 @@ pub fn ui_mode_matches(observed: Option<&str>, expected: &str) -> bool {
 
 pub fn web_model_matches(observed: Option<&str>, expected: &str) -> bool {
     let exp_tokens = normalized_tokens(expected);
-    if exp_tokens.is_empty() {
-        return true;
-    }
-    let Some(obs) = observed else {
-        return false;
-    };
-    let obs_tokens = normalized_tokens(obs);
-    exp_tokens
-        .iter()
-        .all(|needle| obs_tokens.iter().any(|hay| hay == needle))
+    web_model_tokens_match(observed, &exp_tokens)
 }
 
 async fn locate_mode_button_point(
@@ -693,27 +748,40 @@ const DISABLED_OPTION_HELPER: &str = r#"const isDisabledOption = (el) => {
     return false;
 };"#;
 
-async fn locate_model_option_point(
+const THINKING_LEVEL_NODE_HELPER: &str = r#"const isThinkingLevelNode = (el) => {
+    if (!el) return false;
+    if (el.getAttribute && (el.getAttribute('value') === 'thinking_level' || el.hasAttribute('aria-expanded'))) {
+        return true;
+    }
+    return !!(el.closest && el.closest('[value="thinking_level"]'));
+};"#;
+
+async fn locate_model_option_point_tokens(
     cdp: &CdpClient,
     selectors: &DomSelectors,
-    expected_model: &str,
+    expected_tokens: &[String],
     dom_click: bool,
 ) -> Result<Option<(f64, f64)>, DomError> {
     let sel_json = serde_json::to_string(&selectors.model_option).unwrap_or_else(|_| "[]".into());
-    let tokens_json =
-        serde_json::to_string(&normalized_tokens(expected_model)).unwrap_or_else(|_| "[]".into());
+    let tokens_json = serde_json::to_string(expected_tokens).unwrap_or_else(|_| "[]".into());
     let click_flag = if dom_click { "true" } else { "false" };
     let script = format!(
         r#"(() => {{
             {VISIBILITY_HELPER}
             {DISABLED_OPTION_HELPER}
+            {THINKING_LEVEL_NODE_HELPER}
             const needles = {tokens_json};
             if (!needles.length) return null;
-            const tokenize = (s) => (s || '').toLowerCase().split(/[^\p{{L}}\p{{N}}]+/u).filter(Boolean);
+            const tokenize = (s) => (s || '')
+                .replace(/(\p{{Ll}})(\p{{Lu}})/gu, '$1 $2')
+                .replace(/(\p{{Lu}}+)(\p{{Lu}}\p{{Ll}})/gu, '$1 $2')
+                .toLowerCase()
+                .split(/[^\p{{L}}\p{{N}}]+/u)
+                .filter(Boolean);
             const visOptions = [];
             for (const q of {sel_json}) {{
                 for (const el of document.querySelectorAll(q)) {{
-                    if (!isVis(el) || isDisabledOption(el)) continue;
+                    if (!isVis(el) || isDisabledOption(el) || isThinkingLevelNode(el)) continue;
                     const st = getComputedStyle(el);
                     if (st.opacity === '0' || st.pointerEvents === 'none') continue;
                     const toks = tokenize(el.innerText || el.getAttribute('aria-label') || '');
@@ -735,6 +803,139 @@ async fn locate_model_option_point(
     );
     let val = cdp.eval_json(&script).await?;
     Ok(extract_point(&val))
+}
+
+#[derive(Clone, Debug)]
+struct ThinkingTogglePoint {
+    x: f64,
+    y: f64,
+    expanded: bool,
+}
+
+async fn locate_thinking_level_toggle(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    dom_click: bool,
+) -> Result<Option<ThinkingTogglePoint>, DomError> {
+    let sel_json =
+        serde_json::to_string(&selectors.thinking_level_toggle).unwrap_or_else(|_| "[]".into());
+    let click_flag = if dom_click { "true" } else { "false" };
+    let script = format!(
+        r#"(() => {{
+            {VISIBILITY_HELPER}
+            {DISABLED_OPTION_HELPER}
+            let toggle = null;
+            for (const q of {sel_json}) {{
+                for (const el of document.querySelectorAll(q)) {{
+                    if (!isVis(el) || isDisabledOption(el)) continue;
+                    toggle = el;
+                    break;
+                }}
+                if (toggle) break;
+            }}
+            if (!toggle) {{
+                for (const el of document.querySelectorAll('[role="menuitem"][aria-expanded], gem-menu-item[aria-expanded]')) {{
+                    if (!isVis(el) || isDisabledOption(el)) continue;
+                    const txt = (el.innerText || el.getAttribute('aria-label') || '').toLowerCase();
+                    if (txt.includes('thinking level')) {{
+                        toggle = el;
+                        break;
+                    }}
+                }}
+            }}
+            if (!toggle) return null;
+            const expanded = toggle.getAttribute('aria-expanded') === 'true'
+                || (toggle.classList && toggle.classList.contains('expanded'));
+            const headerTarget = (toggle.querySelector && toggle.querySelector('gem-menu-item-content')) || toggle;
+            if (typeof headerTarget.scrollIntoView === 'function') {{
+                headerTarget.scrollIntoView({{ block: 'center', inline: 'center' }});
+            }}
+            const r = headerTarget.getBoundingClientRect();
+            if ({click_flag} && !expanded) toggle.click();
+            return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height, expanded }};
+        }})()"#
+    );
+    let val = cdp.eval_json(&script).await?;
+    let Some((x, y)) = extract_point(&val) else {
+        return Ok(None);
+    };
+    let expanded = val
+        .get("expanded")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    Ok(Some(ThinkingTogglePoint { x, y, expanded }))
+}
+
+#[derive(Clone, Debug)]
+struct ThinkingOptionPoint {
+    x: f64,
+    y: f64,
+    selected: bool,
+}
+
+async fn locate_thinking_level_option_point(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    level: &str,
+    dom_click: bool,
+) -> Result<Option<ThinkingOptionPoint>, DomError> {
+    let toggle_json =
+        serde_json::to_string(&selectors.thinking_level_toggle).unwrap_or_else(|_| "[]".into());
+    let level_json =
+        serde_json::to_string(&level.trim().to_ascii_lowercase()).unwrap_or_else(|_| "\"\"".into());
+    let click_flag = if dom_click { "true" } else { "false" };
+    let script = format!(
+        r#"(() => {{
+            {VISIBILITY_HELPER}
+            {DISABLED_OPTION_HELPER}
+            const target = {level_json};
+            if (!target) return null;
+            const tokenize = (s) => (s || '')
+                .replace(/(\p{{Ll}})(\p{{Lu}})/gu, '$1 $2')
+                .replace(/(\p{{Lu}}+)(\p{{Lu}}\p{{Ll}})/gu, '$1 $2')
+                .toLowerCase()
+                .split(/[^\p{{L}}\p{{N}}]+/u)
+                .filter(Boolean);
+            let container = null;
+            for (const q of {toggle_json}) {{
+                for (const el of document.querySelectorAll(q)) {{
+                    if (isVis(el)) {{ container = el; break; }}
+                }}
+                if (container) break;
+            }}
+            const scope = container || document;
+            const rawItems = Array.from(scope.querySelectorAll('[role="menuitemradio"], gem-menu-item[role="menuitemradio"]'));
+            const candidates = [];
+            for (const el of rawItems) {{
+                if (el === container || !isVis(el) || isDisabledOption(el)) continue;
+                if (!container && (el.getAttribute('data-test-id') || '').startsWith('bard-mode-option-')) continue;
+                const st = getComputedStyle(el);
+                if (st.opacity === '0' || st.pointerEvents === 'none') continue;
+                const toks = tokenize(el.innerText || el.getAttribute('aria-label') || '');
+                if (toks.length > 0) candidates.push({{ el, toks }});
+            }}
+            const matched = candidates.find(({{ toks }}) => toks[0] === target)
+                || candidates.find(({{ toks }}) => toks.includes(target));
+            if (!matched) return null;
+            const selected = matched.el.getAttribute('aria-checked') === 'true'
+                || (matched.el.classList && matched.el.classList.contains('selected'));
+            if (typeof matched.el.scrollIntoView === 'function') {{
+                matched.el.scrollIntoView({{ block: 'center', inline: 'center' }});
+            }}
+            const r = matched.el.getBoundingClientRect();
+            if ({click_flag} && !selected) matched.el.click();
+            return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height, selected }};
+        }})()"#
+    );
+    let val = cdp.eval_json(&script).await?;
+    let Some((x, y)) = extract_point(&val) else {
+        return Ok(None);
+    };
+    let selected = val
+        .get("selected")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    Ok(Some(ThinkingOptionPoint { x, y, selected }))
 }
 
 fn extract_point(val: &serde_json::Value) -> Option<(f64, f64)> {
@@ -816,11 +1017,12 @@ pub async fn list_visible_model_option_states(
         r#"(() => {{
             {VISIBILITY_HELPER}
             {DISABLED_OPTION_HELPER}
+            {THINKING_LEVEL_NODE_HELPER}
             const out = [];
             const seen = new Set();
             for (const q of {sel_json}) {{
                 for (const el of document.querySelectorAll(q)) {{
-                    if (!isVis(el)) continue;
+                    if (!isVis(el) || isThinkingLevelNode(el)) continue;
                     const label = (el.innerText || el.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ');
                     if (label && !seen.has(label)) {{
                         seen.add(label);
@@ -883,10 +1085,21 @@ pub fn pick_matching_candidates<'a>(
     candidates
         .iter()
         .filter_map(|cand| {
-            available_options
+            let direct_match = available_options
                 .iter()
-                .any(|opt| web_model_matches(Some(opt.as_str()), cand))
-                .then_some(cand.as_str())
+                .any(|opt| web_model_matches(Some(opt.as_str()), cand));
+            if direct_match {
+                return Some(cand.as_str());
+            }
+            let (model_tokens, thinking_level) = split_model_and_thinking_level(cand);
+            if thinking_level.is_some()
+                && available_options
+                    .iter()
+                    .any(|opt| web_model_tokens_match(Some(opt.as_str()), &model_tokens))
+            {
+                return Some(cand.as_str());
+            }
+            None
         })
         .collect()
 }
@@ -941,16 +1154,16 @@ async fn open_model_picker_options(
     Ok(Vec::new())
 }
 
-async fn wait_settled_model_option_point(
+async fn wait_settled_model_option_point_tokens(
     cdp: &CdpClient,
     selectors: &DomSelectors,
-    expected_model: &str,
+    expected_tokens: &[String],
     deadline: tokio::time::Instant,
 ) -> Result<Option<(f64, f64)>, DomError> {
     let mut prev: Option<(f64, f64)> = None;
     while tokio::time::Instant::now() < deadline {
         if let Some((x, y)) =
-            locate_model_option_point(cdp, selectors, expected_model, false).await?
+            locate_model_option_point_tokens(cdp, selectors, expected_tokens, false).await?
         {
             if let Some((px, py)) = prev
                 && (x - px).abs() <= 2.0
@@ -964,6 +1177,90 @@ async fn wait_settled_model_option_point(
             prev = None;
             tokio::time::sleep(Duration::from_millis(120)).await;
         }
+    }
+    Ok(None)
+}
+
+async fn ensure_thinking_level(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    level: &str,
+    chosen: &str,
+    menu_open: &mut bool,
+) -> Result<Option<String>, DomError> {
+    for attempt in 0..2 {
+        let dom_click = attempt == 1;
+        if !*menu_open {
+            let reopened = open_model_picker_options(cdp, selectors).await?;
+            *menu_open = !reopened.is_empty();
+            if !*menu_open {
+                continue;
+            }
+        }
+        let Some(toggle) = locate_thinking_level_toggle(cdp, selectors, false).await? else {
+            return Ok(None);
+        };
+        if !toggle.expanded {
+            if dom_click {
+                let _ = locate_thinking_level_toggle(cdp, selectors, true).await?;
+            } else {
+                cdp.mouse_click(toggle.x, toggle.y).await?;
+            }
+            let expand_deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+            while tokio::time::Instant::now() < expand_deadline {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                if locate_thinking_level_option_point(cdp, selectors, level, false)
+                    .await?
+                    .is_some()
+                {
+                    break;
+                }
+            }
+        }
+
+        let Some(opt) = locate_thinking_level_option_point(cdp, selectors, level, false).await?
+        else {
+            let _ = cdp.press_key("Escape", "Escape", 27).await;
+            *menu_open = false;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            continue;
+        };
+        if opt.selected {
+            let _ = cdp.press_key("Escape", "Escape", 27).await;
+            *menu_open = false;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let probe = probe_unblocked_page(cdp, selectors).await?;
+            if web_model_matches(probe.web_model.as_deref(), chosen) {
+                return Ok(Some(probe.web_model.unwrap_or_else(|| chosen.to_owned())));
+            }
+            return Ok(None);
+        }
+
+        if dom_click {
+            let _ = locate_thinking_level_option_point(cdp, selectors, level, true).await?;
+        } else {
+            cdp.mouse_click(opt.x, opt.y).await?;
+        }
+        *menu_open = false;
+        let verify_deadline = tokio::time::Instant::now()
+            + Duration::from_millis(if attempt == 0 { 1500 } else { 2000 });
+        while tokio::time::Instant::now() < verify_deadline {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let probe = probe_unblocked_page(cdp, selectors).await?;
+            if web_model_matches(probe.web_model.as_deref(), chosen) {
+                if !list_visible_model_option_states(cdp, selectors)
+                    .await?
+                    .is_empty()
+                {
+                    let _ = cdp.press_key("Escape", "Escape", 27).await;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                return Ok(Some(probe.web_model.unwrap_or_else(|| chosen.to_owned())));
+            }
+        }
+        let _ = cdp.press_key("Escape", "Escape", 27).await;
+        *menu_open = false;
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
     Ok(None)
 }
@@ -996,33 +1293,78 @@ pub async fn ensure_web_model_candidates(
             return Ok(current.web_model.unwrap_or_else(|| chosen.to_owned()));
         }
 
-        for attempt in 0..2 {
-            if !menu_open {
-                let reopened = open_model_picker_options(cdp, selectors).await?;
-                menu_open = !reopened.is_empty();
+        let (model_tokens, thinking_level) = split_model_and_thinking_level(chosen);
+        let direct_option_match = option_states
+            .iter()
+            .any(|opt| !opt.disabled && web_model_matches(Some(opt.label.as_str()), chosen));
+        let click_tokens = if direct_option_match || thinking_level.is_none() {
+            normalized_tokens(chosen)
+        } else {
+            model_tokens
+        };
+
+        let mut model_ready = web_model_tokens_match(current.web_model.as_deref(), &click_tokens);
+        if !model_ready {
+            for attempt in 0..2 {
+                let dom_click = attempt == 1;
                 if !menu_open {
-                    continue;
-                }
-            }
-            let opt_deadline = tokio::time::Instant::now() + Duration::from_millis(2000);
-            let point =
-                wait_settled_model_option_point(cdp, selectors, chosen, opt_deadline).await?;
-            if let Some((ox, oy)) = point {
-                cdp.mouse_click(ox, oy).await?;
-                let verify_deadline = tokio::time::Instant::now()
-                    + Duration::from_millis(if attempt == 0 { 1500 } else { 2000 });
-                while tokio::time::Instant::now() < verify_deadline {
-                    tokio::time::sleep(Duration::from_millis(150)).await;
-                    let probe = probe_unblocked_page(cdp, selectors).await?;
-                    if web_model_matches(probe.web_model.as_deref(), chosen) {
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                        return Ok(probe.web_model.unwrap_or_else(|| chosen.to_owned()));
+                    let reopened = open_model_picker_options(cdp, selectors).await?;
+                    menu_open = !reopened.is_empty();
+                    if !menu_open {
+                        continue;
                     }
                 }
+                let opt_deadline = tokio::time::Instant::now() + Duration::from_millis(2000);
+                let point = if dom_click {
+                    locate_model_option_point_tokens(cdp, selectors, &click_tokens, true).await?
+                } else {
+                    wait_settled_model_option_point_tokens(
+                        cdp,
+                        selectors,
+                        &click_tokens,
+                        opt_deadline,
+                    )
+                    .await?
+                };
+                if let Some((ox, oy)) = point {
+                    if !dom_click {
+                        cdp.mouse_click(ox, oy).await?;
+                    }
+                    menu_open = false;
+                    let verify_deadline = tokio::time::Instant::now()
+                        + Duration::from_millis(if attempt == 0 { 1500 } else { 2000 });
+                    while tokio::time::Instant::now() < verify_deadline {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        let probe = probe_unblocked_page(cdp, selectors).await?;
+                        if web_model_matches(probe.web_model.as_deref(), chosen) {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            return Ok(probe.web_model.unwrap_or_else(|| chosen.to_owned()));
+                        }
+                        if thinking_level.is_some()
+                            && !direct_option_match
+                            && web_model_tokens_match(probe.web_model.as_deref(), &click_tokens)
+                        {
+                            model_ready = true;
+                            break;
+                        }
+                    }
+                    if model_ready {
+                        break;
+                    }
+                }
+                let _ = cdp.press_key("Escape", "Escape", 27).await;
+                menu_open = false;
+                tokio::time::sleep(Duration::from_millis(250)).await;
             }
-            let _ = cdp.press_key("Escape", "Escape", 27).await;
-            menu_open = false;
-            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+
+        if model_ready
+            && !direct_option_match
+            && let Some(level) = thinking_level.as_deref()
+            && let Some(selected_model) =
+                ensure_thinking_level(cdp, selectors, level, chosen, &mut menu_open).await?
+        {
+            return Ok(selected_model);
         }
     }
 
@@ -1414,9 +1756,66 @@ mod tests {
         ));
         assert!(web_model_matches(Some("4 Hydrogen"), "4 hydrogen"));
         assert!(web_model_matches(Some("深度思考 · Pro"), "深度思考"));
+        assert!(web_model_matches(Some("NeonHigh"), "Neon"));
+        assert!(web_model_matches(Some("NeonHigh"), "Neon High"));
+        assert!(web_model_matches(Some("Neon High"), "NeonHigh"));
+        assert!(web_model_matches(Some("GeminiCarbon"), "Carbon"));
+        assert!(web_model_matches(Some("GeminiHydrogen"), "Hydrogen"));
+        assert!(!web_model_matches(Some("NeonHigh"), "Neon Low"));
         assert!(!web_model_matches(Some("Neon"), "Hydrogen"));
         assert!(!web_model_matches(Some("Neon Medium"), "Hydrogen"));
         assert!(!web_model_matches(None, "Hydrogen"));
+    }
+
+    #[test]
+    fn splits_gemini4_model_and_thinking_level_candidates() {
+        assert_eq!(
+            split_model_and_thinking_level("NeonHigh"),
+            (vec!["neon".into()], Some("high".into()))
+        );
+        assert_eq!(
+            split_model_and_thinking_level("Neon High"),
+            (vec!["neon".into()], Some("high".into()))
+        );
+        assert_eq!(
+            split_model_and_thinking_level("4 Carbon Low"),
+            (vec!["4".into(), "carbon".into()], Some("low".into()))
+        );
+        assert_eq!(
+            split_model_and_thinking_level("Neon"),
+            (vec!["neon".into()], None)
+        );
+        assert_eq!(
+            split_model_and_thinking_level("Thinking"),
+            (vec!["thinking".into()], None)
+        );
+        assert_eq!(
+            split_model_and_thinking_level("High"),
+            (vec!["high".into()], None)
+        );
+    }
+
+    #[test]
+    fn picks_thinking_level_candidates_from_top_level_model_options() {
+        let candidates = vec!["Carbon High".into(), "NeonHigh".into()];
+        let options = vec![
+            ModelOptionState {
+                label: "Code & complex work 4 Carbon".into(),
+                disabled: true,
+            },
+            ModelOptionState {
+                label: "Deeper analysis 4 Neon".into(),
+                disabled: false,
+            },
+            ModelOptionState {
+                label: "Everyday help 4 Hydrogen".into(),
+                disabled: false,
+            },
+        ];
+        assert_eq!(
+            pick_selectable_candidates(&candidates, &options),
+            vec!["NeonHigh"]
+        );
     }
 
     #[test]
@@ -1449,6 +1848,7 @@ mod tests {
         assert!(!parsed_legacy.upload_menu_item.is_empty());
         assert!(!parsed_legacy.file_input.is_empty());
         assert!(!parsed_legacy.attachment_preview.is_empty());
+        assert!(!parsed_legacy.thinking_level_toggle.is_empty());
 
         let custom = dir.path().join("custom.toml");
         fs::write(
