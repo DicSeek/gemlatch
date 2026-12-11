@@ -185,7 +185,7 @@ gemlatch delegate --task-file .gemlatch/task.md --mention gemlatch --ui-mode tas
 ### 2.4 核心特性速览
 
 - **任务书模板（`--template recon|build|test|review`）**：由服务端在 `get_pending_task` 中自动注入标准化工具约束与汇报规范。
-- **服务端验收门（`--acceptance` / `--acceptance-note` / `--acceptance-cwd` / `--acceptance-timeout-sec` / `--max-acceptance-retries`）**：`report_task_done` 触发服务端真实执行命令（支持 `preset:<name>`），失败则自动打回 Web 端修错直至通过或耗尽重试上限。
+- **服务端验收门（`--acceptance` / `--acceptance-note` / `--acceptance-cwd` / `--acceptance-timeout-sec` / `--max-acceptance-retries`）**：`report_task_done` 触发服务端真实执行命令（支持 `preset:<name>`），失败则自动打回 Web 端修错直至通过或耗尽重试上限。验收命令在网关后台运行：`report_task_done` 最多同步等待 15 秒（`GEMLATCH_ACCEPTANCE_WAIT_MS`，上限 `18000`），超过后返回 `acceptance_running=true`，Gemini 再次调用 `report_task_done` 即继续等待同一次运行（不会重复执行）；通过时即使不再调用也会自动完成任务，失败结果在下一次调用时返回，取消、终结、超时或 `needs_human` 会终止验收进程树。因此耗时较长的构建或测试不会再触发 Gemini Web MCP 客户端的单次调用超时（DEADLINE_EXCEEDED → 退出码 `7`）。
 - **两层汇报（`--max-stdout-bytes` 默认 `3072` + `--report-path`）**：stdout 严格控制在 `<= 3 KB` 内，完整报告自动落盘至 `.mcp-trash/reports/<task_id>.json` 按需读取。
 - **第二会话交叉审查（`--cross-review` / `--review-model` / `--review-timeout-sec` / `--fail-on-review-blocker`）**：任务完成后另开独立只读会话审查 `git diff`，不污染主任务会话；若发现 `BLOCKER` 或 `CHANGES_REQUESTED` 且开启 `--fail-on-review-blocker`，返回退出码 `14`。
 - **批量队列（`gemlatch delegate-batch --batch-file`）**：顺序执行 JSON 清单中的多个独立子任务，支持 `--stop-on-error` 与优先级退出码聚合（单个任务项支持 `"attach": [...]` 与 `"attach_any": true/false`）。

@@ -26,6 +26,10 @@ struct TestServer {
 
 impl TestServer {
     fn spawn(enable_delegate: bool, enable_shell: bool) -> Self {
+        Self::spawn_with_env(enable_delegate, enable_shell, &[])
+    }
+
+    fn spawn_with_env(enable_delegate: bool, enable_shell: bool, envs: &[(&str, &str)]) -> Self {
         let dir = tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir(&root).unwrap();
@@ -53,6 +57,7 @@ impl TestServer {
         if enable_shell {
             cmd.arg("--enable-shell-exec");
         }
+        cmd.envs(envs.iter().copied());
         let mut child = cmd
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -824,4 +829,213 @@ fn acceptance_gate_handles_retry_pass_exhaustion_and_preset_commands() {
     let snap_ex: Value = serde_json::from_str(&snap_ex).unwrap();
     assert_eq!(snap_ex["task"]["status"], "failed");
     assert_eq!(snap_ex["task"]["report"]["acceptance_passed"], false);
+}
+
+// Slow acceptance gates run in the background so `report_task_done` stays inside the MCP
+// client's per-call deadline. The inline wait is shortened through the environment so these
+// tests do not have to sleep for the production default.
+#[cfg(unix)]
+mod slow_acceptance {
+    use super::*;
+
+    const INLINE_WAIT_ENV: (&str, &str) = ("GEMLATCH_ACCEPTANCE_WAIT_MS", "300");
+
+    fn submit(srv: &TestServer, command: &str) -> String {
+        let (st, body) = http_request(
+            srv.port,
+            "POST",
+            "/local/tasks",
+            &[("Content-Type", "application/json")],
+            Some(
+                &json!({
+                    "prompt": "slow acceptance",
+                    "acceptance_commands": [command],
+                    "max_acceptance_retries": 3
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(st, 200, "{body}");
+        let tid = serde_json::from_str::<Value>(&body).unwrap()["task_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let _ = srv.rpc(
+            "tools/call",
+            Some(json!({"name": "get_pending_task", "arguments": {"task_id": tid}})),
+        );
+        tid
+    }
+
+    fn report(srv: &TestServer, tid: &str, summary: &str) -> Value {
+        report_status(srv, tid, "completed", summary)
+    }
+
+    fn report_status(srv: &TestServer, tid: &str, status: &str, summary: &str) -> Value {
+        srv.rpc(
+            "tools/call",
+            Some(json!({
+                "name": "report_task_done",
+                "arguments": {"task_id": tid, "status": status, "summary": summary}
+            })),
+        )
+    }
+
+    fn payload(response: &Value) -> Value {
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str(text).unwrap_or_else(|_| json!({ "text": text }))
+    }
+
+    fn snapshot(srv: &TestServer, tid: &str) -> Value {
+        let (_, body) =
+            http_request(srv.port, "GET", &format!("/local/tasks/{tid}"), &[], None).unwrap();
+        serde_json::from_str(&body).unwrap()
+    }
+
+    fn wait_until(srv: &TestServer, tid: &str, done: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let snap = snapshot(srv, tid);
+            if done(&snap) {
+                return snap;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting: {snap}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn runs(root: &Path) -> usize {
+        fs::read_to_string(root.join("runs.txt"))
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn slow_pass_returns_running_then_completes_without_another_call() {
+        let srv = TestServer::spawn_with_env(true, false, &[INLINE_WAIT_ENV]);
+        let root = srv._dir.path().join("root");
+        let tid = submit(&srv, "echo run >> runs.txt; sleep 2");
+
+        let first = report(&srv, &tid, "done");
+        assert_ne!(first["result"]["isError"], true, "{first}");
+        let first = payload(&first);
+        assert_eq!(first["acceptance_running"], true, "{first}");
+        assert_eq!(first["recorded"], false, "{first}");
+        let snap = snapshot(&srv, &tid);
+        assert!(
+            matches!(snap["task"]["status"].as_str(), Some("claimed" | "running")),
+            "{snap}"
+        );
+        assert_eq!(snap["mcp_heartbeat"]["acceptance_running"], true, "{snap}");
+
+        // Calling again while the gate runs joins the same run instead of starting another.
+        let second = payload(&report(&srv, &tid, "done"));
+        assert_eq!(second["acceptance_running"], true, "{second}");
+
+        // The pass lands even though nobody calls report_task_done again.
+        let done = wait_until(&srv, &tid, |s| s["task"]["status"] == "completed");
+        assert_eq!(done["task"]["acceptance_attempts"], 1);
+        assert_eq!(done["task"]["report"]["acceptance_passed"], true);
+        assert_eq!(done["task"]["report"]["summary"], "done");
+        assert_eq!(done["mcp_heartbeat"]["acceptance_running"], false, "{done}");
+        assert_eq!(runs(&root), 1, "the gate must run once per attempt");
+
+        let late = payload(&report(&srv, &tid, "done"));
+        assert_eq!(late["recorded"], true, "{late}");
+        assert_eq!(runs(&root), 1);
+    }
+
+    #[test]
+    fn slow_failure_is_returned_on_the_next_call_and_counts_one_attempt() {
+        let srv = TestServer::spawn_with_env(true, false, &[INLINE_WAIT_ENV]);
+        let root = srv._dir.path().join("root");
+        let tid = submit(&srv, "echo run >> runs.txt; sleep 1; test -f ok.txt");
+
+        let first = payload(&report(&srv, &tid, "attempt one"));
+        assert_eq!(first["acceptance_running"], true, "{first}");
+        let idle = wait_until(&srv, &tid, |s| {
+            s["mcp_heartbeat"]["acceptance_running"] == false
+        });
+        assert_eq!(idle["task"]["status"], "running");
+        assert_eq!(idle["task"]["acceptance_attempts"], 1);
+
+        let second = report(&srv, &tid, "attempt one");
+        assert_eq!(second["result"]["isError"], true, "{second}");
+        let text = second["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("ACCEPTANCE GATE FAILED (attempt 1/3)"),
+            "{text}"
+        );
+        assert_eq!(
+            runs(&root),
+            1,
+            "fetching the result must not rerun the gate"
+        );
+
+        fs::write(root.join("ok.txt"), "fixed").unwrap();
+        let third = payload(&report(&srv, &tid, "attempt two"));
+        assert_eq!(third["acceptance_running"], true, "{third}");
+        let done = wait_until(&srv, &tid, |s| s["task"]["status"] == "completed");
+        assert_eq!(done["task"]["acceptance_attempts"], 2);
+        assert_eq!(done["task"]["report"]["summary"], "attempt two");
+        assert_eq!(runs(&root), 2);
+    }
+
+    #[test]
+    fn cancelling_the_task_kills_the_running_gate_and_its_children() {
+        let srv = TestServer::spawn_with_env(true, false, &[INLINE_WAIT_ENV]);
+        let root = srv._dir.path().join("root");
+        // A nested shell proves the whole process tree is stopped, not only the outer shell.
+        let tid = submit(&srv, "sh -c 'sleep 3; echo late > late.txt'");
+
+        let first = payload(&report(&srv, &tid, "done"));
+        assert_eq!(first["acceptance_running"], true, "{first}");
+        let (st, body) = http_request(
+            srv.port,
+            "POST",
+            &format!("/local/tasks/{tid}/cancel"),
+            &[("Content-Type", "application/json")],
+            Some(&json!({ "abort_inflight": true }).to_string()),
+        )
+        .unwrap();
+        assert_eq!(st, 200, "{body}");
+        let idle = wait_until(&srv, &tid, |s| {
+            s["mcp_heartbeat"]["acceptance_running"] == false
+        });
+        assert_eq!(idle["task"]["status"], "cancelled");
+        std::thread::sleep(Duration::from_secs(5));
+        assert!(
+            !root.join("late.txt").exists(),
+            "acceptance kept running after cancel"
+        );
+        assert_eq!(snapshot(&srv, &tid)["task"]["status"], "cancelled");
+    }
+
+    #[test]
+    fn reporting_failed_while_the_gate_runs_stops_it() {
+        let srv = TestServer::spawn_with_env(true, false, &[INLINE_WAIT_ENV]);
+        let root = srv._dir.path().join("root");
+        let tid = submit(&srv, "sh -c 'sleep 3; echo late > late.txt'");
+
+        let first = payload(&report(&srv, &tid, "done"));
+        assert_eq!(first["acceptance_running"], true, "{first}");
+        // Gemini gives up while the gate still runs: the task is terminal, so the gate must stop
+        // instead of holding the workspace and recording a late result.
+        let failed = report_status(&srv, &tid, "failed", "gave up");
+        assert_ne!(failed["result"]["isError"], true, "{failed}");
+        assert_eq!(payload(&failed)["status"], "failed", "{failed}");
+        let idle = wait_until(&srv, &tid, |s| {
+            s["mcp_heartbeat"]["acceptance_running"] == false
+        });
+        assert_eq!(idle["task"]["status"], "failed");
+        std::thread::sleep(Duration::from_secs(5));
+        assert!(
+            !root.join("late.txt").exists(),
+            "acceptance kept running after the task failed"
+        );
+        let snap = snapshot(&srv, &tid);
+        assert_eq!(snap["task"]["status"], "failed");
+        assert_eq!(snap["task"]["acceptance_attempts"], 0, "{snap}");
+    }
 }

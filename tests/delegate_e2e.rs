@@ -2,6 +2,7 @@ use std::fs;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -54,6 +55,14 @@ impl GatewayGuard {
     }
 
     async fn spawn_with_read_roots(enable_delegate: bool, read_roots: &[String]) -> Self {
+        Self::spawn_with(enable_delegate, read_roots, &[]).await
+    }
+
+    async fn spawn_with(
+        enable_delegate: bool,
+        read_roots: &[String],
+        envs: &[(&str, &str)],
+    ) -> Self {
         let dir = tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir(&root).unwrap();
@@ -84,6 +93,7 @@ impl GatewayGuard {
             cmd.arg("--enable-delegate");
         }
         cmd.env("GEMLATCH_WORKTREE_CACHE", &worktree_cache);
+        cmd.envs(envs.iter().copied());
         let mut child = cmd
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -150,6 +160,8 @@ enum MockMode {
     LoginRedirect,
     RateLimited,
     ApprovalCard,
+    /// Counts prompts: claims the task and goes idle, then reports only when nudged.
+    SlowAcceptanceNudge(Arc<AtomicUsize>),
     TimeoutGenerating,
     LostSendConfirmation,
     FallbackReply(String),
@@ -180,6 +192,10 @@ async fn respond_to_task(
     mode: MockMode,
     nonce_replies: &Mutex<Option<[String; 2]>>,
 ) {
+    if let MockMode::SlowAcceptanceNudge(prompts) = &mode {
+        respond_after_nudges(gw_port, key, task_id, prompts).await;
+        return;
+    }
     let claim_body = json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": { "name": "get_pending_task", "arguments": { "task_id": task_id } }
@@ -244,6 +260,39 @@ async fn respond_to_task(
     })
     .to_string();
     mcp_post(gw_port, key, &done_body).await;
+}
+
+/// Initial prompt: claim only, so the watchdog has to nudge. First nudge: report, which starts a
+/// gate that outlives the inline wait and fails in the background. Second nudge: report again to
+/// receive the stored failure, then once more to start the passing retry.
+async fn respond_after_nudges(gw_port: u16, key: &str, task_id: &str, prompts: &AtomicUsize) {
+    let call = |name: &str, arguments: Value| {
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        })
+        .to_string()
+    };
+    let report = call(
+        "report_task_done",
+        json!({ "task_id": task_id, "status": "completed", "summary": "Mock Gemini finished." }),
+    );
+    match prompts.fetch_add(1, Ordering::SeqCst) {
+        0 => {
+            mcp_post(
+                gw_port,
+                key,
+                &call("get_pending_task", json!({ "task_id": task_id })),
+            )
+            .await
+        }
+        1 => mcp_post(gw_port, key, &report).await,
+        _ => {
+            let failure = mcp_post_resp(gw_port, key, &report).await;
+            assert!(failure.contains("ACCEPTANCE GATE FAILED"), "{failure}");
+            mcp_post(gw_port, key, &report).await;
+        }
+    }
 }
 
 async fn spawn_mock_chrome(
@@ -367,6 +416,7 @@ async fn spawn_mock_chrome(
                                         | MockMode::CrossReviewBlocker
                                         | MockMode::CrossReviewApprovalCard
                                         | MockMode::ApprovalCard
+                                        | MockMode::SlowAcceptanceNudge(_)
                                         | MockMode::NonceReply { .. }
                                 ) {
                                     let tid = tid.to_owned();
@@ -426,6 +476,9 @@ async fn spawn_mock_chrome(
                                     }
                                     MockMode::TimeoutGenerating if prompt_sent => {
                                         Some(TIMEOUT_PARTIAL.to_owned())
+                                    }
+                                    MockMode::SlowAcceptanceNudge(_) if prompt_sent => {
+                                        Some("Working on it.".to_owned())
                                     }
                                     MockMode::FallbackReply(r) if prompt_sent => {
                                         let tid = last_task_id.lock().unwrap();
@@ -1195,12 +1248,13 @@ async fn login_approval_and_timeout_exit_cleanly_without_leaking_active_task() {
     .await
     .unwrap();
     assert_eq!(snapshot["task"]["status"], "needs_human");
-    assert!(
-        snapshot["mcp_heartbeat"]["in_flight_calls"]
-            .as_u64()
-            .unwrap()
-            > 0
+    // needs_human is terminal, so it also stops the acceptance gate that was still running in
+    // the background; no attempt is recorded for the interrupted run.
+    assert_eq!(
+        snapshot["mcp_heartbeat"]["acceptance_running"], false,
+        "{snapshot}"
     );
+    assert_eq!(snapshot["task"]["acceptance_attempts"], 0, "{snapshot}");
     assert!(
         gw.active_task_id().await.is_none(),
         "approval card must finalize task"
@@ -3173,4 +3227,58 @@ async fn delegate_attach_validates_policy_uploads_before_send_and_fails_closed_o
         !evs_fail.iter().any(|e| e.starts_with("insertText:")),
         "must never send prompt when attachment preview fails: {evs_fail:?}"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn background_acceptance_failure_is_nudged_again_after_the_first_nudge() {
+    // Without the second nudge the watchdog would give up when the first nudge's 30 s window
+    // ends, although the failed gate was waiting to be delivered (exit 7).
+    let gw = GatewayGuard::spawn_with(true, &[], &[("GEMLATCH_ACCEPTANCE_WAIT_MS", "300")]).await;
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let (cdp_port, inserted) = spawn_mock_chrome(
+        gw.port,
+        gw.key.clone(),
+        MockMode::SlowAcceptanceNudge(prompts.clone()),
+    )
+    .await;
+    let out = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "Implement X".into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        cdp_port.to_string(),
+        "--acceptance".into(),
+        "echo run >> runs.txt; sleep 1; test $(wc -l < runs.txt) -ge 2".into(),
+        "--timeout-sec".into(),
+        "60".into(),
+        "--format".into(),
+        "json".into(),
+    ])
+    .await;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["status"], "completed");
+    assert_eq!(report["acceptance_attempts"], 2, "{report}");
+    let nudges = inserted
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|text| text.starts_with("Please call report_task_done"))
+        .count();
+    assert_eq!(
+        nudges, 2,
+        "one nudge, plus one after the background failure"
+    );
+    assert_eq!(prompts.load(Ordering::SeqCst), 3);
+    let runs = fs::read_to_string(gw._dir.path().join("root").join("runs.txt")).unwrap();
+    assert_eq!(runs.lines().count(), 2, "one gate run per attempt");
 }
