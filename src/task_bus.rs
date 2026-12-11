@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -10,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use thiserror::Error;
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 use crate::guard::truncate_utf8;
 use crate::redact::{Redactor, TextKind};
@@ -335,6 +337,10 @@ pub struct ToolTrace {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct McpHeartbeat {
     pub in_flight_calls: usize,
+    /// True while an acceptance gate for the task runs in the background after
+    /// `report_task_done` returned early. Clients must keep waiting meanwhile.
+    #[serde(default)]
+    pub acceptance_running: bool,
     pub total_calls_for_task: u64,
     pub last_tool_name: Option<String>,
     pub last_activity_at: Option<String>,
@@ -366,6 +372,17 @@ pub struct TaskBus {
     notify_tx: watch::Sender<u64>,
     redactor: RwLock<Arc<Redactor>>,
     global_storage: Option<PathBuf>,
+    acceptance_runs: Mutex<HashMap<String, AcceptanceRun>>,
+}
+
+/// Result of one acceptance-gate run: the `report_task_done` payload, or an error message.
+pub type AcceptanceOutcome = Result<String, String>;
+
+/// An acceptance gate running in the background for one task. Kept in memory only, so a
+/// gateway restart never leaves a task flagged as running a gate.
+struct AcceptanceRun {
+    cancel: CancellationToken,
+    outcome: watch::Receiver<Option<AcceptanceOutcome>>,
 }
 
 impl TaskBus {
@@ -391,7 +408,70 @@ impl TaskBus {
             notify_tx,
             redactor: RwLock::new(Arc::new(Redactor::default())),
             global_storage: None,
+            acceptance_runs: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Returns the task's acceptance run, starting it with `start` when none is registered.
+    /// One run per attempt: callers that arrive while a run is active join it. Finished runs of
+    /// other tasks are dropped here.
+    pub fn acceptance_run(
+        &self,
+        task_id: &str,
+        start: impl FnOnce(CancellationToken) -> watch::Receiver<Option<AcceptanceOutcome>>,
+    ) -> watch::Receiver<Option<AcceptanceOutcome>> {
+        let mut runs = self
+            .acceptance_runs
+            .lock()
+            .expect("acceptance run lock poisoned");
+        runs.retain(|id, run| id == task_id || run.outcome.borrow().is_none());
+        if let Some(run) = runs.get(task_id) {
+            return run.outcome.clone();
+        }
+        let cancel = CancellationToken::new();
+        let outcome = start(cancel.clone());
+        runs.insert(
+            task_id.to_owned(),
+            AcceptanceRun {
+                cancel,
+                outcome: outcome.clone(),
+            },
+        );
+        outcome
+    }
+
+    /// Removes and returns a finished acceptance result that has not been delivered yet.
+    pub fn take_acceptance_outcome(&self, task_id: &str) -> Option<AcceptanceOutcome> {
+        let mut runs = self
+            .acceptance_runs
+            .lock()
+            .expect("acceptance run lock poisoned");
+        let finished = runs
+            .get(task_id)
+            .and_then(|run| run.outcome.borrow().clone())?;
+        runs.remove(task_id);
+        Some(finished)
+    }
+
+    /// Whether an acceptance gate for `task_id` is still running in the background.
+    pub fn acceptance_running(&self, task_id: &str) -> bool {
+        self.acceptance_runs
+            .lock()
+            .expect("acceptance run lock poisoned")
+            .get(task_id)
+            .is_some_and(|run| run.outcome.borrow().is_none())
+    }
+
+    /// Stops a background acceptance run (its process tree is killed through the token).
+    pub(crate) fn stop_acceptance_run(&self, task_id: &str) {
+        let run = self
+            .acceptance_runs
+            .lock()
+            .expect("acceptance run lock poisoned")
+            .remove(task_id);
+        if let Some(run) = run {
+            run.cancel.cancel();
+        }
     }
 
     /// Opens the gateway store, using pre-upgrade workspace history on first use.
@@ -702,6 +782,10 @@ impl TaskBus {
             acceptance_passed,
             symbol_summary,
         } = submission;
+        // Every reported status is terminal, so a gate still running in the background (Gemini
+        // gave up or asked a question before it finished) must stop and release the workspace.
+        // The gate's own pass/fail records go through record_acceptance_*, not this function.
+        self.stop_acceptance_run(task_id);
         let mut guard = self.state.lock().expect("task bus mutex poisoned");
         let mut next_data = guard.data.clone();
         let index = next_data
@@ -900,6 +984,7 @@ impl TaskBus {
     }
 
     pub fn cancel_task(&self, task_id: &str) -> Result<TaskRecord, TaskBusError> {
+        self.stop_acceptance_run(task_id);
         let mut guard = self.state.lock().expect("task bus mutex poisoned");
         let mut next_data = guard.data.clone();
         let index = next_data
@@ -936,6 +1021,8 @@ impl TaskBus {
                 req.status
             )));
         }
+        // Any terminal transition ends a background acceptance gate for the task.
+        self.stop_acceptance_run(task_id);
         let mut guard = self.state.lock().expect("task bus mutex poisoned");
         let mut next_data = guard.data.clone();
         let index = next_data
@@ -1018,6 +1105,7 @@ impl TaskBus {
 
     pub fn public_snapshot(&self, mut snapshot: TaskSnapshot) -> TaskSnapshot {
         Self::redact_task(&self.redactor(), &mut snapshot.task);
+        snapshot.mcp_heartbeat.acceptance_running = self.acceptance_running(&snapshot.task.task_id);
         snapshot
     }
 

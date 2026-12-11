@@ -15,7 +15,7 @@ use crate::redact::Redactor;
 use crate::sandbox::{ReadRoot, ReadRootSpec, SandboxPath};
 use crate::snapshot::SnapshotManager;
 use crate::state::WorkspaceLedger;
-use crate::task_bus::{ReportStatus, TaskBus};
+use crate::task_bus::TaskBus;
 use crate::write_fence::WriteFence;
 
 mod args;
@@ -150,6 +150,10 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
             .with_annotations(ToolAnnotations::new().read_only(true).destructive(false));
 
             let report_schema = schemars::schema_for!(ReportTaskDoneArgs).to_value();
+            // Keep this definition stable: Gemini Web was observed to ask for approval again
+            // ("Always allow" stopped applying) after this tool's description changed. Explain
+            // acceptance behaviour in the get_pending_task protocol and in report_task_done
+            // responses instead.
             let report_tool = Tool::new(
                 "report_task_done",
                 "Report completion, failure, or clarifying questions for build, test, or untemplated delegated tasks.",
@@ -395,24 +399,9 @@ impl McpServer {
                 .unwrap_or(60_000)
                 .min(300_000)
                 .saturating_add(5_000)
-        } else if request.name == "report_task_done" {
-            let parsed = request.arguments.clone().and_then(|a| {
-                serde_json::from_value::<ReportTaskDoneArgs>(serde_json::Value::Object(a)).ok()
-            });
-            if let Some(args) = parsed
-                && args.status == ReportStatus::Completed
-                && let Some(bus) = core.task_bus()
-                && let Ok(snap) = bus.get_task(&args.task_id)
-                && !snap.task.acceptance_commands.is_empty()
-            {
-                acceptance_guard_timeout_ms(
-                    snap.task.acceptance_timeout_sec,
-                    snap.task.acceptance_commands.len(),
-                )
-            } else {
-                HARD_TIMEOUT_MS
-            }
         } else {
+            // report_task_done included: a slow acceptance gate continues in the background
+            // and the call returns within the ordinary contract (see await_acceptance_gate).
             HARD_TIMEOUT_MS
         };
         let output = self.guard.run_with_limit(id, timeout_ms, async move {
@@ -527,14 +516,6 @@ fn text_output(output: ToolText) -> ToolOutput {
         )));
     }
     ToolOutput { content, is_error }
-}
-
-fn acceptance_guard_timeout_ms(acceptance_timeout_sec: u64, cmd_count: usize) -> u64 {
-    acceptance_timeout_sec
-        .saturating_mul(cmd_count as u64)
-        .saturating_add(30)
-        .min(3600)
-        .saturating_mul(1000)
 }
 
 fn arguments<A: DeserializeOwned>(arguments: Option<JsonObject>) -> Result<A, McpError> {
@@ -678,6 +659,9 @@ pub struct AgentTools {
     fence: WriteFence,
     isolation_branch: Option<String>,
     cargo_target_dir: Option<PathBuf>,
+    /// How long report_task_done waits inline for an acceptance gate before returning
+    /// `acceptance_running` (GEMLATCH_ACCEPTANCE_WAIT_MS, default 15 s, at most 18 s).
+    acceptance_wait: std::time::Duration,
     retired: std::sync::atomic::AtomicBool,
 }
 
@@ -755,6 +739,7 @@ impl AgentTools {
             fence,
             isolation_branch: None,
             cargo_target_dir: None,
+            acceptance_wait: acceptance_wait_from_env(),
             retired: std::sync::atomic::AtomicBool::new(false),
         })
     }
@@ -916,4 +901,17 @@ impl AgentTools {
     pub fn root(&self) -> &Path {
         self.sandbox.root()
     }
+}
+
+const DEFAULT_ACCEPTANCE_WAIT_MS: u64 = 15_000;
+/// Keeps report_task_done inside the ordinary HARD_TIMEOUT_MS tool contract.
+const MAX_ACCEPTANCE_WAIT_MS: u64 = 18_000;
+
+fn acceptance_wait_from_env() -> std::time::Duration {
+    let ms = std::env::var("GEMLATCH_ACCEPTANCE_WAIT_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_ACCEPTANCE_WAIT_MS)
+        .min(MAX_ACCEPTANCE_WAIT_MS);
+    std::time::Duration::from_millis(ms)
 }

@@ -2,9 +2,7 @@
 mod mcp_tests {
     use crate::guard::{ExecutionGuard, HARD_TIMEOUT_MS};
     use crate::task_bus::{SubmitTaskRequest, TaskBus, TaskTemplate};
-    use crate::tools::{
-        AgentTools, CodeSearchArgs, McpServer, acceptance_guard_timeout_ms, tool_definitions,
-    };
+    use crate::tools::{AgentTools, CodeSearchArgs, McpServer, tool_definitions};
     use rmcp::ServerHandler;
     use rmcp::model::*;
     use std::fs;
@@ -381,13 +379,6 @@ mod mcp_tests {
         );
         assert_eq!(server.guard.cancel_all(), 0);
         drop(lock);
-    }
-
-    #[test]
-    fn acceptance_guard_timeout_scales_across_multiple_commands_up_to_one_hour() {
-        assert_eq!(acceptance_guard_timeout_ms(180, 1), 210_000);
-        assert_eq!(acceptance_guard_timeout_ms(300, 3), 930_000);
-        assert_eq!(acceptance_guard_timeout_ms(600, 10), 3_600_000);
     }
 
     #[test]

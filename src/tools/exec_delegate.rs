@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use tokio_util::sync::CancellationToken;
 
 use super::args::{GetPendingTaskArgs, ReportTaskDoneArgs, ScopedExecArgs, ShellExecArgs};
@@ -7,8 +9,8 @@ use crate::redact::{PLACEHOLDER_PREFIX, TextKind, text_kind_for_command};
 use crate::shell::Shell;
 use crate::state::CommandRecord;
 use crate::task_bus::{
-    AcceptanceCommandResult, AcceptanceRecordInput, ReportStatus, ReportSubmission, TaskStatus,
-    TaskTemplate, result_delimiters,
+    AcceptanceCommandResult, AcceptanceRecordInput, ReportStatus, ReportSubmission, TaskRecord,
+    TaskStatus, TaskTemplate, result_delimiters,
 };
 
 impl AgentTools {
@@ -49,7 +51,7 @@ impl AgentTools {
             protocol_parts.push(instr.clone());
         }
         let acceptance_gate_notice = if !read_only && !task.acceptance_commands.is_empty() {
-            let notice = "ACCEPTANCE GATE: When you call report_task_done(status=\"completed\"), the gateway will automatically execute acceptance_commands on the server. If any command fails, the task remains Running and will be returned to you with failure details to fix.".to_owned();
+            let notice = "ACCEPTANCE GATE: When you call report_task_done(status=\"completed\"), the gateway will automatically execute acceptance_commands on the server. If any command fails, the task remains Running and will be returned to you with failure details to fix. Slow commands keep running in the background: if report_task_done returns acceptance_running=true, do not edit files and call report_task_done again with the same arguments to wait for the result.".to_owned();
             protocol_parts.push(notice.clone());
             Some(notice)
         } else {
@@ -130,7 +132,7 @@ impl AgentTools {
     }
 
     pub async fn report_task_done(
-        &self,
+        self: &Arc<Self>,
         args: ReportTaskDoneArgs,
         cancel: CancellationToken,
     ) -> String {
@@ -144,7 +146,7 @@ impl AgentTools {
     }
 
     pub(super) async fn report_task_done_inner(
-        &self,
+        self: &Arc<Self>,
         args: ReportTaskDoneArgs,
         cancel: CancellationToken,
     ) -> ToolResult<String> {
@@ -187,6 +189,10 @@ impl AgentTools {
                 })
                 .to_string());
             }
+            // A background acceptance run finished since the last call: deliver its result.
+            if let Some(outcome) = bus.take_acceptance_outcome(&args.task_id) {
+                return outcome.map_err(problem);
+            }
             if task.status.is_terminal() {
                 return Err(problem(format!(
                     "task {} is already finalized with status {:?}",
@@ -194,213 +200,9 @@ impl AgentTools {
                 )));
             }
             if !task.acceptance_commands.is_empty() {
-                let _operation = tokio::select! {
-                    _ = cancel.cancelled() => return Err(problem("execution was cancelled")),
-                    operation = self.mutation.lock() => operation,
-                };
-                self.check_mutation()?;
-                let cwd = if let Some(ref dir) = task.acceptance_cwd {
-                    Some(crate::shell::resolve_cwd_with_sandbox(
-                        &self.sandbox,
-                        Some(dir),
-                    )?)
-                } else {
-                    None
-                };
-                let timeout_ms = task
-                    .acceptance_timeout_sec
-                    .clamp(1, 600)
-                    .saturating_mul(1000);
-                let gate_started = std::time::Instant::now();
-                let mut results = Vec::with_capacity(task.acceptance_commands.len());
-                for cmd in &task.acceptance_commands {
-                    if cancel.is_cancelled() {
-                        return Err(problem("execution was cancelled"));
-                    }
-                    let cmd_started = std::time::Instant::now();
-                    if cmd.contains(PLACEHOLDER_PREFIX) {
-                        return Err(problem(
-                            "acceptance command contains a redaction placeholder; submit a new task using environment references",
-                        ));
-                    }
-                    let kind = text_kind_for_command(cmd);
-                    let mut res = if let Some(preset_spec) = cmd.strip_prefix("preset:") {
-                        let mut parts = preset_spec.split_whitespace();
-                        let preset_name = parts.next().unwrap_or("");
-                        let preset_args: Vec<String> = parts.map(str::to_owned).collect();
-                        if preset_name.is_empty() {
-                            AcceptanceCommandResult {
-                                command: cmd.clone(),
-                                passed: false,
-                                exit_code: None,
-                                timed_out: false,
-                                duration_ms: cmd_started.elapsed().as_millis() as u64,
-                                output_tail: "empty preset name".to_owned(),
-                            }
-                        } else {
-                            match self
-                                .executor
-                                .execute_with_override(
-                                    preset_name,
-                                    &preset_args,
-                                    cwd.as_deref(),
-                                    timeout_ms,
-                                    cancel.clone(),
-                                )
-                                .await
-                            {
-                                Ok(exec_res) => AcceptanceCommandResult {
-                                    command: cmd.clone(),
-                                    passed: exec_res.passed(),
-                                    exit_code: exec_res.exit_code,
-                                    timed_out: exec_res.status == crate::exec::ExecStatus::TimedOut,
-                                    duration_ms: exec_res.elapsed_ms as u64,
-                                    output_tail: {
-                                        redacted += exec_res.redacted;
-                                        exec_res.output
-                                    },
-                                },
-                                Err(err) => AcceptanceCommandResult {
-                                    command: cmd.clone(),
-                                    passed: false,
-                                    exit_code: None,
-                                    timed_out: false,
-                                    duration_ms: cmd_started.elapsed().as_millis() as u64,
-                                    output_tail: err.to_string(),
-                                },
-                            }
-                        }
-                    } else {
-                        match crate::shell::execute_configured(
-                            &self.sandbox,
-                            cmd,
-                            task.acceptance_cwd.as_deref(),
-                            Shell::platform_default(),
-                            (Some(timeout_ms), crate::shell::MAX_ACCEPTANCE_TIMEOUT_MS),
-                            cancel.clone(),
-                            self.cargo_target_dir.as_deref(),
-                        )
-                        .await
-                        {
-                            Ok(mut proc_res) => {
-                                redacted += self.redactor.filter_process(kind, &mut proc_res);
-                                let mut combined = String::new();
-                                if !proc_res.stdout.is_empty() {
-                                    combined.push_str(&proc_res.stdout);
-                                }
-                                if !proc_res.stderr.is_empty() {
-                                    if !combined.is_empty() && !combined.ends_with('\n') {
-                                        combined.push('\n');
-                                    }
-                                    combined.push_str(&proc_res.stderr);
-                                }
-                                AcceptanceCommandResult {
-                                    command: cmd.clone(),
-                                    passed: !proc_res.timed_out
-                                        && !proc_res.cancelled
-                                        && proc_res.exit_code == Some(0),
-                                    exit_code: proc_res.exit_code,
-                                    timed_out: proc_res.timed_out,
-                                    duration_ms: proc_res.duration_ms,
-                                    output_tail: combined,
-                                }
-                            }
-                            Err(err) => AcceptanceCommandResult {
-                                command: cmd.clone(),
-                                passed: false,
-                                exit_code: None,
-                                timed_out: false,
-                                duration_ms: cmd_started.elapsed().as_millis() as u64,
-                                output_tail: err.to_string(),
-                            },
-                        }
-                    };
-                    let (command, hits) = self.redactor.redact_counted(kind, &res.command);
-                    redacted += hits;
-                    res.command = command;
-                    let (output, hits) = self.redactor.redact_counted(kind, &res.output_tail);
-                    redacted += hits;
-                    res.output_tail = tail_utf8(&output, 4096);
-                    results.push(res);
-                }
-                if cancel.is_cancelled() {
-                    return Err(problem("execution was cancelled"));
-                }
-                let total_duration_ms = gate_started.elapsed().as_millis() as u64;
-                if results.iter().all(|r| r.passed) {
-                    let (symbols, hits) = self
-                        .task_symbols(task.base_head.as_deref(), cancel.clone())
-                        .await;
-                    redacted += hits;
-                    let record = bus.record_acceptance_pass_and_complete(
-                        &args.task_id,
-                        AcceptanceRecordInput {
-                            total_duration_ms,
-                            results,
-                            summary: args.summary,
-                            changed_files: args.changed_files,
-                            verification: args.verification,
-                            blockers: args.blockers,
-                            questions: args.questions,
-                            risk_points: args.risk_points,
-                            symbol_summary: symbols,
-                        },
-                    )?;
-                    return Ok(json_with_count(
-                        serde_json::json!({
-                            "recorded": true,
-                            "task_id": record.task_id,
-                            "status": record.status,
-                            "acceptance_passed": true,
-                            "acceptance_attempts": record.acceptance_attempts,
-                            "isolation_branch": record.isolation_branch,
-                            "symbol_summary": record.report.as_ref().and_then(|report| report.symbol_summary.as_ref()),
-                        }),
-                        redacted,
-                    ));
-                }
-                let failure_details = results
-                    .iter()
-                    .filter(|r| !r.passed)
-                    .map(|r| {
-                        format!(
-                            "- command: {}\n  exit_code: {:?}, timed_out: {}\n  output_tail:\n{}",
-                            r.command, r.exit_code, r.timed_out, r.output_tail
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let (record, exhausted, attempt_num) = bus.record_acceptance_failure(
-                    &args.task_id,
-                    AcceptanceRecordInput {
-                        total_duration_ms,
-                        results,
-                        summary: args.summary,
-                        changed_files: args.changed_files,
-                        verification: args.verification,
-                        blockers: args.blockers,
-                        questions: args.questions,
-                        risk_points: args.risk_points,
-                        symbol_summary: None,
-                    },
-                )?;
-                let error = if exhausted {
-                    format!(
-                        "ACCEPTANCE GATE EXHAUSTED ({attempt_num}/{}):\n{failure_details}",
-                        record.max_acceptance_retries
-                    )
-                } else {
-                    format!(
-                        "ACCEPTANCE GATE FAILED (attempt {attempt_num}/{}). Task is NOT completed yet (status remains Running). Please fix the failures below and call report_task_done(status=\"completed\") again:\n{failure_details}",
-                        record.max_acceptance_retries
-                    )
-                };
-                return Ok(json_with_count(
-                    serde_json::json!({
-                        "recorded": false, "task_id": record.task_id, "status": record.status, "error": error
-                    }),
-                    redacted,
-                ));
+                return self
+                    .await_acceptance_gate(task, args, redacted, cancel)
+                    .await;
             }
         }
         let symbols = if args.status == ReportStatus::Completed {
@@ -431,6 +233,294 @@ impl AgentTools {
                 "status": record.status,
                 "isolation_branch": record.isolation_branch,
                 "symbol_summary": record.report.as_ref().and_then(|report| report.symbol_summary.as_ref()),
+            }),
+            redacted,
+        ))
+    }
+
+    /// Runs the acceptance gate in the background and waits up to `acceptance_wait` for it.
+    /// The run outlives this MCP request, so a slow gate cannot run past the client's per-call
+    /// deadline: the caller gets `acceptance_running` and calls `report_task_done` again to wait.
+    /// A pass completes the task even if nobody calls again.
+    async fn await_acceptance_gate(
+        self: &Arc<Self>,
+        task: TaskRecord,
+        args: ReportTaskDoneArgs,
+        redacted: usize,
+        cancel: CancellationToken,
+    ) -> ToolResult<String> {
+        let bus = self
+            .task_bus
+            .as_ref()
+            .ok_or_else(|| problem("delegate task bus is not enabled"))?;
+        let task_id = task.task_id.clone();
+        let mut outcome = bus.acceptance_run(&task_id, |run_cancel| {
+            let (sender, receiver) = tokio::sync::watch::channel(None);
+            let tools = Arc::clone(self);
+            let runtime = tokio::runtime::Handle::current();
+            // Drive the gate on a blocking thread like the MCP dispatcher does, so filesystem
+            // work never blocks a runtime thread.
+            tokio::task::spawn_blocking(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    runtime.block_on(tools.run_acceptance_gate(task, args, redacted, run_cancel))
+                }));
+                let outcome = match result {
+                    Ok(result) => result.map_err(|error| error.to_string()),
+                    Err(_) => Err("acceptance run panicked".to_owned()),
+                };
+                let _ = sender.send(Some(outcome));
+            });
+            receiver
+        });
+        let waited = tokio::select! {
+            _ = cancel.cancelled() => return Err(problem("execution was cancelled")),
+            waited = tokio::time::timeout(self.acceptance_wait, outcome.wait_for(Option::is_some)) => waited,
+        };
+        match waited {
+            Ok(Ok(result)) => {
+                let result = result
+                    .clone()
+                    .unwrap_or_else(|| Err("missing acceptance result".to_owned()));
+                bus.take_acceptance_outcome(&task_id);
+                result.map_err(problem)
+            }
+            Ok(Err(_)) => {
+                bus.stop_acceptance_run(&task_id);
+                Err(problem("acceptance run ended without a result"))
+            }
+            Err(_) => Ok(json_with_count(
+                serde_json::json!({
+                    "recorded": false,
+                    "task_id": task_id,
+                    "status": TaskStatus::Running,
+                    "acceptance_running": true,
+                    "message": format!(
+                        "Acceptance commands are still running on the host. Do not edit files until they finish. Call report_task_done again with the same arguments to wait for the result (each call waits up to {} s).",
+                        self.acceptance_wait.as_secs().max(1)
+                    ),
+                }),
+                redacted,
+            )),
+        }
+    }
+
+    /// One acceptance-gate attempt: runs every command, then records a pass (completing the
+    /// task) or a failure on the task bus, and returns the `report_task_done` payload.
+    async fn run_acceptance_gate(
+        self: Arc<Self>,
+        task: TaskRecord,
+        args: ReportTaskDoneArgs,
+        mut redacted: usize,
+        cancel: CancellationToken,
+    ) -> ToolResult<String> {
+        let bus = self
+            .task_bus
+            .as_ref()
+            .ok_or_else(|| problem("delegate task bus is not enabled"))?;
+        let _operation = tokio::select! {
+            _ = cancel.cancelled() => return Err(problem("execution was cancelled")),
+            operation = self.mutation.lock() => operation,
+        };
+        self.check_mutation()?;
+        let cwd = if let Some(ref dir) = task.acceptance_cwd {
+            Some(crate::shell::resolve_cwd_with_sandbox(
+                &self.sandbox,
+                Some(dir),
+            )?)
+        } else {
+            None
+        };
+        let timeout_ms = task
+            .acceptance_timeout_sec
+            .clamp(1, 600)
+            .saturating_mul(1000);
+        let gate_started = std::time::Instant::now();
+        let mut results = Vec::with_capacity(task.acceptance_commands.len());
+        for cmd in &task.acceptance_commands {
+            if cancel.is_cancelled() {
+                return Err(problem("execution was cancelled"));
+            }
+            let cmd_started = std::time::Instant::now();
+            if cmd.contains(PLACEHOLDER_PREFIX) {
+                return Err(problem(
+                    "acceptance command contains a redaction placeholder; submit a new task using environment references",
+                ));
+            }
+            let kind = text_kind_for_command(cmd);
+            let mut res = if let Some(preset_spec) = cmd.strip_prefix("preset:") {
+                let mut parts = preset_spec.split_whitespace();
+                let preset_name = parts.next().unwrap_or("");
+                let preset_args: Vec<String> = parts.map(str::to_owned).collect();
+                if preset_name.is_empty() {
+                    AcceptanceCommandResult {
+                        command: cmd.clone(),
+                        passed: false,
+                        exit_code: None,
+                        timed_out: false,
+                        duration_ms: cmd_started.elapsed().as_millis() as u64,
+                        output_tail: "empty preset name".to_owned(),
+                    }
+                } else {
+                    match self
+                        .executor
+                        .execute_with_override(
+                            preset_name,
+                            &preset_args,
+                            cwd.as_deref(),
+                            timeout_ms,
+                            cancel.clone(),
+                        )
+                        .await
+                    {
+                        Ok(exec_res) => AcceptanceCommandResult {
+                            command: cmd.clone(),
+                            passed: exec_res.passed(),
+                            exit_code: exec_res.exit_code,
+                            timed_out: exec_res.status == crate::exec::ExecStatus::TimedOut,
+                            duration_ms: exec_res.elapsed_ms as u64,
+                            output_tail: {
+                                redacted += exec_res.redacted;
+                                exec_res.output
+                            },
+                        },
+                        Err(err) => AcceptanceCommandResult {
+                            command: cmd.clone(),
+                            passed: false,
+                            exit_code: None,
+                            timed_out: false,
+                            duration_ms: cmd_started.elapsed().as_millis() as u64,
+                            output_tail: err.to_string(),
+                        },
+                    }
+                }
+            } else {
+                match crate::shell::execute_configured(
+                    &self.sandbox,
+                    cmd,
+                    task.acceptance_cwd.as_deref(),
+                    Shell::platform_default(),
+                    (Some(timeout_ms), crate::shell::MAX_ACCEPTANCE_TIMEOUT_MS),
+                    cancel.clone(),
+                    self.cargo_target_dir.as_deref(),
+                )
+                .await
+                {
+                    Ok(mut proc_res) => {
+                        redacted += self.redactor.filter_process(kind, &mut proc_res);
+                        let mut combined = String::new();
+                        if !proc_res.stdout.is_empty() {
+                            combined.push_str(&proc_res.stdout);
+                        }
+                        if !proc_res.stderr.is_empty() {
+                            if !combined.is_empty() && !combined.ends_with('\n') {
+                                combined.push('\n');
+                            }
+                            combined.push_str(&proc_res.stderr);
+                        }
+                        AcceptanceCommandResult {
+                            command: cmd.clone(),
+                            passed: !proc_res.timed_out
+                                && !proc_res.cancelled
+                                && proc_res.exit_code == Some(0),
+                            exit_code: proc_res.exit_code,
+                            timed_out: proc_res.timed_out,
+                            duration_ms: proc_res.duration_ms,
+                            output_tail: combined,
+                        }
+                    }
+                    Err(err) => AcceptanceCommandResult {
+                        command: cmd.clone(),
+                        passed: false,
+                        exit_code: None,
+                        timed_out: false,
+                        duration_ms: cmd_started.elapsed().as_millis() as u64,
+                        output_tail: err.to_string(),
+                    },
+                }
+            };
+            let (command, hits) = self.redactor.redact_counted(kind, &res.command);
+            redacted += hits;
+            res.command = command;
+            let (output, hits) = self.redactor.redact_counted(kind, &res.output_tail);
+            redacted += hits;
+            res.output_tail = tail_utf8(&output, 4096);
+            results.push(res);
+        }
+        if cancel.is_cancelled() {
+            return Err(problem("execution was cancelled"));
+        }
+        let total_duration_ms = gate_started.elapsed().as_millis() as u64;
+        if results.iter().all(|r| r.passed) {
+            let (symbols, hits) = self
+                .task_symbols(task.base_head.as_deref(), cancel.clone())
+                .await;
+            redacted += hits;
+            let record = bus.record_acceptance_pass_and_complete(
+                &args.task_id,
+                AcceptanceRecordInput {
+                    total_duration_ms,
+                    results,
+                    summary: args.summary,
+                    changed_files: args.changed_files,
+                    verification: args.verification,
+                    blockers: args.blockers,
+                    questions: args.questions,
+                    risk_points: args.risk_points,
+                    symbol_summary: symbols,
+                },
+            )?;
+            return Ok(json_with_count(
+                serde_json::json!({
+                    "recorded": true,
+                    "task_id": record.task_id,
+                    "status": record.status,
+                    "acceptance_passed": true,
+                    "acceptance_attempts": record.acceptance_attempts,
+                    "isolation_branch": record.isolation_branch,
+                    "symbol_summary": record.report.as_ref().and_then(|report| report.symbol_summary.as_ref()),
+                }),
+                redacted,
+            ));
+        }
+        let failure_details = results
+            .iter()
+            .filter(|r| !r.passed)
+            .map(|r| {
+                format!(
+                    "- command: {}\n  exit_code: {:?}, timed_out: {}\n  output_tail:\n{}",
+                    r.command, r.exit_code, r.timed_out, r.output_tail
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (record, exhausted, attempt_num) = bus.record_acceptance_failure(
+            &args.task_id,
+            AcceptanceRecordInput {
+                total_duration_ms,
+                results,
+                summary: args.summary,
+                changed_files: args.changed_files,
+                verification: args.verification,
+                blockers: args.blockers,
+                questions: args.questions,
+                risk_points: args.risk_points,
+                symbol_summary: None,
+            },
+        )?;
+        let error = if exhausted {
+            format!(
+                "ACCEPTANCE GATE EXHAUSTED ({attempt_num}/{}):\n{failure_details}",
+                record.max_acceptance_retries
+            )
+        } else {
+            format!(
+                "ACCEPTANCE GATE FAILED (attempt {attempt_num}/{}). Task is NOT completed yet (status remains Running). Please fix the failures below and call report_task_done(status=\"completed\") again:\n{failure_details}",
+                record.max_acceptance_retries
+            )
+        };
+        Ok(json_with_count(
+            serde_json::json!({
+                "recorded": false, "task_id": record.task_id, "status": record.status, "error": error
             }),
             redacted,
         ))

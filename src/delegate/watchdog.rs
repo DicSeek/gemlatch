@@ -1005,6 +1005,7 @@ async fn watchdog_loop(
     let mut stability = ReplyStability::default();
     let mut saved_partial_reply: Option<String> = None;
     let mut nudge_deadline: Option<Instant> = None;
+    let mut nudged_at_attempt: Option<u32> = None;
     let mut last_envelope: Option<TaskEnvelope> = None;
 
     loop {
@@ -1118,8 +1119,10 @@ async fn watchdog_loop(
             return Ok(page.finish_human(envelope, block, fallback).await);
         }
 
+        // A background acceptance gate keeps the task busy even with no MCP call in flight.
         let heartbeat_active = envelope.is_some_and(|env| {
             env.mcp_heartbeat.in_flight_calls > 0
+                || env.mcp_heartbeat.acceptance_running
                 || (!read_only && recent_activity(&env.mcp_heartbeat, Duration::from_secs(15)))
         });
         let has_new_reply =
@@ -1228,8 +1231,13 @@ async fn watchdog_loop(
             continue;
         }
 
-        if page.opts.nudge_once && nudge_deadline.is_none() {
+        // One nudge, plus one more after each new acceptance failure: a gate that failed in the
+        // background is delivered when Gemini calls report_task_done again.
+        let attempts = envelope.map_or(0, |env| env.task.acceptance_attempts);
+        let new_failure = nudged_at_attempt.is_some_and(|nudged| attempts > nudged);
+        if page.opts.nudge_once && (nudge_deadline.is_none() || new_failure) {
             stability.reset_idle();
+            nudged_at_attempt = Some(attempts);
             nudge_deadline = Some(Instant::now() + Duration::from_secs(30));
             let nudge = format!(
                 "Please call report_task_done for task_id=\"{}\" now.",
