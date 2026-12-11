@@ -99,7 +99,9 @@ impl AgentTools {
     ) -> &'a Path {
         self.sandbox
             .read_root_for(&resolved.path)
-            .map_or(fallback, |read_root| read_root.root.as_path())
+            .map(|read_root| read_root.root.as_path())
+            .or_else(|| self.sandbox.write_root_for(&resolved.path))
+            .unwrap_or(fallback)
     }
 
     pub(super) fn resolve_path(&self, input: &str) -> ToolResult<PathBuf> {

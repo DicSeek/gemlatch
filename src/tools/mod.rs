@@ -721,7 +721,8 @@ impl AgentTools {
             .with_unrestricted(unrestricted)
             .with_allow_broad_read_root(allow_broad_read_root)
             .with_protected_paths(protected_paths.clone())
-            .with_read_roots(combined_read_roots)?;
+            .with_read_roots(combined_read_roots)?
+            .with_write_roots(executor.extra_write_roots().to_vec())?;
         let snapshots = SnapshotManager::with_sandbox(sandbox.clone());
         let ledger = WorkspaceLedger::load(root)?
             .with_unrestricted(unrestricted)

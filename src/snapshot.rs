@@ -80,7 +80,7 @@ impl SnapshotManager {
                     let rel = rel.to_path_buf();
                     validate_relative_path(&rel)?;
                     (rel, None)
-                } else if self.sandbox.is_unrestricted() {
+                } else if self.sandbox.is_unrestricted() || self.sandbox.is_in_write_root(&resolved) {
                     let abs = crate::sandbox::strip_verbatim_prefix(&resolved)
                         .display()
                         .to_string();
@@ -160,12 +160,13 @@ impl SnapshotManager {
         for entry in manifest.files {
             validate_relative_path(&entry.original_relative_path)?;
             let target = if let Some(abs) = &entry.original_absolute_path {
-                if !self.sandbox.is_unrestricted() {
-                    return Err(SandboxError::OutsideRoot(PathBuf::from(abs)).into());
-                }
                 let abs_path = PathBuf::from(abs);
                 self.reject_symlink_leaf(&abs_path)?;
-                self.sandbox.resolve_for_write(&abs_path)?
+                let resolved = self.sandbox.resolve_for_write(&abs_path)?;
+                if !self.sandbox.is_unrestricted() && !self.sandbox.is_in_write_root(&resolved) {
+                    return Err(SandboxError::OutsideRoot(abs_path).into());
+                }
+                resolved
             } else {
                 let lexical_target = self.sandbox.root().join(&entry.original_relative_path);
                 self.reject_symlink_leaf(&lexical_target)?;
