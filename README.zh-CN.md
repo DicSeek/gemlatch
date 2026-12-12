@@ -96,3 +96,10 @@ Windows 一键 PowerShell 脚本（`start.ps1` / `stop.ps1` / `rotate-key.ps1`�
 ## 开源协议
 
 本项目基于 [GNU GPLv3](LICENSE)（`GPL-3.0-only`）开源。
+
+
+### v0.6.5 恢复与资源限制
+
+隔离任务在清理前保存并验证包含二进制内容的本地私有恢复补丁，使用单个交付提交包含任务范围内的完整改动。无法完成保全时返回 `artifact_status`、`retained_worktree` 和 `preservation_error`，并保留工作树。`/health` 与 `gemlatch doctor` 可查询未完成回滚和托管任务恢复诊断。未完成回滚会阻止其他写入；使用记录的快照 ID 重试 `rollback_last`，先补偿到操作前状态，再显式重试完整回滚。
+
+同一规范工作区由一个网关实例持有，跨端口同样约束。输入、队列和持久化记录受预算限制，超限时保留已有有效状态。期限、私有产物保留和恢复操作见[参考文档](docs/reference.md#v065-recovery-and-resource-policy)与[委派指南](docs/delegate-guide.md)。

@@ -121,7 +121,14 @@ async fn run(cli: Cli) -> AppResult<()> {
     let shutdown = CancellationToken::new();
     let guard = ExecutionGuard::new();
     let shared_tools = Arc::new(std::sync::RwLock::new(Arc::new(tools)));
+    let workspace_lock = gemlatch::runtime_state::WorkspaceLock::acquire(
+        shared_tools.read().expect("tools").root(),
+    )?;
     let manager = Arc::new(WorkspaceManager {
+        workspace_lock: std::sync::Mutex::new(std::collections::HashMap::from([(
+            shared_tools.read().expect("tools").root().to_path_buf(),
+            workspace_lock,
+        )])),
         current: shared_tools.clone(),
         switch_lock: tokio::sync::Mutex::new(()),
         allowlist_path: allowlist,
@@ -195,7 +202,7 @@ async fn main() {
             std::process::exit(run_wait(port, &task_id, timeout, format).await);
         }
         Some(Commands::DelegateWorker { task_id }) => {
-            std::process::exit(run_delegate_worker(&task_id).await)
+            std::process::exit(Box::pin(run_delegate_worker(&task_id)).await)
         }
         Some(Commands::Delegate(args)) => {
             let args = *args;
@@ -253,7 +260,7 @@ async fn main() {
                     worker_pid: (!args.detach).then(std::process::id),
                 }
             });
-            let code = run_delegate(DelegateOptions {
+            let code = Box::pin(run_delegate(DelegateOptions {
                 prompt,
                 constraints: args.constraints,
                 acceptance_criteria: args.acceptance_criteria,
@@ -294,7 +301,7 @@ async fn main() {
                 allowed_write_globs: args.allowed_write_globs,
                 forbidden_paths: args.forbidden_paths,
                 lease_owner: None,
-            })
+            }))
             .await;
             std::process::exit(code);
         }
@@ -318,7 +325,7 @@ async fn main() {
             } else {
                 Vec::new()
             };
-            let code = run_delegate_batch(BatchCliOptions {
+            let code = Box::pin(run_delegate_batch(BatchCliOptions {
                 batch_file: args.batch_file,
                 port: args.port,
                 cdp_port: args.cdp_port,
@@ -330,7 +337,7 @@ async fn main() {
                 report_path: args.report_path,
                 format,
                 selectors_path: args.selectors,
-            })
+            }))
             .await;
             std::process::exit(code);
         }
@@ -346,13 +353,13 @@ async fn main() {
                 DoctorCliFormat::Text => DoctorFormat::Text,
                 DoctorCliFormat::Json => DoctorFormat::Json,
             };
-            let code = run_doctor(DoctorOptions {
+            let code = Box::pin(run_doctor(DoctorOptions {
                 port: args.port,
                 cdp_port: args.cdp_port,
                 selectors_path: args.selectors,
                 format,
                 skip_cdp: args.skip_cdp,
-            })
+            }))
             .await;
             std::process::exit(code);
         }

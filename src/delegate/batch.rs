@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use crate::clock::Utc;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 

@@ -105,7 +105,7 @@ gemlatch delegate-batch --batch-file .gemlatch/batch.json --stop-on-error --web-
 当 Chrome 136+ 未以独立 `--user-data-dir` 开启 CDP `9222` 端口时，运行 `gemlatch doctor` 会定位到 `cdp_connection` 失败并给出可直接复制的启动 `Hint`：
 
 ```text
-[PASS] gateway: reachable on 127.0.0.1:3006 (version=0.5.2, tools=10, fs_mode=sandbox, root=D:\path\to\your\project)
+[PASS] gateway: reachable on 127.0.0.1:3006 (version=0.6.5, tools=10, fs_mode=sandbox, root=D:\path\to\your\project)
 [PASS] tunnel: active (ngrok, https://your-domain.ngrok-free.app)
 [PASS] delegate_mode: enable_delegate=true (get_pending_task & report_task_done active)
 [FAIL] cdp_connection: cannot connect to 127.0.0.1:9222: connection refused
@@ -120,7 +120,7 @@ Summary: 1 check(s) failed; resolve the Hint(s) above and re-run `gemlatch docto
 全部就绪时，`gemlatch doctor` 会输出完整 `[PASS]` 状态以及当前观测到的 `ui_mode`、`web_model`，并附带 `tunnel`（本地隧道轻量检测，未检测到时输出 `[WARN]` 而不阻塞退出码）与 `gemini_language`（检测页面 `lang` 属性，非 `en*` 时输出 `[WARN]` 提示切至 English (US)）两项检查：
 
 ```text
-[PASS] gateway: reachable on 127.0.0.1:3006 (version=0.5.2, tools=10, fs_mode=sandbox, root=D:\path\to\your\project)
+[PASS] gateway: reachable on 127.0.0.1:3006 (version=0.6.5, tools=10, fs_mode=sandbox, root=D:\path\to\your\project)
 [PASS] tunnel: active (ngrok, https://your-domain.ngrok-free.app)
 [PASS] delegate_mode: enable_delegate=true (get_pending_task & report_task_done active)
 [PASS] cdp_connection: connected to 127.0.0.1:9222 (2 page tab(s))
@@ -131,15 +131,25 @@ Summary: 1 check(s) failed; resolve the Hint(s) above and re-run `gemlatch docto
 Summary: all active checks passed (port=3006, cdp_port=9222, skip_cdp=false).
 ```
 
+上述示例启用 delegate、关闭 shell_exec/read_image，因此提供 10 个工具；实际数量随配置变化。
+
 ### 2.1 `--ui-mode` 与 `--web-model` 硬性门禁（Fail-Closed）
 
 `gemlatch delegate` 支持强制校验 Gemini Web 的 UI 模式与模型名称，未达标时**直接取消远端任务并以退出码 `13`（`gate_mismatch`）拒发**，避免误在普通对话或非目标模型上空耗额度：
 
 - **参数优先级**：CLI 参数（`--ui-mode` / `--web-model`） > 环境变量（`GEMLATCH_UI_MODE` / `GEMLATCH_WEB_MODEL`） > 默认不强制（`None`，仅做空白裁剪）。
 - **匹配语义**：
-  - `--ui-mode`：忽略大小写的精确匹配（如 `task` / `chat`）。
+  - `--ui-mode`：忽略大小写的精确匹配（如 `task` / `chat`）。模式探测和切换共用同一套控件发现逻辑：优先使用 `selectors.toml` 的 `mode_button`，并兼容可见按钮、ARIA button/tab/menuitem 等语义控件；名称从精确文本、`aria-label`、`title`、显式 mode data 属性识别。控件必须位于输入区所属主区域，且可见、可操作、未禁用。当前状态由控件自身的 `aria-pressed`、`aria-selected`、`aria-current` 或明确的选中 class token 判断。发现 Task 按钮本身不会被当作已经处于 Task。
   - `--web-model`：支持逗号分隔或重复传参的候选模型列表（如 `"Pro,Thinking"`），按优先级依次匹配；按非字母数字分词，选择菜单项时优先精确匹配，再回退子集包含匹配。
 - **执行链路**：`ensure_ui_mode`（`--continue` 续接时若 DOM 切换栏不可见，可回退校验 `delegate-session.json` 中已保存的 `ui_mode`） → `ensure_web_model` → 发送前 `probe_page` 二次复核。
+
+若 Gemini 更新后无法发现模式控件，委派会继续 fail-closed 并返回退出码 `13`。可用 `gemlatch task probe-cdp --cdp-port 9222` 检查 `ui_mode`，或通过 `selectors.toml` 的 `mode_button` 配置经页面验证的选择器：
+
+```toml
+mode_button = ["gem-segmented-button button", "button[aria-pressed]"]
+```
+
+自定义选择器只影响控件发现；控件仍须通过可见性、可操作性、区域和选中状态检查。
 
 ```powershell
 # 同时要求处于 task 模式且使用指定模型
@@ -287,6 +297,13 @@ gemlatch wait <task_id> --timeout 600 --format json
 
 隔离 checkout 在系统缓存目录中从 `HEAD` 或 `--base-ref` 建立。原工作区的未提交改动不会进入 checkout。网关同一时刻持有一个租约，隔离期间外部工作区切换返回 `409 workspace_conflict`。`--share-cargo-target` 可复用原仓库的 Cargo 构建目录。
 
-成功改动提交到 `gemlatch/<task_id>`，报告包含 `commit_sha`、`diff_stat` 和 `merge_command`。可用 `--export-patch-only` 导出文本补丁，含脱敏标记的补丁仅供检查。失败改动保存在网关的 `.runtime/<port>/reports/<task_id>.failed.patch`，避免在原仓库生成未跟踪文件。完整报告和冷却状态同样位于网关的 `.runtime/<port>/`。
+成功交付生成以任务 base 为父提交的单个完整提交，报告包含 `commit_sha`、`delivery_tree`、`diff_stat` 和 `merge_command`。此提交由 `refs/gemlatch/deliveries/<task_id>` 保持可达，原隔离分支历史不被重写。多提交和剩余未提交变更一起参与交付；子目录任务只交付约定目录内的内容。base 不再是 HEAD 的祖先、分支变化或验证失败时，不返回交付命令并保留 worktree。
+
+`--export-patch-only` 支持文本和二进制新增、修改及删除。`delivery_patch_path` 指向经过应用验证的原始交付补丁，位于 `.runtime/<port>/reports/recovery/<task_id>/`；在具有相同 base 的仓库中使用 `git apply --binary <delivery_patch_path>` 应用。`recovery_path` 指向完整 worktree 恢复补丁，包含交付范围外及被 Git 忽略的普通文件；`recovery_sha256` 是校验值。运行时目录和快照垃圾目录不参与此类 Git 交付。普通 `patch_path` 用于检查；`patch_applicable=false` 表示已脱敏或缺少二进制 payload，不能用于恢复。
+
+原始恢复产物可能含秘密，不经过文本脱敏，不应上传、粘贴到 MCP 报告或提供给不受信任调用方。其目录在 Unix 下限制为当前用户访问（0700，文件 0600），Windows 下取消继承权限并授予当前用户 SID 完全控制。它们一直保留，直到用户确认交付或恢复完成后显式清理。对外检查补丁执行脱敏且不包含 Git 二进制编码内容。 捕获和验证通过临时 Git index 完成，文件内容也会成为原仓库对象库中的 Git blob，因此原仓库及其 `.git` 目录必须属于相同受信任的本地访问边界；恢复目录权限不能隔离已共享的 Git 对象库。
+
+清理 worktree 前会重新捕获内容，验证持久化 manifest、产物哈希，并将恢复补丁应用到独立 Git index，比较完整树。`artifact_status=verified` 表示产物验证成功；`empty` 表示没有变更；`worktree_retained` 表示保全、交付或验证失败，`retained_worktree` 和 `preservation_error` 给出位置和原因。导出超过 8 MiB、写入失败、恢复校验失败或收集后发生新修改时，自动清理被阻止。解除磁盘、权限或大小限制并重新成功收集后才可重试清理，不能只删除错误标记。完整报告和冷却状态仍位于 `.runtime/<port>/`。
+
 
 `--detach` 输出任务 ID 和后台 worker PID。`wait` 仅读取回环长轮询和已持久化的报告，可反复运行。`wait` 超时会返回退出码 `5`，后台任务仍可继续。登录、CAPTCHA 和审批卡返回 `4`。模型限流返回 `15` 与 `retry_after_sec`，下次派单会跳过冷却中的 `--web-model` 候选项。

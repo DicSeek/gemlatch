@@ -96,3 +96,10 @@ This mode adds `get_pending_task`, `report_task_done`, and loopback Chrome CDP f
 ## License
 
 GNU GPLv3 (`GPL-3.0-only`) — see [LICENSE](LICENSE).
+
+
+### v0.6.5 recovery and limits
+
+Isolated tasks preserve verified private binary recovery patches before cleanup and deliver the complete scoped result as one commit. A retained worktree is reported explicitly; inspect `artifact_status`, `retained_worktree` and `preservation_error` before cleanup. `/health` and `gemlatch doctor` expose interrupted rollback and managed recovery diagnostics. A pending rollback blocks other writes; retry `rollback_last` with the recorded snapshot ID to compensate first, then explicitly retry the rollback.
+
+Only one gateway may own a canonical workspace at a time, including across ports. Input, queue and persistence budgets fail with controlled errors while keeping valid stored state. See [recovery and resource limits](docs/reference.md#v065-recovery-and-resource-policy) and the [delegate guide](docs/delegate-guide.md) for deadlines, private artifact retention and recovery operations.

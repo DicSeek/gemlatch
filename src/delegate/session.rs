@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use chrono::{SecondsFormat, Utc};
+use crate::clock::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
@@ -37,6 +37,12 @@ pub(super) struct DelegateSession {
 
 #[derive(Clone, Debug, Deserialize, serde::Serialize)]
 pub(super) struct HealthResponse {
+    #[serde(default)]
+    pub(super) managed_recovery: Option<Value>,
+    #[serde(default)]
+    pub(super) snapshot_recovery: Option<Value>,
+    #[serde(default)]
+    pub(super) lease_error: Option<Value>,
     pub(super) status: String,
     #[serde(default)]
     pub(super) version: Option<String>,

@@ -11,7 +11,10 @@ use gemlatch::delegate::{
 };
 use gemlatch::guard::ExecutionGuard;
 use gemlatch::redact::TextKind;
-use gemlatch::runtime_state::{Lease, RuntimeState, new_managed_id};
+use gemlatch::runtime_state::{
+    Lease, RuntimeState, WorkerHealth, new_managed_id, process_identity, unix_now,
+    worker_may_be_alive,
+};
 use gemlatch::sandbox::strip_verbatim_prefix;
 use gemlatch::task_bus::{
     FinalizeTaskRequest, SubmitTaskRequest, TaskSnapshot, TaskStatus, TaskTemplate,
@@ -41,6 +44,26 @@ pub(super) fn workspace_conflict(message: impl std::fmt::Display) -> HttpError {
 }
 
 impl WorkspaceManager {
+    fn record_recovery_or_log(
+        &self,
+        runtime: &RuntimeState,
+        task_id: Option<&str>,
+        status: &str,
+        reason: &str,
+    ) {
+        let current = self.current_tools();
+        let reason = current.redactor().redact(TextKind::Source, reason);
+        if let Err(error) = runtime.record_recovery(task_id, status, &reason) {
+            let error = current
+                .redactor()
+                .redact(TextKind::Source, &error.to_string());
+            eprintln!(
+                "managed recovery diagnostic persistence failed for {}: {error}; status={status}; reason={reason}; worktree retained",
+                task_id.unwrap_or("unknown task")
+            );
+        }
+    }
+
     pub(super) fn managed_lease(&self) -> HttpResult<Option<Lease>> {
         self.runtime
             .as_ref()
@@ -138,6 +161,7 @@ impl WorkspaceManager {
                 "a delegated task or tool call is in progress",
             ));
         }
+        runtime.ensure_report_capacity().map_err(internal)?;
         let id = new_managed_id();
         let lease = worktree::prepare(current.root(), &id, &request)
             .await
@@ -145,6 +169,8 @@ impl WorkspaceManager {
         runtime.set_lease(&lease).map_err(internal)?;
         let prepared = async {
             worktree::create(&lease, runtime).await.map_err(internal)?;
+            self.claim_workspace(&lease.original_root).map_err(internal)?;
+            self.claim_workspace(&lease.active_root).map_err(internal)?;
             let tools = match &lease.isolation {
                 Some(isolation) => Some(
                     self.build_tools(&lease.active_root).map_err(internal)?
@@ -171,10 +197,14 @@ impl WorkspaceManager {
             // the checkout. The recovery loop will retry once it expires.
             if worktree::remove(&lease, runtime).await.is_ok() {
                 runtime.clear_lease().map_err(internal)?;
+                self.workspace_lock
+                    .lock()
+                    .map_err(internal)?
+                    .retain(|root, _| root == current.root());
             } else {
                 let mut lease = lease;
                 lease.worker_pid = None;
-                lease.expires_at = chrono::Utc::now();
+                lease.expires_at = gemlatch::clock::Utc::now();
                 runtime.set_lease(&lease).map_err(internal)?;
             }
         }
@@ -186,14 +216,21 @@ impl WorkspaceManager {
         snapshot: TaskSnapshot,
         ledger_summary: String,
     ) -> HttpResult<Value> {
-        let report = if snapshot.task.managed
-            && !self
-                .managed_lease()?
-                .is_some_and(|lease| lease.task_id == snapshot.task.task_id)
-        {
-            self.runtime()?
+        let report = if snapshot.task.managed && snapshot.task.status.is_terminal() {
+            let saved = self
+                .runtime()?
                 .completed_report(&snapshot.task.task_id)
-                .map_err(internal)?
+                .map_err(internal)?;
+            let cleanup_pending = self
+                .managed_lease()?
+                .is_some_and(|lease| lease.task_id == snapshot.task.task_id);
+            saved.filter(|report| {
+                !cleanup_pending
+                    || report
+                        .isolation
+                        .as_ref()
+                        .is_some_and(|i| i.retained_worktree.is_some())
+            })
         } else {
             None
         };
@@ -208,11 +245,16 @@ impl WorkspaceManager {
             return Ok(());
         };
         if let Some(lease) = runtime.lease()? {
-            let (root, isolation) = if lease.active_root.is_dir() && !lease.orphaned() {
-                (&lease.active_root, lease.isolation.as_ref())
-            } else {
-                (&lease.original_root, None)
-            };
+            self.claim_workspace(&lease.original_root)?;
+            if lease.active_root.is_dir() {
+                self.claim_workspace(&lease.active_root)?;
+            }
+            let (root, isolation) =
+                if lease.active_root.is_dir() && !self.recovery_needed(&lease)? {
+                    (&lease.active_root, lease.isolation.as_ref())
+                } else {
+                    (&lease.original_root, None)
+                };
             let mut tools = self.build_tools(root)?;
             if let Some(isolation) = isolation {
                 tools = tools
@@ -239,16 +281,140 @@ impl WorkspaceManager {
                     _ = shutdown.cancelled() => return,
                     _ = timer.tick() => {
                         let _switch = manager.switch_lock.lock().await;
-                        if let Ok(Some(lease)) = manager.managed_lease()
-                            && lease.orphaned()
-                        {
-                            guard.cancel_all();
-                            let _ = manager.recover(&lease).await;
+                        let Some(runtime) = &manager.runtime else { continue; };
+                        match runtime.recovery_diagnostic() {
+                            Ok(Some(record)) if record.next_retry_unix > unix_now() => continue,
+                            Err(error) => {
+                                eprintln!("managed recovery record unreadable; preserved for inspection: {error}");
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        let lease = match manager.managed_lease() {
+                            Ok(Some(lease)) => lease,
+                            Ok(None) => continue,
+                            Err((_, body)) => {
+                                manager.record_recovery_or_log(runtime, None, "blocked", &body.0.to_string());
+                                continue;
+                            }
+                        };
+                        match manager.recovery_needed(&lease) {
+                            Ok(false) => continue,
+                            Err(error) => { manager.record_recovery_or_log(runtime, Some(&lease.task_id), "blocked", &error.to_string()); continue; }
+                            Ok(true) => {}
+                        }
+                        guard.cancel_all();
+                        let cancellation = runtime.worker_health().and_then(|health| {
+                            if let Some(mut health) = health {
+                                health.cancellation_unix.get_or_insert(unix_now());
+                                runtime.set_worker_health(&health)?;
+                            }
+                            Ok(())
+                        });
+                        if let Err(error) = cancellation {
+                            manager.record_recovery_or_log(runtime, Some(&lease.task_id), "blocked", &format!("cannot persist worker cancellation: {error}"));
+                            continue;
+                        }
+                        let current = manager.current_tools();
+                        if let Some(bus) = current.task_bus() {
+                            if let Some(active) = bus.active_task_id()
+                                && let Err(error) = bus.finalize_task(&active, FinalizeTaskRequest {
+                                    status: TaskStatus::TimedOut, summary: Some("managed execution deadline or worker health failed".into()),
+                                    changed_files: vec![], verification: None, blockers: vec![], questions: vec![], risk_points: vec![], abort_inflight: true, approval_card: false,
+                                }) {
+                                manager.record_recovery_or_log(runtime, Some(&lease.task_id), "blocked", &format!("cannot persist task cancellation: {error}"));
+                                continue;
+                            }
+                            if bus.in_flight_calls() > 0 {
+                                manager.record_recovery_or_log(runtime, Some(&lease.task_id), "cancelling", "waiting for in-flight tools to exit; worktree retained");
+                                continue;
+                            }
+                        }
+                        // Never clean a worktree while an identifiable worker may still own it.
+                        let identity = runtime.worker_health().ok().flatten().and_then(|h| h.process_identity);
+                        if lease.worker_pid.is_some_and(|pid| worker_may_be_alive(pid, identity.as_deref())) {
+                            manager.record_recovery_or_log(runtime, Some(&lease.task_id), "blocked", "worker did not exit after cancellation; stop the recorded worker, then recovery will retry; worktree retained");
+                            continue;
+                        }
+                        match tokio::time::timeout(Duration::from_secs(120), manager.recover(&lease)).await {
+                            Ok(Ok(())) => {},
+                            Ok(Err((_, body))) => { manager.record_recovery_or_log(runtime, Some(&lease.task_id), "blocked", &body.0.to_string()); },
+                            Err(_) => { manager.record_recovery_or_log(runtime, Some(&lease.task_id), "blocked", "recovery exceeded 120 seconds; preserved for retry"); }
                         }
                     }
                 }
             }
         });
+    }
+
+    fn recovery_needed(&self, lease: &Lease) -> std::io::Result<bool> {
+        if lease.orphaned() {
+            return Ok(true);
+        }
+        let runtime = self.runtime.as_ref().expect("managed runtime");
+        let Some(mut health) = runtime
+            .worker_health()?
+            .filter(|h| h.task_id == lease.task_id)
+        else {
+            // Legacy workers have a hard deadline, never an indefinite PID-only lease.
+            return Ok(lease.expires_at <= gemlatch::clock::Utc::now());
+        };
+        let now = unix_now();
+        if let Some(pid) = lease.worker_pid
+            && health.process_identity.is_some()
+            && process_identity(pid)
+                .is_some_and(|current| health.process_identity.as_deref() != Some(current.as_str()))
+        {
+            return Ok(true);
+        }
+        let snapshot = self
+            .current_tools()
+            .task_bus()
+            .and_then(|b| b.get_task(&lease.task_id).ok());
+        let accepting = snapshot
+            .as_ref()
+            .is_some_and(|s| s.mcp_heartbeat.acceptance_in_flight > 0);
+        let phase = if accepting { "acceptance" } else { "executing" };
+        if health.phase != phase {
+            health.phase = phase.into();
+            health.phase_started_unix = now;
+        }
+        if let Some(snapshot) = &snapshot {
+            if snapshot.seq != health.progress_seq
+                || snapshot.mcp_heartbeat.completed_calls != health.completed_calls
+            {
+                health.progress_seq = snapshot.seq;
+                health.completed_calls = snapshot.mcp_heartbeat.completed_calls;
+                health.progress_unix = now;
+            }
+            if accepting {
+                health.phase_started_unix = snapshot.mcp_heartbeat.acceptance_started_unix;
+            }
+        }
+        runtime.set_worker_health(&health)?;
+        let stale_heartbeat = now.saturating_sub(health.heartbeat_unix) > 30;
+        let stalled = now.saturating_sub(health.progress_unix) > 900;
+        let expired = if accepting {
+            let allowance = snapshot
+                .as_ref()
+                .map_or(600, |s| {
+                    s.task
+                        .acceptance_timeout_sec
+                        .saturating_mul(s.task.acceptance_commands.len().clamp(1, 16) as u64)
+                })
+                .min(3600)
+                .saturating_add(30);
+            let overdue_seconds = (gemlatch::clock::Utc::now() - lease.expires_at)
+                .num_milliseconds()
+                .max(0) as u64
+                / 1000;
+            let started_before_deadline =
+                health.phase_started_unix <= now.saturating_sub(overdue_seconds);
+            !started_before_deadline || now.saturating_sub(health.phase_started_unix) > allowance
+        } else {
+            lease.expires_at <= gemlatch::clock::Utc::now() || stalled
+        };
+        Ok(expired || stale_heartbeat || health.cancellation_unix.is_some())
     }
 
     async fn recover(&self, lease: &Lease) -> HttpResult<()> {
@@ -262,11 +428,15 @@ impl WorkspaceManager {
         {
             bus.cancel_task(&active).map_err(internal)?;
         }
-        if runtime
-            .completed_report(&lease.task_id)
-            .map_err(internal)?
-            .is_some()
-        {
+        if let Some(saved) = runtime.completed_report(&lease.task_id).map_err(internal)? {
+            if saved
+                .isolation
+                .as_ref()
+                .is_some_and(|i| i.retained_worktree.is_some())
+            {
+                self.finish(lease, saved).await?;
+                return Ok(());
+            }
             return self.release(lease, runtime).await;
         }
         if bus.get_task(&lease.task_id).is_err() {
@@ -356,7 +526,18 @@ impl WorkspaceManager {
         gemlatch::delegate::update_managed_full_report(&full_path, &report).map_err(internal)?;
         report.report_path = Some(strip_verbatim_prefix(&full_path).display().to_string());
         runtime.set_completed_report(&report).map_err(internal)?;
-        self.release(lease, runtime).await?;
+        if report
+            .isolation
+            .as_ref()
+            .is_some_and(|i| i.retained_worktree.is_some())
+        {
+            runtime.record_recovery(Some(&lease.task_id), "blocked", "artifact preservation incomplete; worktree retained; inspect report and retry recovery").map_err(internal)?;
+            if self.current_tools().root() != lease.original_root {
+                self.replace_tools(self.build_tools(&lease.original_root).map_err(internal)?);
+            }
+        } else {
+            self.release(lease, runtime).await?;
+        }
         Ok(report)
     }
 
@@ -365,8 +546,28 @@ impl WorkspaceManager {
             let tools = self.build_tools(&lease.original_root).map_err(internal)?;
             self.replace_tools(tools);
         }
+        if runtime
+            .completed_report(&lease.task_id)
+            .map_err(internal)?
+            .is_some_and(|report| {
+                report
+                    .isolation
+                    .as_ref()
+                    .is_some_and(|i| i.retained_worktree.is_some())
+            })
+        {
+            return Err(workspace_conflict(
+                "recovery artifact is incomplete; worktree retained",
+            ));
+        }
         worktree::remove(lease, runtime).await.map_err(internal)?;
-        runtime.clear_lease().map_err(internal)
+        runtime.clear_lease().map_err(internal)?;
+        let original = std::fs::canonicalize(&lease.original_root).map_err(internal)?;
+        self.workspace_lock
+            .lock()
+            .map_err(internal)?
+            .retain(|root, _| root == &original);
+        Ok(())
     }
 }
 
@@ -424,6 +625,28 @@ pub(super) fn routes() -> Router<LocalAppState> {
                     if req.pid == 0 || lease.worker_pid.is_some_and(|pid| pid != req.pid) {
                         return Err(workspace_conflict("task already has a worker"));
                     }
+                    let runtime = state.manager.runtime()?;
+                    let now = unix_now();
+                    let mut health = runtime
+                        .worker_health()
+                        .map_err(internal)?
+                        .filter(|h| h.task_id == id)
+                        .unwrap_or(WorkerHealth {
+                            task_id: id.clone(),
+                            process_identity: process_identity(req.pid),
+                            heartbeat_unix: now,
+                            progress_unix: now,
+                            phase: "executing".into(),
+                            phase_started_unix: now,
+                            ..Default::default()
+                        });
+                    if health.process_identity.is_some()
+                        && health.process_identity != process_identity(req.pid)
+                    {
+                        return Err(workspace_conflict("worker process identity changed"));
+                    }
+                    health.heartbeat_unix = now;
+                    runtime.set_worker_health(&health).map_err(internal)?;
                     lease.worker_pid = Some(req.pid);
                     state
                         .manager
@@ -431,6 +654,52 @@ pub(super) fn routes() -> Router<LocalAppState> {
                         .set_lease(&lease)
                         .map_err(internal)?;
                     Ok(Json(json!({"task_id": id, "worker_pid": req.pid})))
+                },
+            ),
+        )
+        .route(
+            "/local/tasks/{id}/recover",
+            post(
+                |State(state): State<LocalAppState>, AxumPath(id): AxumPath<String>| async move {
+                    let _switch = state.manager.switch_lock.lock().await;
+                    let runtime = state.manager.runtime()?;
+                    let lease = state
+                        .manager
+                        .managed_lease()?
+                        .filter(|l| l.task_id == id)
+                        .ok_or_else(|| workspace_conflict("no retained lease for this task"))?;
+                    let identity = runtime
+                        .worker_health()
+                        .map_err(internal)?
+                        .and_then(|h| h.process_identity);
+                    if lease
+                        .worker_pid
+                        .is_some_and(|pid| worker_may_be_alive(pid, identity.as_deref()))
+                    {
+                        return Err(workspace_conflict(
+                            "recorded worker must exit before recovery",
+                        ));
+                    }
+                    if state
+                        .manager
+                        .current_tools()
+                        .task_bus()
+                        .is_some_and(|b| b.in_flight_calls() != 0)
+                    {
+                        return Err(workspace_conflict(
+                            "wait for in-flight calls to exit before recovery",
+                        ));
+                    }
+                    if let Some(saved) = runtime.completed_report(&id).map_err(internal)? {
+                        state.manager.finish(&lease, saved).await.map(Json)
+                    } else {
+                        state.manager.recover(&lease).await?;
+                        let report = runtime
+                            .completed_report(&id)
+                            .map_err(internal)?
+                            .ok_or_else(|| internal("recovery has no task report"))?;
+                        Ok(Json(report))
+                    }
                 },
             ),
         )
@@ -454,6 +723,10 @@ pub(super) fn routes() -> Router<LocalAppState> {
                             .manager
                             .managed_lease()?
                             .filter(|lease| lease.task_id == id)
+                            && !saved
+                                .isolation
+                                .as_ref()
+                                .is_some_and(|i| i.retained_worktree.is_some())
                         {
                             state.manager.release(&lease, runtime).await?;
                         }
@@ -468,4 +741,307 @@ pub(super) fn routes() -> Router<LocalAppState> {
                 },
             ),
         )
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use gemlatch::clock::{TimeDelta, Utc};
+    use gemlatch::tools::AgentTools;
+    fn fixture() -> (tempfile::TempDir, WorkspaceManager, Lease) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let allowlist = temp.path().join("allowlist.toml");
+        std::fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+        let tools = AgentTools::new_with_options(&root, &allowlist, false, vec![allowlist.clone()])
+            .unwrap()
+            .with_delegate(true)
+            .unwrap();
+        let runtime = Arc::new(RuntimeState::open(temp.path(), 3011).unwrap());
+        let manager = WorkspaceManager {
+            workspace_lock: std::sync::Mutex::new(std::collections::HashMap::new()),
+            current: Arc::new(std::sync::RwLock::new(Arc::new(tools))),
+            switch_lock: tokio::sync::Mutex::new(()),
+            allowlist_path: allowlist,
+            key_file_path: temp.path().join("key"),
+            allow_shell_exec: false,
+            enable_delegate: true,
+            allow_read_image: false,
+            unrestricted_fs: false,
+            protected_paths: vec![],
+            cli_read_roots: vec![],
+            allow_broad_read_root: false,
+            no_redact: false,
+            redaction_key: None,
+            runtime: Some(runtime),
+        };
+        let lease = Lease {
+            task_id: "t_abc".into(),
+            original_root: root.clone(),
+            active_root: root,
+            worker_pid: Some(std::process::id()),
+            expires_at: Utc::now() + TimeDelta::seconds(600),
+            isolation: None,
+        };
+        (temp, manager, lease)
+    }
+
+    #[tokio::test]
+    async fn workspace_switch_claim_is_transactional_across_instances() {
+        use gemlatch::runtime_state::WorkspaceLock;
+        let (temp, manager, lease) = fixture();
+        let target = temp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        manager.claim_workspace(&lease.original_root).unwrap();
+        let current = manager.current_tools();
+
+        let competing_owner = WorkspaceLock::acquire(&target).unwrap();
+        assert_eq!(
+            manager.switch_root(&target).await.unwrap_err().0,
+            StatusCode::CONFLICT
+        );
+        assert!(Arc::ptr_eq(&current, &manager.current_tools()));
+        drop(competing_owner);
+
+        // Loading the candidate can fail after its lock has been acquired.
+        let config = std::fs::read(&manager.allowlist_path).unwrap();
+        std::fs::write(&manager.allowlist_path, "invalid = [").unwrap();
+        assert_eq!(
+            manager.switch_root(&target).await.unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+        assert!(Arc::ptr_eq(&current, &manager.current_tools()));
+        assert!(WorkspaceLock::acquire(&lease.original_root).is_err());
+        drop(WorkspaceLock::acquire(&target).expect("failed switch leaked target lock"));
+
+        std::fs::write(&manager.allowlist_path, config).unwrap();
+        manager.switch_root(&target).await.unwrap();
+        assert_eq!(
+            manager.current_tools().root(),
+            std::fs::canonicalize(&target).unwrap()
+        );
+        assert!(WorkspaceLock::acquire(&target).is_err());
+        drop(WorkspaceLock::acquire(&lease.original_root).expect("old workspace remained locked"));
+        drop(manager);
+        drop(WorkspaceLock::acquire(&target).expect("shutdown did not release workspace"));
+    }
+
+    #[tokio::test]
+    async fn restart_reclaims_both_managed_roots_only_after_previous_owner_exits() {
+        use gemlatch::runtime_state::WorkspaceLock;
+        let (temp, manager, mut lease) = fixture();
+        lease.active_root = temp.path().join("active");
+        std::fs::create_dir(&lease.active_root).unwrap();
+        manager.runtime.as_ref().unwrap().set_lease(&lease).unwrap();
+        manager.resume_managed_workspace().await.unwrap();
+        assert_eq!(
+            manager.current_tools().root(),
+            std::fs::canonicalize(&lease.active_root).unwrap()
+        );
+        assert!(WorkspaceLock::acquire(&lease.original_root).is_err());
+        assert!(WorkspaceLock::acquire(&lease.active_root).is_err());
+
+        let (_other_temp, mut restarted, _) = fixture();
+        restarted.runtime = Some(Arc::new(RuntimeState::open(temp.path(), 3011).unwrap()));
+        assert!(restarted.resume_managed_workspace().await.is_err());
+        drop(manager);
+        restarted.resume_managed_workspace().await.unwrap();
+        assert!(WorkspaceLock::acquire(&lease.original_root).is_err());
+        assert!(WorkspaceLock::acquire(&lease.active_root).is_err());
+        assert!(restarted.switch_root(&lease.original_root).await.is_err());
+        drop(restarted);
+        drop(WorkspaceLock::acquire(&lease.original_root).unwrap());
+        drop(WorkspaceLock::acquire(&lease.active_root).unwrap());
+    }
+
+    #[test]
+    fn task_report_waits_for_cleanup_but_exposes_retained_worktree() {
+        use gemlatch::runtime_state::IsolationResult;
+        let (_temp, manager, mut lease) = fixture();
+        let bus = manager.current_tools().task_bus().unwrap();
+        let task = bus
+            .submit_task(serde_json::from_value(json!({"prompt":"build"})).unwrap())
+            .unwrap();
+        bus.cancel_task(&task.task_id).unwrap();
+        let mut snapshot = bus.get_task(&task.task_id).unwrap();
+        snapshot.task.managed = true;
+        lease.task_id = task.task_id.clone();
+        let runtime = manager.runtime.as_ref().unwrap();
+        runtime.set_lease(&lease).unwrap();
+        let mut report = DelegateReport {
+            task_id: task.task_id,
+            status: TaskStatus::Cancelled,
+            isolation: Some(IsolationResult {
+                artifact_status: Some("verified".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        runtime.set_completed_report(&report).unwrap();
+        assert!(
+            manager
+                .task_response(snapshot.clone(), String::new())
+                .unwrap()["delegate_report"]
+                .is_null()
+        );
+
+        report.isolation.as_mut().unwrap().artifact_status = Some("worktree_retained".into());
+        report.isolation.as_mut().unwrap().retained_worktree = Some(lease.active_root.clone());
+        runtime.set_completed_report(&report).unwrap();
+        let visible = manager
+            .task_response(snapshot.clone(), String::new())
+            .unwrap();
+        assert_eq!(
+            visible["delegate_report"]["artifact_status"],
+            "worktree_retained"
+        );
+        assert_eq!(
+            visible["delegate_report"]["retained_worktree"],
+            json!(lease.active_root)
+        );
+
+        report.isolation.as_mut().unwrap().retained_worktree = None;
+        runtime.set_completed_report(&report).unwrap();
+        runtime.clear_lease().unwrap();
+        assert!(
+            manager
+                .task_response(snapshot.clone(), String::new())
+                .unwrap()["delegate_report"]
+                .is_object()
+        );
+        lease.task_id = "t_def".into();
+        runtime.set_lease(&lease).unwrap();
+        assert!(
+            manager.task_response(snapshot, String::new()).unwrap()["delegate_report"].is_object()
+        );
+    }
+
+    #[test]
+    fn acceptance_is_independent_of_other_tools_and_has_own_deadline() {
+        let (_temp, manager, mut lease) = fixture();
+        let bus = manager.current_tools().task_bus().unwrap();
+        let request: SubmitTaskRequest = serde_json::from_value(json!({"prompt":"build", "acceptance_commands":["check"], "acceptance_timeout_sec":600})).unwrap();
+        let task = bus.submit_task(request).unwrap();
+        lease.task_id = task.task_id.clone();
+        bus.claim_pending_task(Some(&task.task_id)).unwrap();
+        bus.on_tool_start("report_task_done");
+        bus.on_tool_start("batch_read");
+        bus.on_tool_finish("batch_read", true, 1);
+        lease.expires_at = Utc::now();
+        let now = unix_now();
+        manager
+            .runtime
+            .as_ref()
+            .unwrap()
+            .set_worker_health(&WorkerHealth {
+                task_id: lease.task_id.clone(),
+                process_identity: process_identity(std::process::id()),
+                heartbeat_unix: now,
+                progress_unix: now,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!manager.recovery_needed(&lease).unwrap());
+        bus.on_tool_finish("report_task_done", true, 1);
+        assert!(manager.recovery_needed(&lease).unwrap());
+    }
+    #[tokio::test]
+    async fn monitor_keeps_lease_when_cancellation_record_is_unreadable() {
+        let (temp, manager, mut lease) = fixture();
+        lease.worker_pid = None;
+        lease.expires_at = Utc::now() - TimeDelta::seconds(1);
+        let runtime = manager.runtime.as_ref().unwrap().clone();
+        runtime.set_lease(&lease).unwrap();
+        std::fs::write(
+            temp.path().join(".runtime/3011/worker_health.json"),
+            "broken health record",
+        )
+        .unwrap();
+        let manager = Arc::new(manager);
+        let guard = ExecutionGuard::new();
+        let active_call = guard.register("in-flight").unwrap();
+        let shutdown = CancellationToken::new();
+        manager.monitor_managed_tasks(guard, shutdown.clone());
+        let diagnostic = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(record) = runtime.recovery_diagnostic().unwrap() {
+                    break record;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        shutdown.cancel();
+        assert_eq!(diagnostic.status, "blocked");
+        assert!(
+            diagnostic
+                .reason
+                .contains("cannot persist worker cancellation")
+        );
+        assert!(active_call.is_cancelled());
+        assert!(runtime.lease().unwrap().is_some());
+        assert!(lease.active_root.is_dir());
+    }
+    #[test]
+    fn completed_tools_refresh_progress_without_task_sequence_changes() {
+        let (_temp, manager, mut lease) = fixture();
+        let bus = manager.current_tools().task_bus().unwrap();
+        let task = bus
+            .submit_task(serde_json::from_value(json!({"prompt":"build"})).unwrap())
+            .unwrap();
+        lease.task_id = task.task_id.clone();
+        let now = unix_now();
+        manager
+            .runtime
+            .as_ref()
+            .unwrap()
+            .set_worker_health(&WorkerHealth {
+                task_id: task.task_id.clone(),
+                process_identity: process_identity(std::process::id()),
+                heartbeat_unix: now,
+                progress_unix: now - 901,
+                progress_seq: bus.get_task(&task.task_id).unwrap().seq,
+                ..Default::default()
+            })
+            .unwrap();
+        bus.on_tool_start("safe_patch");
+        bus.on_tool_finish("safe_patch", true, 1);
+        assert!(!manager.recovery_needed(&lease).unwrap());
+    }
+    #[test]
+    fn live_pid_does_not_keep_expired_legacy_lease_forever() {
+        let (_temp, manager, mut lease) = fixture();
+        lease.expires_at = Utc::now() - TimeDelta::seconds(1);
+        assert!(manager.recovery_needed(&lease).unwrap());
+    }
+    #[test]
+    fn stale_heartbeat_pid_reuse_and_restart_are_detected() {
+        let (_temp, manager, lease) = fixture();
+        let runtime = manager.runtime.as_ref().unwrap();
+        let now = unix_now();
+        let mut health = WorkerHealth {
+            task_id: lease.task_id.clone(),
+            process_identity: process_identity(std::process::id()),
+            heartbeat_unix: now,
+            progress_unix: now,
+            phase: "executing".into(),
+            ..Default::default()
+        };
+        runtime.set_worker_health(&health).unwrap();
+        assert!(!manager.recovery_needed(&lease).unwrap());
+        health.heartbeat_unix = now - 31;
+        runtime.set_worker_health(&health).unwrap();
+        assert!(manager.recovery_needed(&lease).unwrap());
+        health.heartbeat_unix = now;
+        health.process_identity = Some("previous-process-start".into());
+        runtime.set_worker_health(&health).unwrap();
+        assert!(manager.recovery_needed(&lease).unwrap());
+        let reopened = RuntimeState::open(_temp.path(), 3011).unwrap();
+        assert_eq!(
+            reopened.worker_health().unwrap().unwrap().process_identity,
+            health.process_identity
+        );
+    }
 }

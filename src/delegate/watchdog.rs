@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use crate::clock::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 
 use crate::cdp::{CdpClient, CdpTarget, activate_tab, close_tab, list_targets};
@@ -628,7 +628,7 @@ pub(super) async fn execute_prepared(
     .await?;
 
     if opts.cross_review && report.status == TaskStatus::Completed {
-        let review = run_cross_review(&opts, &report, workspace_root.as_deref()).await;
+        let review = Box::pin(run_cross_review(&opts, &report, workspace_root.as_deref())).await;
         let rejected = opts.fail_on_review_blocker
             && (review.blocker_count > 0 || review.verdict.as_deref() == Some("CHANGES_REQUESTED"));
         if review.status == exit_reason_for_code(EXIT_NEEDS_HUMAN) {
@@ -993,6 +993,58 @@ fn available_reply<'a>(preview: &'a str, saved_reply: Option<&'a str>) -> &'a st
     }
 }
 
+/// Acceptance may outlive execution, but its allowance is fixed at first observation.
+/// Wall time identifies the phase start; monotonic time enforces the frozen deadline.
+struct AcceptanceDeadline {
+    execution: Instant,
+    execution_unix: u64,
+    acceptance: Option<(u64, Instant)>,
+}
+
+impl AcceptanceDeadline {
+    fn new(now: Instant, unix_now: u64, timeout_sec: u64) -> Self {
+        Self {
+            execution: now + Duration::from_secs(timeout_sec),
+            execution_unix: unix_now.saturating_add(timeout_sec),
+            acceptance: None,
+        }
+    }
+
+    fn observe(
+        &mut self,
+        now: Instant,
+        unix_now: u64,
+        heartbeat: &McpHeartbeat,
+        command_timeout_sec: u64,
+        command_count: usize,
+    ) -> Instant {
+        let start = heartbeat.acceptance_started_unix;
+        if heartbeat.acceptance_in_flight == 0
+            || start == 0
+            || start > self.execution_unix
+            || start > unix_now
+        {
+            return self.execution;
+        }
+        if self
+            .acceptance
+            .is_none_or(|(observed_start, _)| start > observed_start)
+        {
+            let allowance = command_timeout_sec
+                .clamp(1, 600)
+                .saturating_mul(command_count.clamp(1, 16) as u64)
+                .min(3600)
+                .saturating_add(30);
+            let remaining = allowance.saturating_sub(unix_now.saturating_sub(start));
+            let deadline = (now + Duration::from_secs(remaining))
+                .min(self.execution + Duration::from_secs(allowance));
+            self.acceptance = Some((start, deadline));
+        }
+        let deadline = self.acceptance.expect("acceptance deadline initialized").1;
+        self.execution.max(deadline)
+    }
+}
+
 async fn watchdog_loop(
     mut page: DelegatePage<'_>,
     mut baseline_replies: usize,
@@ -1000,7 +1052,9 @@ async fn watchdog_loop(
     session: &mut DelegateSession,
     last_saved_url: &mut String,
 ) -> Result<DelegateReport, DelegateError> {
-    let deadline = Instant::now() + Duration::from_secs(page.opts.timeout_sec.max(5));
+    let timeout = page.opts.timeout_sec.max(5);
+    let mut deadline =
+        AcceptanceDeadline::new(Instant::now(), crate::runtime_state::unix_now(), timeout);
     let read_only = page.opts.template.is_some_and(TaskTemplate::is_read_only);
     let mut stability = ReplyStability::default();
     let mut saved_partial_reply: Option<String> = None;
@@ -1009,31 +1063,6 @@ async fn watchdog_loop(
 
     loop {
         let iter_started = Instant::now();
-        if iter_started >= deadline {
-            page.refresh_chat_url(session, last_saved_url).await;
-            let reason = "Delegation exceeded --timeout-sec";
-            let blockers = [reason.to_owned()];
-            let fallback =
-                available_reply(stability.last_preview(), saved_partial_reply.as_deref());
-            let (_, reply) = tokio::join!(
-                finalize_remote(
-                    page.opts.port,
-                    page.task_id,
-                    FinalizeRemoteInput {
-                        blockers: &blockers,
-                        abort_inflight: true,
-                        ..FinalizeRemoteInput::new(TaskStatus::TimedOut, reason)
-                    }
-                ),
-                page.capture_reply(fallback),
-            );
-            return Ok(build_final_report(
-                &page.report_context(last_envelope.as_ref()),
-                TaskStatus::TimedOut,
-                Some(reply),
-                Some(reason.into()),
-            ));
-        }
 
         let wait_path = format!(
             "/local/tasks/{}/wait?timeout_ms=2000&after_seq={last_seq}",
@@ -1100,7 +1129,41 @@ async fn watchdog_loop(
                 None,
             ));
         }
+        let now = Instant::now();
+        let effective_deadline = deadline.observe(
+            now,
+            crate::runtime_state::unix_now(),
+            &env.mcp_heartbeat,
+            env.task.acceptance_timeout_sec,
+            env.task.acceptance_commands.len(),
+        );
         last_envelope = Some(env);
+        if now >= effective_deadline {
+            page.refresh_chat_url(session, last_saved_url).await;
+            let reason = "Delegation exceeded its execution or bounded acceptance deadline";
+            let blockers = [reason.to_owned()];
+            let fallback =
+                available_reply(stability.last_preview(), saved_partial_reply.as_deref());
+            let (_, reply) = tokio::join!(
+                finalize_remote(
+                    page.opts.port,
+                    page.task_id,
+                    FinalizeRemoteInput {
+                        blockers: &blockers,
+                        abort_inflight: true,
+                        ..FinalizeRemoteInput::new(TaskStatus::TimedOut, reason)
+                    }
+                ),
+                page.capture_reply(fallback),
+            );
+            return Ok(build_final_report(
+                &page.report_context(last_envelope.as_ref()),
+                TaskStatus::TimedOut,
+                Some(reply),
+                Some(reason.into()),
+            ));
+        }
+
         let probe = match probe_res {
             Ok(probe) => probe,
             Err(err) => return Err(page.cdp_monitor_error(err).await),
@@ -1446,8 +1509,116 @@ async fn finish_with_fallback(
 #[cfg(test)]
 mod tests {
     use super::{
-        Duration, HumanBlock, Instant, PageProbe, ReplyStability, desktop_notify_disabled,
+        AcceptanceDeadline, Duration, HumanBlock, Instant, McpHeartbeat, PageProbe, ReplyStability,
+        desktop_notify_disabled,
     };
+
+    #[test]
+    fn healthy_acceptance_extends_deadline_without_heartbeat_renewal() {
+        let start = Instant::now();
+        let mut budget = AcceptanceDeadline::new(start, 1000, 60);
+        let mut heartbeat = McpHeartbeat {
+            acceptance_in_flight: 1,
+            acceptance_started_unix: 1050,
+            ..Default::default()
+        };
+        // First fresh observation can arrive after the execution timeout.
+        let deadline = budget.observe(start + Duration::from_secs(62), 1062, &heartbeat, 600, 2);
+        assert_eq!(deadline, start + Duration::from_secs(1280));
+        assert_eq!(
+            budget.observe(start + Duration::from_secs(600), 1600, &heartbeat, 600, 2),
+            deadline
+        );
+        // Concurrent reads cannot hide the dedicated acceptance state.
+        heartbeat.last_tool_name = Some("batch_read".into());
+        assert_eq!(
+            budget.observe(start + Duration::from_secs(601), 1601, &heartbeat, 600, 2),
+            deadline
+        );
+        // Wall-clock rollback cannot renew the same phase's frozen allowance.
+        assert_eq!(
+            budget.observe(start + Duration::from_secs(700), 1060, &heartbeat, 600, 2),
+            deadline
+        );
+        assert!(start + Duration::from_secs(1281) > deadline);
+    }
+
+    #[test]
+    fn acceptance_retry_before_execution_deadline_gets_its_own_bounded_phase() {
+        let now = Instant::now();
+        let mut budget = AcceptanceDeadline::new(now, 1000, 600);
+        let mut heartbeat = McpHeartbeat {
+            acceptance_in_flight: 1,
+            acceptance_started_unix: 1010,
+            ..Default::default()
+        };
+        let first = budget.observe(now + Duration::from_secs(11), 1011, &heartbeat, 600, 2);
+        heartbeat.acceptance_started_unix = 1500;
+        let second = budget.observe(now + Duration::from_secs(501), 1501, &heartbeat, 600, 2);
+        assert!(second > first);
+        assert_eq!(second, now + Duration::from_secs(1730));
+        heartbeat.acceptance_started_unix = 1601;
+        assert_eq!(
+            budget.observe(now + Duration::from_secs(602), 1602, &heartbeat, 600, 2),
+            now + Duration::from_secs(600)
+        );
+    }
+
+    #[test]
+    fn ordinary_activity_late_acceptance_and_finished_acceptance_do_not_extend() {
+        let now = Instant::now();
+        let mut budget = AcceptanceDeadline::new(now, 1000, 60);
+        let mut heartbeat = McpHeartbeat {
+            in_flight_calls: 3,
+            completed_calls: 100,
+            last_tool_name: Some("report_task_done".into()),
+            ..Default::default()
+        };
+        let execution = now + Duration::from_secs(60);
+        assert_eq!(budget.observe(now, 1000, &heartbeat, 600, 16), execution);
+        heartbeat.acceptance_in_flight = 1;
+        heartbeat.acceptance_started_unix = 1061;
+        assert_eq!(
+            budget.observe(now + Duration::from_secs(62), 1062, &heartbeat, 600, 16),
+            execution
+        );
+        heartbeat.acceptance_started_unix = 1050;
+        assert!(
+            budget.observe(now + Duration::from_secs(63), 1063, &heartbeat, 600, 16) > execution
+        );
+        heartbeat.acceptance_in_flight = 0;
+        assert_eq!(
+            budget.observe(now + Duration::from_secs(64), 1064, &heartbeat, 600, 16),
+            execution
+        );
+    }
+
+    #[test]
+    fn acceptance_budget_is_capped_and_expired_phase_cannot_gain_time() {
+        let now = Instant::now();
+        let heartbeat = McpHeartbeat {
+            acceptance_in_flight: 1,
+            acceptance_started_unix: 1050,
+            ..Default::default()
+        };
+        let mut budget = AcceptanceDeadline::new(now, 1000, 60);
+        assert_eq!(
+            budget.observe(
+                now + Duration::from_secs(62),
+                1062,
+                &heartbeat,
+                u64::MAX,
+                usize::MAX
+            ),
+            now + Duration::from_secs(3680)
+        );
+        let mut expired = AcceptanceDeadline::new(now, 1000, 60);
+        let observed = now + Duration::from_secs(4000);
+        assert_eq!(
+            expired.observe(observed, 5000, &heartbeat, 600, 16),
+            observed.min(now + Duration::from_secs(3690))
+        );
+    }
 
     #[test]
     fn approval_card_takes_precedence_over_other_page_states() {

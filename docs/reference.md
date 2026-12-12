@@ -89,3 +89,59 @@ GemLatch is **not** a private-API wrapper (`batchexecute`), cookie/token harvest
 - `batch_read` includes a `sha256:<16hex>` prefix computed from the original file bytes. Pass the prefix or a full SHA-256 as `expected_sha256` on each `safe_patch` edit. Every edit in a batch compares against the file before the batch. New files use `create: true` with an omitted hash.
 - `allowed_write_globs` and `forbidden_paths` constrain `safe_patch`. The global and active task scopes must both allow a write. A forbidden match takes precedence. `*` matches within a path component. Use `**` for descendants. `scoped_exec`, `shell_exec`, and acceptance commands execute with the gateway user's OS permissions.
 - Default text redaction covers known credential patterns and the gateway key. JSON tools add `redacted_secrets` when matches are detected. Text tools return a separate notice. `[redaction].extra_patterns` adds regex rules and `[redaction].allow_paths` exempts fixture paths from sensitive filename checks. `--no-redact` disables pattern filtering for the invocation. The gateway key still receives literal filtering. Rollback snapshots preserve source bytes for exact restoration. Image pixels and native attachments are sent without content redaction.
+
+### Isolation artifacts and complete delivery (v0.6.5)
+
+An isolated task's `isolation` report object describes delivery and recovery separately. Task completion does not itself authorize worktree deletion. Old reports without the new fields remain readable; absent fields do not establish that an artifact was verified.
+
+| Field | Meaning |
+| --- | --- |
+| `artifact_status` | `verified`: preservation and delivery checks completed; `empty`: the captured tree matches base; `worktree_retained`: preservation, history validation or delivery failed and automatic cleanup is blocked. |
+| `retained_worktree` | Exact local path retained for recovery. Resolve `preservation_error`, stop the task worker, and explicitly retry recovery before removing it. |
+| `preservation_error` | Redacted diagnostic reason for retention. A successfully saved raw artifact alone does not clear a delivery/history error. |
+| `recovery_path`, `recovery_sha256` | Private full-worktree binary-capable patch and its SHA256. Includes ordinary ignored files and changes outside a subdirectory task's delivery scope. Runtime and snapshot-trash directories are excluded. |
+| `delivery_patch_path` | Private binary-capable patch for the task's allowed directory scope, verified by applying it to an independent index initialized at base. `--export-patch-only` supports binary additions, modifications and deletions. |
+| `patch_path`, `patch_applicable` | Redacted inspection patch and whether it can be applied as a text patch. `false` means inspection only: binary payload is omitted or text was redacted. Never use this path as recovery evidence when false. |
+| `commit_sha`, `merge_command`, `delivery_tree` | A complete squash delivery commit with base as its sole parent, its cherry-pick command, and the verified result tree. Multiple existing commits and pending modifications are included. |
+
+The delivery commit remains reachable through `refs/gemlatch/deliveries/<task_id>` without rewriting the task branch. Base must be an ancestor of HEAD and HEAD must still name the expected task branch. A merge in that ancestry is represented by the resulting scoped tree; divergent or unexpected branch state is retained and reported, not silently delivered. Apply `merge_command` in a clean receiving checkout with the expected base. For patch-only delivery, use `git apply --binary <delivery_patch_path>` against that base.
+
+Raw recovery and delivery patches live under `.runtime/<port>/reports/recovery/<task_id>/`. These files may contain secrets. Unix task directories use 0700 and files 0600; Windows task directories remove inherited access and grant the current user SID access. Do not expose raw contents through MCP, paste them into reports, or upload them as diagnostics. Capture and replay also write ordinary Git objects, so the originating repository and its object database must share the same trusted local access boundary. Original artifacts and delivery refs are retained until explicit cleanup after confirmed recovery or delivery.
+
+Before deletion, the gateway recaptures the current full tree, validates the durable cleanup receipt and SHA256, replays the raw patch, and compares the reconstructed tree. This check is repeated before cleanup retries. Exports above 8 MiB, failed writes, invalid artifacts, changed worktree contents and delivery validation failures retain the worktree. Fix the cause and retry recovery; deleting a manifest or changing only a report field never authorizes cleanup.
+
+Compact JSON receipts prioritize `artifact_status` and complete recovery locations when other report fields exceed the output budget. Paths are never shortened into unusable partial values. If even a recovery path cannot fit, `recovery_details_omitted: true` explicitly marks the omission; consult the full saved report. Markdown output labels private recovery artifacts separately from inspection-only patches and shows retained-worktree state before narrative details.
+
+### CDP transport budgets (v0.6.5)
+
+A CDP connection permits at most 32 pending requests and a 32-entry outbound queue. Each outbound JSON request is encoded through a bounded writer with a 2 MiB limit, so queued serialized requests total at most 64 MiB. Incoming WebSocket messages and frames are limited to 16 MiB. Events have a separate 1 MiB wire-message limit and an eight-entry broadcast buffer (at most 8 MiB of source message content, plus parsed JSON overhead).
+
+A full pending/dispatch queue fails immediately with `resource_limit`; it does not accumulate waiting requests. Oversized outgoing requests release their pending slot without closing the connection. Incoming message or event overflow returns a structured CDP `resource_limit` to pending calls and closes that connection. Timeout or cancellation removes pending entries; unsent cancelled entries are skipped by the writer. These transport limits do not limit the size of data deliberately retained by callers after successful responses.
+
+<a id="v065-recovery-and-resource-policy"></a>
+## v0.6.5 recovery and resource policy
+
+Snapshot recovery diagnostics in `/health` contain journal summaries (`snapshot_id`, `status`, `pending`, `journal_path`, `file_count`, and `error`). Health checks and mutation guards validate recovery journals without hashing workspace file contents. Detailed rollback receipts inspect actual file states when recovery is attempted.
+
+`/health` includes `snapshot_recovery`, `managed_recovery`, and `lease_error`. Doctor fails its recovery check when these contain an unfinished or unreadable recovery record. A worker registers its process start identity and sends a heartbeat every five seconds; a 30-second heartbeat gap, execution deadline, or 900 seconds without task/tool progress triggers cancellation. Long acceptance is tracked separately from other tool activity and has a command-derived deadline capped at one hour plus 30 seconds. A live or uninspectable worker blocks cleanup. Recovery attempts are bounded to 120 seconds with persisted exponential retry delay capped at 300 seconds. Stop the identified stuck worker before retrying; an unrelated process with a positively different start identity does not own the lease.
+
+`POST /local/tasks/{id}/recover` retries a retained task only after its recorded worker and in-flight calls have exited. It recollects and verifies artifacts, updates the report, and clears the lease only after safe cleanup. Terminal retained-task reports remain available to `wait`. Automatic recovery also retries artifact collection after a transient failure. Corrupt recovery metadata is surfaced and preserved for inspection rather than overwritten.
+
+A kernel-owned workspace lock covers the original workspace and the active isolated root during a managed task, and is reacquired from persisted lease roots on gateway restart. A second gateway targeting an owned canonical root fails closed. Unrestricted access still follows its existing explicit trust boundary; the lock is not a general lock on every external path a shell command can access.
+
+Rollback preflights the entire manifest, saves compensation, and journals each replacement. `restore_snapshot_detailed` and `rollback_last` report `restored`, `compensated` or `blocked`, with actual file states `before_restore`, `snapshot`, `conflict` or `unknown`. An interrupted/blocked restore is pinned against retention. Retry with the same snapshot ID first compensates the unfinished operation; a subsequent explicit call performs the requested restore. External edits that match neither recorded state block compensation. Historical manifests remain readable, but only new manifests carry original content hashes.
+
+| Resource | Budget / retention |
+| --- | --- |
+| HTTP decoded/request body | 16 MiB; checked while reading/serializing |
+| HTTP chunk framing | 20 MiB total wire, 8 KiB framing line, 64 KiB trailers |
+| CDP | 16 MiB inbound message, 2 MiB outbound, 32 pending/queued requests; events 1 MiB and eight buffered entries |
+| Task store / full report | 16 MiB each; oversized writes leave the previous record intact |
+| Snapshot file / manifest / journal | 64 MiB per file; 4 MiB manifest/journal; 4096 entries |
+| Ordinary task history | Latest 20 terminal unmanaged tasks; active and managed recovery references retained |
+| Snapshot history | Latest 20 eligible snapshots; unfinished transactions pinned |
+| Managed report admission | Reject new managed tasks at 4096 report-directory entries or 1 GiB stored content; current recovery is preserved |
+| Private recovery patch | 8 MiB; larger exports retain the worktree |
+| Acceptance commands | At most 16 per task; existing per-command timeout at most 600 seconds |
+
+Managed report storage uses an admission threshold, not deletion of old recovery data. Archive only completed, unreferenced reports and confirmed-delivered raw recovery artifacts; never remove records referenced by a live lease or pending snapshot transaction. Managed task history remains until explicit operator archival and is protected by its byte budget. No automatic age-based deletion can remove the only recovery copy.

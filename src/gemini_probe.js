@@ -55,3 +55,63 @@ function replyFingerprint(text) {
     }
     return hash >>> 0;
 }
+
+function modeControlLabel(el) {
+    const values = [el.innerText, el.getAttribute?.('aria-label'), el.getAttribute?.('title'), el.getAttribute?.('data-mode')];
+    for (const value of values.filter(Boolean)) {
+        const label = String(value).normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
+        if (/^(?:(?:switch to|select|use) )?(chat|task)(?: mode)?$/.test(label)) return label.match(/chat|task/)[0];
+    }
+    const testId = el.getAttribute?.('data-test-id') || '';
+    if (/mode/i.test(testId)) {
+        const tokens = testId.toLowerCase().match(/[a-z0-9]+/g) || [];
+        if (tokens.includes('task')) return 'task';
+        if (tokens.includes('chat')) return 'chat';
+    }
+    return null;
+}
+
+function isModeControlActive(el) {
+    const active = node => {
+        if (!node) return false;
+        const current = node.getAttribute?.('aria-current');
+        if (node.getAttribute?.('aria-pressed') === 'true'
+            || node.getAttribute?.('aria-selected') === 'true'
+            || (current && current !== 'false')) return true;
+        return String(node.className?.baseVal ?? node.className ?? '')
+            .split(/\s+/).some(token => /^(selected|active|checked|is-selected|is-active)$/i.test(token));
+    };
+    return active(el) || active(el.parentElement);
+}
+
+function findModeControls(selectors, input) {
+    const candidates = new Map();
+    for (const selector of selectors || []) {
+        try { for (const el of document.querySelectorAll(selector)) candidates.set(el, true); } catch (_) { /* ignore invalid overrides */ }
+    }
+    const semanticSelectors = ['button', '[role="button"]', '[role="tab"]', '[role="menuitemradio"]', '[role="menuitem"]', '[role="option"]'];
+    for (const selector of semanticSelectors) {
+        for (const el of document.querySelectorAll(selector)) if (!candidates.has(el)) candidates.set(el, false);
+    }
+    const inputAncestors = new Set();
+    for (let node = input, depth = 0; node && depth < 10; node = node.parentElement, depth++) inputAncestors.add(node);
+    const inputMain = input?.closest?.('main,[role="main"]') || null;
+    return [...candidates].flatMap(([el, customSelector]) => {
+        const tag = el.tagName?.toLowerCase();
+        const role = el.getAttribute?.('role');
+        const actionable = customSelector || tag === 'button' || ['button', 'tab', 'menuitemradio', 'menuitem', 'option'].includes(role);
+        if (!actionable || !isVis(el) || el.closest?.('bard-sidenav,side-navigation-content,nav,[role="navigation"],user-query,message-content,model-response,conversation-list,[data-test-id="all-conversations"]')) return [];
+        if (el.disabled || el.hasAttribute?.('disabled') || el.getAttribute?.('aria-disabled') === 'true') return [];
+        const style = getComputedStyle(el);
+        if (style.pointerEvents === 'none' || style.opacity === '0') return [];
+        const mode = modeControlLabel(el);
+        if (!mode) return [];
+        let sameInputRegion = false;
+        for (let node = el, depth = 0; node && depth < 10; node = node.parentElement, depth++) {
+            if (inputAncestors.has(node)) { sameInputRegion = true; break; }
+        }
+        const sameMain = !!inputMain && el.closest?.('main,[role="main"]') === inputMain;
+        return [{ el, mode, active: isModeControlActive(el), sameInputRegion, sameMain }];
+    }).sort((a, b) => Number(b.sameInputRegion) - Number(a.sameInputRegion)
+        || Number(b.sameMain) - Number(a.sameMain));
+}

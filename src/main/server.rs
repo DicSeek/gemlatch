@@ -57,6 +57,9 @@ struct SwitchWorkspaceRequest {
 }
 
 pub(super) struct WorkspaceManager {
+    pub(super) workspace_lock: std::sync::Mutex<
+        std::collections::HashMap<PathBuf, gemlatch::runtime_state::WorkspaceLock>,
+    >,
     pub(super) current: Arc<std::sync::RwLock<Arc<AgentTools>>>,
     pub(super) switch_lock: tokio::sync::Mutex<()>,
     pub(super) allowlist_path: PathBuf,
@@ -74,6 +77,19 @@ pub(super) struct WorkspaceManager {
 }
 
 impl WorkspaceManager {
+    pub(super) fn claim_workspace(&self, root: &Path) -> std::io::Result<()> {
+        let root = std::fs::canonicalize(root)?;
+        let mut locks = self
+            .workspace_lock
+            .lock()
+            .map_err(|_| std::io::Error::other("workspace lock poisoned"))?;
+        if let std::collections::hash_map::Entry::Vacant(entry) = locks.entry(root) {
+            let lock = gemlatch::runtime_state::WorkspaceLock::acquire(entry.key())?;
+            entry.insert(lock);
+        }
+        Ok(())
+    }
+
     pub(super) fn current_tools(&self) -> Arc<AgentTools> {
         self.current
             .read()
@@ -188,8 +204,16 @@ impl WorkspaceManager {
             }
         }
 
+        self.claim_workspace(new_root)
+            .map_err(|error| super::managed::workspace_conflict(error.to_string()))?;
         let previous_root = strip_verbatim_prefix(current.root()).display().to_string();
         let next_tools = self.build_tools(new_root).map_err(|error| {
+            // A failed switch must not reserve the candidate workspace. Keep
+            // the current root protected while releasing the temporary claim.
+            self.workspace_lock
+                .lock()
+                .expect("workspace lock mutex")
+                .retain(|root, _| root == current.root());
             (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "error": "workspace_init_failed", "message": error.to_string() })),
@@ -199,6 +223,10 @@ impl WorkspaceManager {
             .display()
             .to_string();
         self.replace_tools(next_tools);
+        self.workspace_lock
+            .lock()
+            .expect("workspace lock mutex")
+            .retain(|root, _| root == self.current_tools().root());
         let fs_mode = if self.unrestricted_fs {
             "unrestricted"
         } else {
@@ -293,6 +321,11 @@ pub(super) fn app_with_max_mcp_body(
                     "delegate": enable_delegate,
                     "read_image": allow_read_image,
                     "redaction": tools.redactor().is_enabled(),
+                    "snapshot_recovery": tools.recovery_status(),
+                    "managed_recovery": state.manager.runtime.as_ref().map(|runtime| match runtime.recovery_diagnostic() {
+                        Ok(value) => json!(value), Err(error) => json!({"status": "blocked", "reason": error.to_string()})
+                    }),
+                    "lease_error": state.manager.managed_lease().err().map(|(_, body)| body.0),
                     "isolation_lease": state.manager.managed_lease().ok().flatten().and_then(|lease| {
                         lease.isolation.map(|isolation| json!({"task_id": lease.task_id, "branch": isolation.branch, "expires_at": lease.expires_at.to_rfc3339()}))
                     }),

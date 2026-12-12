@@ -4,7 +4,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use crate::clock::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tempfile::NamedTempFile;
 
@@ -76,8 +76,53 @@ pub struct IsolationResult {
     pub diff_stat: String,
     pub merge_command: Option<String>,
     pub patch_path: Option<PathBuf>,
+    #[serde(default)]
+    pub recovery_path: Option<PathBuf>,
+    #[serde(default)]
+    pub recovery_sha256: Option<String>,
+    #[serde(default)]
+    pub delivery_tree: Option<String>,
+    #[serde(default)]
+    pub delivery_patch_path: Option<PathBuf>,
+    #[serde(default)]
+    pub artifact_status: Option<String>,
+    #[serde(default)]
+    pub patch_applicable: bool,
+    #[serde(default)]
+    pub retained_worktree: Option<PathBuf>,
+    #[serde(default)]
+    pub preservation_error: Option<String>,
 }
 
+/// Separate versioned record keeps historical leases readable.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkerHealth {
+    pub task_id: String,
+    pub process_identity: Option<String>,
+    pub heartbeat_unix: u64,
+    pub progress_seq: u64,
+    pub completed_calls: u64,
+    pub progress_unix: u64,
+    pub phase: String,
+    pub phase_started_unix: u64,
+    pub cancellation_unix: Option<u64>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecoveryDiagnostic {
+    pub task_id: Option<String>,
+    pub status: String,
+    pub reason: String,
+    pub attempts: u32,
+    pub next_retry_unix: u64,
+}
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
 pub struct RuntimeState {
     dir: PathBuf,
     reports: PathBuf,
@@ -102,6 +147,74 @@ impl RuntimeState {
             hooks,
             cooldown_lock: Mutex::new(()),
         })
+    }
+
+    /// Retain all recovery artifacts until explicit operator cleanup. Refuse new
+    /// managed tasks at the budget instead of evicting possibly referenced data.
+    pub fn ensure_report_capacity(&self) -> io::Result<()> {
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        let mut directories = vec![self.reports.clone()];
+        while let Some(directory) = directories.pop() {
+            for entry in fs::read_dir(directory)? {
+                let entry = entry?;
+                count += 1;
+                let metadata = fs::symlink_metadata(entry.path())?;
+                if metadata.is_dir() && !metadata.file_type().is_symlink() {
+                    directories.push(entry.path());
+                } else if metadata.is_file() {
+                    bytes = bytes.saturating_add(metadata.len());
+                }
+                if count >= 4096 || bytes >= 1024 * 1024 * 1024 {
+                    return Err(io::Error::other(
+                        "resource_limit: report storage reached 4096 entries or 1 GiB; archive unreferenced completed reports before submitting another managed task",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn worker_health(&self) -> io::Result<Option<WorkerHealth>> {
+        read_json(&self.dir.join("worker_health.json"), 64 * 1024)
+    }
+    pub fn set_worker_health(&self, value: &WorkerHealth) -> io::Result<()> {
+        write_json(&self.dir.join("worker_health.json"), value)
+    }
+    pub fn recovery_diagnostic(&self) -> io::Result<Option<RecoveryDiagnostic>> {
+        read_json(&self.dir.join("recovery.json"), 64 * 1024)
+    }
+    pub fn record_recovery(
+        &self,
+        task_id: Option<&str>,
+        status: &str,
+        reason: &str,
+    ) -> io::Result<()> {
+        let previous = self
+            .recovery_diagnostic()?
+            .filter(|d| d.task_id.as_deref() == task_id);
+        let attempts = previous.map_or(1, |d| d.attempts.saturating_add(1));
+        let retry = (2u64.saturating_pow(attempts.min(8))).min(300);
+        write_json(
+            &self.dir.join("recovery.json"),
+            &RecoveryDiagnostic {
+                task_id: task_id.map(str::to_owned),
+                status: status.to_owned(),
+                reason: crate::guard::truncate_utf8(reason, 4096, "..."),
+                attempts,
+                next_retry_unix: unix_now().saturating_add(retry),
+            },
+        )
+    }
+    pub fn clear_recovery(&self) -> io::Result<()> {
+        for name in ["worker_health.json", "recovery.json"] {
+            match fs::remove_file(self.dir.join(name)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     pub fn tasks_path(&self) -> PathBuf {
@@ -143,6 +256,7 @@ impl RuntimeState {
     }
 
     pub fn clear_lease(&self) -> io::Result<()> {
+        self.clear_recovery()?;
         fs::remove_file(self.dir.join(LEASE))
     }
 
@@ -214,7 +328,7 @@ impl RuntimeState {
 }
 
 mod datetime {
-    use chrono::{DateTime, Utc};
+    use crate::clock::{DateTime, Utc};
     use serde::{Deserialize, Deserializer, Serializer};
 
     pub(super) fn serialize<S: Serializer>(
@@ -341,8 +455,59 @@ fn read_json<T: DeserializeOwned>(path: &Path, limit: usize) -> io::Result<Optio
         .map_err(io::Error::from)
 }
 
+pub fn worker_may_be_alive(pid: u32, recorded_identity: Option<&str>) -> bool {
+    if !process_alive(pid) {
+        return false;
+    }
+    match (recorded_identity, process_identity(pid)) {
+        (Some(expected), Some(current)) => expected == current,
+        _ => true, // permission or inspection failure is not proof of PID reuse
+    }
+}
+
+/// Process start identity prevents a recycled PID from owning an old lease.
+#[cfg(windows)]
+pub fn process_identity(pid: u32) -> Option<String> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, FILETIME},
+        System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut created: FILETIME = std::mem::zeroed();
+        let mut exited: FILETIME = std::mem::zeroed();
+        let mut kernel: FILETIME = std::mem::zeroed();
+        let mut user: FILETIME = std::mem::zeroed();
+        let ok = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user);
+        CloseHandle(handle);
+        (ok != 0).then(|| format!("{pid}:{}:{}", created.dwHighDateTime, created.dwLowDateTime))
+    }
+}
+#[cfg(target_os = "linux")]
+pub fn process_identity(pid: u32) -> Option<String> {
+    let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let fields = text.rsplit_once(") ")?.1;
+    let started = fields.split_whitespace().nth(19)?;
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    Some(format!("{}:{pid}:{started}", boot.trim()))
+}
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn process_identity(pid: u32) -> Option<String> {
+    let output = std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "lstart="])
+        .env("LC_ALL", "C")
+        .output()
+        .ok()?;
+    let started = String::from_utf8(output.stdout).ok()?;
+    (output.status.success() && !started.trim().is_empty())
+        .then(|| format!("{pid}:{}", started.trim()))
+}
+
 #[cfg(unix)]
-fn process_alive(pid: u32) -> bool {
+pub fn process_alive(pid: u32) -> bool {
     let Ok(pid) = i32::try_from(pid) else {
         return false;
     };
@@ -352,7 +517,7 @@ fn process_alive(pid: u32) -> bool {
 }
 
 #[cfg(windows)]
-fn process_alive(pid: u32) -> bool {
+pub fn process_alive(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -428,5 +593,72 @@ mod tests {
                 || err.to_string().contains("reparse point"),
             "{err}"
         );
+    }
+}
+
+/// Kernel-owned exclusive lock: crashes release ownership without stale lock deletion.
+pub struct WorkspaceLock {
+    _file: fs::File,
+}
+impl WorkspaceLock {
+    pub fn acquire(root: &Path) -> io::Result<Self> {
+        use sha2::{Digest, Sha256};
+        let canonical = fs::canonicalize(root)?;
+        let identity = canonical.to_string_lossy().into_owned();
+        #[cfg(windows)]
+        let identity = identity.to_lowercase();
+        let digest = Sha256::digest(identity.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let directory = std::env::temp_dir().join("gemlatch-workspace-locks");
+        make_directory(&directory)?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join(format!("{digest}.lock")))?;
+        file.try_lock().map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("workspace already owned by another gateway: {e}"),
+            )
+        })?;
+        Ok(Self { _file: file })
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    #[test]
+    fn workspace_lock_rejects_second_owner_and_releases() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = WorkspaceLock::acquire(temp.path()).unwrap();
+        assert!(WorkspaceLock::acquire(temp.path()).is_err());
+        drop(first);
+        assert!(WorkspaceLock::acquire(temp.path()).is_ok());
+    }
+    #[test]
+    fn process_identity_and_recovery_backoff_survive_reopen() {
+        assert!(process_identity(std::process::id()).is_some());
+        assert_eq!(
+            process_identity(std::process::id()),
+            process_identity(std::process::id())
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = RuntimeState::open(temp.path(), 3006).unwrap();
+        runtime
+            .record_recovery(Some("t_abc"), "blocked", "test failure")
+            .unwrap();
+        runtime
+            .record_recovery(Some("t_abc"), "blocked", "test failure 2")
+            .unwrap();
+        let reopened = RuntimeState::open(temp.path(), 3006).unwrap();
+        let record = reopened.recovery_diagnostic().unwrap().unwrap();
+        assert_eq!(record.attempts, 2);
+        assert_eq!(record.reason, "test failure 2");
+        assert!(record.next_retry_unix >= unix_now());
     }
 }

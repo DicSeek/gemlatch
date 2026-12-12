@@ -1,5 +1,18 @@
 # Changelog / 更新说明
 
+## 0.6.5 (2026-12-12)
+
+- Integrate semantic Gemini Chat/Task control discovery and verify the mode transition before prompt insertion. Preserve fail-closed behavior and add DOM fixtures plus stateful CDP regression coverage.
+
+- Upgrade `serde_json` to the verified advisory fix, replace unmaintained `chrono` with a wire-compatible Jiff timestamp layer, and update withdrawn dependency versions. Add isolated JSON crash regressions and continuous advisory/yank checks.
+- Preserve complete binary/text recovery patches in protected local storage, replay them against the base and compare trees before worktree cleanup. Failed or oversized exports retain the worktree and expose recovery status. Scoped squash delivery now includes the complete multi-commit result and pending changes.
+- Make snapshot rollback recoverable across multi-file failures and process interruption: preflight all backups/paths, persist compensation and progress, protect referenced snapshots, and report actual per-file state. Pending rollback transactions block unrelated mutations.
+- Track worker process identity, heartbeat, completed-tool progress and dedicated acceptance state. Persist recovery failures with bounded retries, expose them through health/doctor, and require workspace ownership across gateway instances. Retained tasks expose their terminal report and support explicit recovery retry.
+- Bound HTTP bodies/chunk framing, CDP queues/messages/events, task stores and full reports. Enforce read budgets during I/O and serialization budgets before replacing valid records. Preserve recovery artifacts when storage admission limits are reached.
+- Share quality gates between CI and release for the same SHA; add Node fixtures, isolated HTTP/MCP smoke, Rust 1.96 checks, pinned Actions, dependency lifecycle checks, and native final-archive smoke receipts before checksums/provenance/publication.
+
+Release evidence and external activation status are tracked in `docs/internal/gemlatch-v0.6.5-implementation.md`; a local passing run does not assert Linux/macOS CI or publication has completed.
+
 ## 0.6.4 (2026-12-11)
 
 ### 🐛 Unix 进程组收尾清理兼容性修复（Issue [#9](https://github.com/DicSeek/gemlatch/issues/9)，PR [#10](https://github.com/DicSeek/gemlatch/pull/10)，感谢 [@iknow2do](https://github.com/iknow2do) 定位与反馈）
