@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use tempfile::{Builder as TempFileBuilder, NamedTempFile};
+use tempfile::{Builder as TempFileBuilder, TempPath};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -199,10 +199,7 @@ fn validate_relative_subpath(subpath: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn build_shell_invocation(
-    command: &str,
-    shell: Shell,
-) -> io::Result<(Command, Option<NamedTempFile>)> {
+fn build_shell_invocation(command: &str, shell: Shell) -> io::Result<(Command, Option<TempPath>)> {
     match shell {
         Shell::PowerShell => {
             let program = if cfg!(windows) {
@@ -231,11 +228,13 @@ fn build_shell_invocation(
             temp_file.write_all(b"\xEF\xBB\xBF")?;
             temp_file.write_all(script.as_bytes())?;
             temp_file.flush()?;
+            // Close the write handle before spawning PowerShell to avoid Windows file locks.
+            let temp_path = temp_file.into_temp_path();
             invocation.args(["-NoLogo", "-NoProfile", "-NonInteractive"]);
             #[cfg(windows)]
             invocation.args(["-ExecutionPolicy", "Bypass"]);
-            invocation.arg("-File").arg(temp_file.path());
-            Ok((invocation, Some(temp_file)))
+            invocation.arg("-File").arg(temp_path.as_os_str());
+            Ok((invocation, Some(temp_path)))
         }
         Shell::Cmd => Ok((cmd_command(command)?, None)),
         Shell::Sh => Ok((sh_command(command)?, None)),
@@ -445,12 +444,9 @@ mod tests {
         assert!(short.1.is_none());
 
         let long_script = format!("Write-Output '{}'", "a".repeat(12_000));
-        let (command, temp_file) = build_shell_invocation(&long_script, Shell::PowerShell).unwrap();
-        let temp_file = temp_file.expect("long script should spill to temp .ps1 file");
-        assert_eq!(
-            temp_file.path().extension().and_then(|s| s.to_str()),
-            Some("ps1")
-        );
+        let (command, temp_path) = build_shell_invocation(&long_script, Shell::PowerShell).unwrap();
+        let temp_path = temp_path.expect("long script should spill to temp .ps1 file");
+        assert_eq!(temp_path.extension().and_then(|s| s.to_str()), Some("ps1"));
 
         let args: Vec<_> = command
             .as_std()
@@ -461,11 +457,36 @@ mod tests {
         assert!(!args.contains(&"-EncodedCommand"));
         assert_eq!(args.contains(&"-ExecutionPolicy"), cfg!(windows));
 
-        let bytes = std::fs::read(temp_file.path()).unwrap();
+        let bytes = std::fs::read(&temp_path).unwrap();
         assert!(bytes.starts_with(b"\xEF\xBB\xBF"));
         let text = std::str::from_utf8(&bytes[3..]).unwrap();
         assert!(text.contains("$OutputEncoding"));
         assert!(text.ends_with(&long_script));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn long_powershell_command_executes_via_temp_file_on_windows() {
+        let root = tempfile::tempdir().unwrap();
+        let padding = "a".repeat(13_000);
+        let command = format!("# {padding}\nWrite-Output 'LONG_PS_OK 中文验收'");
+        let result = execute(
+            root.path(),
+            &command,
+            None,
+            Shell::PowerShell,
+            Some(30_000),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.exit_code, Some(0), "stderr: {}", result.stderr);
+        assert!(
+            result.stdout.contains("LONG_PS_OK 中文验收"),
+            "stdout: {:?}, stderr: {:?}",
+            result.stdout,
+            result.stderr
+        );
     }
 
     #[cfg(not(windows))]
