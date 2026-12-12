@@ -142,6 +142,7 @@ enum MockMode {
     FallbackModelCarbonDisabledNeon,
     FallbackModelAlreadyActiveHydrogen,
     RedirectToSpecificChat,
+    SwitchChatToTask,
     CrossReviewApprove,
     CrossReviewBlocker,
     CrossReviewApprovalCard,
@@ -322,6 +323,7 @@ async fn spawn_mock_chrome(
                 let mut send_clicked = false;
                 let mut post_send_probes = 0;
                 let mut approval_detected = false;
+                let mut switched_to_task = false;
                 while let Some(Ok(msg)) = ws.next().await {
                     let Message::Text(text) = msg else { continue };
                     let req: Value = serde_json::from_str(&text).unwrap();
@@ -330,6 +332,13 @@ async fn spawn_mock_chrome(
                     let result = match method {
                         "Input.dispatchKeyEvent" | "Input.dispatchMouseEvent" => {
                             assert!(!approval_detected, "browser input after approval detection");
+                            if matches!(mode, MockMode::SwitchChatToTask)
+                                && method == "Input.dispatchMouseEvent"
+                                && req["params"]["type"] == "mousePressed"
+                            {
+                                switched_to_task = true;
+                                recorded.lock().unwrap().push("mode click".into());
+                            }
                             json!({})
                         }
                         "Input.insertText" => {
@@ -363,6 +372,7 @@ async fn spawn_mock_chrome(
                                         | MockMode::FallbackModelCarbonDisabledNeon
                                         | MockMode::FallbackModelAlreadyActiveHydrogen
                                         | MockMode::RedirectToSpecificChat
+                                        | MockMode::SwitchChatToTask
                                         | MockMode::CrossReviewApprove
                                         | MockMode::CrossReviewBlocker
                                         | MockMode::CrossReviewApprovalCard
@@ -445,6 +455,10 @@ async fn spawn_mock_chrome(
                                     .map_or(0, |_| 1 + usize::from(follow_up_sent));
                                 let reply_text = reply.as_deref().unwrap_or_default();
                                 let (ui_mode, web_model) = match &mode {
+                                    MockMode::SwitchChatToTask => (
+                                        json!(if switched_to_task { "task" } else { "chat" }),
+                                        json!("Hydrogen"),
+                                    ),
                                     MockMode::NormalTaskHydrogen => {
                                         (json!("task"), json!("Hydrogen"))
                                     }
@@ -558,6 +572,10 @@ async fn spawn_mock_chrome(
                                 } else {
                                     Value::Null
                                 }
+                            } else if expr.contains("findModeControls")
+                                && matches!(mode, MockMode::SwitchChatToTask)
+                            {
+                                json!({"x": 12.0, "y": 18.0, "w": 24.0, "h": 18.0})
                             } else if expr.contains("assistant_message")
                                 || expr.contains("model-response")
                             {
@@ -1880,6 +1898,49 @@ async fn delegate_enforces_task_mode_and_hydrogen_model_fail_closed() {
     let report: Value = serde_json::from_slice(&ok.stdout).expect("valid json report");
     assert_eq!(report["ui_mode"], "task");
     assert_eq!(report["web_model"], "Hydrogen");
+
+    // 3. A fresh Chat page must switch and verify Task before inserting any prompt.
+    let (switch_cdp, switched_input) =
+        spawn_mock_chrome(gw.port, gw.key.clone(), MockMode::SwitchChatToTask).await;
+    let switched = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "switch before sending".into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        switch_cdp.to_string(),
+        "--mention".into(),
+        "gemlatch".into(),
+        "--ui-mode".into(),
+        "task".into(),
+        "--web-model".into(),
+        "Hydrogen".into(),
+        "--timeout-sec".into(),
+        "15".into(),
+    ])
+    .await;
+    assert_eq!(
+        switched.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&switched.stderr)
+    );
+    let sent: Value = serde_json::from_slice(&switched.stdout).expect("valid switched report");
+    assert_eq!(sent["ui_mode"], "task");
+    let actions = switched_input.lock().unwrap();
+    let click = actions
+        .iter()
+        .position(|action| action == "mode click")
+        .unwrap();
+    let prompt = actions
+        .iter()
+        .position(|action| action.contains("task_id=\""))
+        .unwrap();
+    assert!(
+        click < prompt,
+        "mode switch must precede prompt insertion: {actions:?}"
+    );
 }
 
 #[tokio::test]

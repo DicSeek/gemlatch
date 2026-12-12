@@ -1,5 +1,14 @@
 # Changelog / 更新说明
 
+## 0.6.5 (2026-12-12)
+
+### 🐛 Gemini Task 模式自动切换修复
+
+- **统一模式控件发现与激活态识别**：模式探测和切换定位共用语义控件发现逻辑，支持按钮、ARIA button/tab/menuitem/option、可访问名称与显式 mode data 属性；激活态识别 `aria-pressed`、`aria-selected`、`aria-current` 和明确 class token，并排除导航、历史消息、隐藏及禁用控件。
+- **发送前确认切换状态**：切换目标优先取自输入区所属主区域；每轮重新发现控件，并在 CDP 点击或 DOM click 回退后重新探测。找不到或无法确认 Task 时仍以退出码 `13` 拒发。
+- **回归与说明**：新增基于真实 `/devmode` DOM 的脱敏 fixture、控件发现回归及有状态 CDP 委派测试，断言切换发生在插入任务文本之前；委派指南补充控件兼容范围和 `mode_button` 自定义选择器示例。
+- **线上验收状态**：源码与自动化回归通过；已检查专用 Chrome 的 `/devmode` 控件结构。已发布二进制在新会话中的真实 Chat→Task 委派仍待人工验收。
+
 ## 0.6.4 (2026-12-11)
 
 ### 🐛 Unix 进程组收尾清理兼容性修复（Issue [#9](https://github.com/DicSeek/gemlatch/issues/9)，PR [#10](https://github.com/DicSeek/gemlatch/pull/10)，感谢 [@iknow2do](https://github.com/iknow2do) 定位与反馈）

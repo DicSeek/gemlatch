@@ -329,18 +329,10 @@ async fn probe_page_inner(
             const replies = allVis(sel.assistant_message);
             const lastText = replies.length > 0 ? (replies[replies.length - 1].innerText || '') : '';
             const trimmedText = lastText.trim();
-            let uiMode = null;
-            for (const q of sel.mode_button || []) {{
-                for (const b of document.querySelectorAll(q)) {{
-                    if (!isVis(b) || b.closest('bard-sidenav,side-navigation-content')) continue;
-                    const t = (b.innerText || '').trim().toLowerCase();
-                    if (t !== 'chat' && t !== 'task') continue;
-                    const pressed = b.getAttribute('aria-pressed') === 'true'
-                        || !!(b.parentElement && (b.parentElement.className || '').toString().includes('selected'));
-                    if (pressed) {{ uiMode = t; break; }}
-                }}
-                if (uiMode) break;
-            }}
+            const modeControls = findModeControls(sel.mode_button, input);
+            const activeMode = modeControls.find(control => control.active
+                && (control.sameInputRegion || control.sameMain));
+            const uiMode = activeMode ? activeMode.mode : null;
             let webModel = null;
             const picker = firstVis(sel.model_picker);
             if (picker) {{
@@ -635,18 +627,17 @@ async fn locate_mode_button_point(
     let script = format!(
         r#"(() => {{
             {VISIBILITY_HELPER}
+            {PROBE_HELPERS}
             const target = {target_json};
-            for (const q of {sel_json}) {{
-                for (const b of document.querySelectorAll(q)) {{
-                    if (!isVis(b) || b.closest('bard-sidenav,side-navigation-content')) continue;
-                    if ((b.innerText || '').trim().toLowerCase() === target) {{
-                        const r = b.getBoundingClientRect();
-                        if ({click_flag}) b.click();
-                        return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }};
-                    }}
-                }}
-            }}
-            return null;
+            const input = document.querySelector('div[role="textbox"][contenteditable="true"],rich-textarea [contenteditable="true"],div.ql-editor[contenteditable="true"]');
+            const candidate = findModeControls({sel_json}, input).find(control => control.mode === target
+                && (control.sameInputRegion || control.sameMain));
+            if (!candidate) return null;
+            const b = candidate.el;
+            if (typeof b.scrollIntoView === 'function') b.scrollIntoView({{ block: 'center', inline: 'center' }});
+            const r = b.getBoundingClientRect();
+            if ({click_flag}) b.click();
+            return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }};
         }})()"#
     );
     let val = cdp.eval_json(&script).await?;
