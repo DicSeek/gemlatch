@@ -600,6 +600,16 @@ mod tests {
 pub struct WorkspaceLock {
     _file: fs::File,
 }
+impl Drop for WorkspaceLock {
+    fn drop(&mut self) {
+        // On Unix the lock belongs to the open file description. A child
+        // concurrently starting up may still hold an inherited descriptor,
+        // so closing our descriptor alone need not release ownership yet.
+        if let Err(error) = self._file.unlock() {
+            eprintln!("workspace lock release failed: {error}");
+        }
+    }
+}
 impl WorkspaceLock {
     pub fn acquire(root: &Path) -> io::Result<Self> {
         use sha2::{Digest, Sha256};
@@ -638,6 +648,21 @@ mod recovery_tests {
         let first = WorkspaceLock::acquire(temp.path()).unwrap();
         assert!(WorkspaceLock::acquire(temp.path()).is_err());
         drop(first);
+        assert!(WorkspaceLock::acquire(temp.path()).is_ok());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn workspace_lock_release_does_not_wait_for_inherited_descriptor() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = WorkspaceLock::acquire(temp.path()).unwrap();
+        // dup shares the same open file description, as does a descriptor
+        // inherited across fork before the child's close-on-exec runs.
+        let inherited = owner._file.try_clone().unwrap();
+        drop(owner);
+        let next = WorkspaceLock::acquire(temp.path()).unwrap();
+        drop(inherited);
+        assert!(WorkspaceLock::acquire(temp.path()).is_err());
+        drop(next);
         assert!(WorkspaceLock::acquire(temp.path()).is_ok());
     }
     #[test]

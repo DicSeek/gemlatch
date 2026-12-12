@@ -28,7 +28,7 @@
 
 ## 本地验证证据
 
-- `cargo test --locked`：完整 Windows 套件通过；精确各组结果见 `target/full-test-v065.log`（包括 isolated advisory 子进程）。
+- `cargo test --locked`：完整 Windows 套件 301 项通过；精确各组结果见 `target/full-test-v065.log`（包括 isolated advisory 子进程）。
 - `cargo fmt --all -- --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`：通过。
 - `cargo +1.96.0 check --locked --workspace --all-targets`：通过，日志 `target/msrv-v065.log`。
 - `node tests/gemini_probe_fixtures.js`：18 组 approval-card fixtures 与 full-reply fingerprint 通过；`node tests/gemini_mode_fixtures.js`：通过。
@@ -37,6 +37,10 @@
 - Windows `cargo build --release --locked`：通过；最终 ZIP 解压后的隔离 HTTP/MCP、advisory输入和双模式烟测已通过。最终干净提交对应的归档与凭证写入 `target/release-validation/`；本地未提交源码的试验包凭证标记 `source_dirty=true`，不能用于发布。
 
 本地日志位于忽略跟踪的 `target/`，不会把机器特有路径或临时恢复原始产物提交到仓库。
+
+## 三平台 CI 跟踪
+
+草稿 PR #14 首轮 CI `48955031065` 的 Ubuntu 全套测试与隔离 HTTP/MCP 冒烟、fmt/Clippy、MSRV、依赖审计和 JavaScript fixtures 均通过。macOS 发现工作区锁可能因并发子进程继承文件描述符而延迟释放，已增加显式内核 unlock 和 Unix 共享描述符回归；Windows 长 shell 测试保留 21 秒执行语义，将 25 秒命令期限增加到 60 秒以覆盖启动余量。修复后的三平台最终状态以 PR 最新提交的 `required-quality` 为准。
 
 ## 外部验收与发布条件
 
