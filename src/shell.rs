@@ -2,12 +2,13 @@
 //! by SandboxPath; this does not constrain shell commands, paths, filesystem
 //! access, network access, or privileges. This is not an OS sandbox.
 
-use std::io;
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use schemars::JsonSchema;
 use serde::Deserialize;
+use tempfile::{Builder as TempFileBuilder, TempPath};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -19,6 +20,7 @@ pub const MAX_TIMEOUT_MS: u64 = 300_000;
 pub const MAX_ACCEPTANCE_TIMEOUT_MS: u64 = 600_000;
 /// Each stream retains 64 KiB of raw output: 8 KiB head + 56 KiB tail.
 pub const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+const POWERSHELL_ENCODED_COMMAND_LIMIT: usize = 24_000;
 
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -118,7 +120,7 @@ pub(crate) async fn execute_configured(
 ) -> io::Result<ProcessResult> {
     let timeout_ms = validate_arguments_with_limit(command, timeout_ms, max_timeout_ms)?;
     let cwd = resolve_cwd_with_sandbox(sandbox, subpath)?;
-    let mut invocation = build_command(command, shell)?;
+    let (mut invocation, _temp_script) = build_shell_invocation(command, shell)?;
     invocation.current_dir(strip_verbatim_prefix(cwd));
     if let Some(path) = cargo_target_dir {
         invocation.env("CARGO_TARGET_DIR", strip_verbatim_prefix(path));
@@ -197,7 +199,7 @@ fn validate_relative_subpath(subpath: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn build_command(command: &str, shell: Shell) -> io::Result<Command> {
+fn build_shell_invocation(command: &str, shell: Shell) -> io::Result<(Command, Option<TempPath>)> {
     match shell {
         Shell::PowerShell => {
             let program = if cfg!(windows) {
@@ -208,18 +210,40 @@ fn build_command(command: &str, shell: Shell) -> io::Result<Command> {
             let mut invocation = Command::new(program);
             let script = powershell_script(command);
             let utf16le: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-            invocation.args([
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-EncodedCommand",
-                &STANDARD.encode(utf16le),
-            ]);
-            Ok(invocation)
+            let encoded = STANDARD.encode(utf16le);
+            if encoded.len() <= POWERSHELL_ENCODED_COMMAND_LIMIT {
+                invocation.args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-EncodedCommand",
+                    &encoded,
+                ]);
+                return Ok((invocation, None));
+            }
+            let mut temp_file = TempFileBuilder::new()
+                .prefix("gemlatch-")
+                .suffix(".ps1")
+                .tempfile()?;
+            temp_file.write_all(b"\xEF\xBB\xBF")?;
+            temp_file.write_all(script.as_bytes())?;
+            temp_file.flush()?;
+            // Close the write handle before spawning PowerShell to avoid Windows file locks.
+            let temp_path = temp_file.into_temp_path();
+            invocation.args(["-NoLogo", "-NoProfile", "-NonInteractive"]);
+            #[cfg(windows)]
+            invocation.args(["-ExecutionPolicy", "Bypass"]);
+            invocation.arg("-File").arg(temp_path.as_os_str());
+            Ok((invocation, Some(temp_path)))
         }
-        Shell::Cmd => cmd_command(command),
-        Shell::Sh => sh_command(command),
+        Shell::Cmd => Ok((cmd_command(command)?, None)),
+        Shell::Sh => Ok((sh_command(command)?, None)),
     }
+}
+
+#[cfg(test)]
+fn build_command(command: &str, shell: Shell) -> io::Result<Command> {
+    build_shell_invocation(command, shell).map(|(command, _)| command)
 }
 
 fn sh_command(command: &str) -> io::Result<Command> {
@@ -412,6 +436,57 @@ mod tests {
         assert!(serde_json::from_str::<Shell>("\"bash\"").is_err());
         let schema = serde_json::to_string(&schemars::schema_for!(Shell)).unwrap();
         assert!(schema.contains("powershell") && schema.contains("cmd") && schema.contains("sh"));
+    }
+
+    #[test]
+    fn long_powershell_command_uses_temp_ps1_file_with_utf8_bom() {
+        let short = build_shell_invocation("Write-Output 'ok'", Shell::PowerShell).unwrap();
+        assert!(short.1.is_none());
+
+        let long_script = format!("Write-Output '{}'", "a".repeat(12_000));
+        let (command, temp_path) = build_shell_invocation(&long_script, Shell::PowerShell).unwrap();
+        let temp_path = temp_path.expect("long script should spill to temp .ps1 file");
+        assert_eq!(temp_path.extension().and_then(|s| s.to_str()), Some("ps1"));
+
+        let args: Vec<_> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert!(args.contains(&"-File"));
+        assert!(!args.contains(&"-EncodedCommand"));
+        assert_eq!(args.contains(&"-ExecutionPolicy"), cfg!(windows));
+
+        let bytes = std::fs::read(&temp_path).unwrap();
+        assert!(bytes.starts_with(b"\xEF\xBB\xBF"));
+        let text = std::str::from_utf8(&bytes[3..]).unwrap();
+        assert!(text.contains("$OutputEncoding"));
+        assert!(text.ends_with(&long_script));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn long_powershell_command_executes_via_temp_file_on_windows() {
+        let root = tempfile::tempdir().unwrap();
+        let padding = "a".repeat(13_000);
+        let command = format!("# {padding}\nWrite-Output 'LONG_PS_OK 中文验收'");
+        let result = execute(
+            root.path(),
+            &command,
+            None,
+            Shell::PowerShell,
+            Some(30_000),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.exit_code, Some(0), "stderr: {}", result.stderr);
+        assert!(
+            result.stdout.contains("LONG_PS_OK 中文验收"),
+            "stdout: {:?}, stderr: {:?}",
+            result.stdout,
+            result.stderr
+        );
     }
 
     #[cfg(not(windows))]
