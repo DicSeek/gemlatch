@@ -36,7 +36,7 @@ fail validation. Scheduled checks also resolve dependencies from scratch and
 compile all targets in a disposable copy; the committed lockfile is untouched.
 Dependabot checks Cargo and pinned GitHub Actions weekly.
 
-The 0.6.5 implementation raises serde_json's minimum to 1.0.157, fixing
+The 0.6.6 implementation raises serde_json's minimum to 1.0.157, fixing
 RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659. The exact 0650 payload
 runs in an isolated child process and against an ephemeral MCP service.
 The `raw_value` feature remains covered explicitly.

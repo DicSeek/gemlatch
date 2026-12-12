@@ -17,14 +17,16 @@
 
 ## 适用前提
 
-GemLatch 依赖 Google 官方的 Custom MCP Apps / Gemini Apps Developer Mode（[gemini.google.com/devmode](https://gemini.google.com/devmode)）。按 Google 要求，以下 **4 项条件缺一不可**，否则网页端不会显示 Developer Mode 入口：
+GemLatch 依赖 Google 官方的 Custom MCP Apps / Gemini Apps Developer Mode（[gemini.google.com/devmode](https://gemini.google.com/devmode)）。**最主要的条件是使用 English 界面**：先将 Google 账号语言设为 **English (United States)**，重新加载 Gemini 网页端，再查找 Developer Mode 入口。
 
-1. **界面语言必须切换为 English**（`English` / `United States`），简体中文等非英文界面下入口隐藏。
-2. **账号与网络处于美国（US）地区，且年满 18 岁。**
-3. **仅支持个人 Google 账号**（暂不支持 Google Workspace 企业 / 教育账号）。
-4. **必须开启 Gemini Apps Activity / History**（历史记录）。
+同时检查账号设置：
+
+1. **使用个人 Google 账号**（暂不支持 Google Workspace 企业 / 教育账号）。
+2. **开启 Gemini Apps Activity / History**（历史记录）。
 
 此外，Google 仅接受**公网 HTTPS 的 Streamable HTTP 端点**（MCP `2025-03-26`–`2025-11-25`），不支持 `localhost` 直连或旧版 SSE，需配合 HTTPS 隧道（推荐 `ngrok`，亦支持 `cloudflared`）。可选 `delegate` 模式还要求 Chrome 以 `--remote-debugging-port=9222` 配合独立 `--user-data-dir` 启动（Chrome 136 起强制要求）。
+
+（可用性参考：美国 US 地区、年满 18 岁等因素可能影响入口开放；请以实际账号是否显示 Developer Mode 入口为准，仅切换语言不保证获得访问权限。）
 
 ## 安装
 
@@ -98,8 +100,8 @@ Windows 一键 PowerShell 脚本（`start.ps1` / `stop.ps1` / `rotate-key.ps1`�
 本项目基于 [GNU GPLv3](LICENSE)（`GPL-3.0-only`）开源。
 
 
-### v0.6.5 恢复与资源限制
+### v0.6.6 恢复与资源限制
 
 隔离任务在清理前保存并验证包含二进制内容的本地私有恢复补丁，使用单个交付提交包含任务范围内的完整改动。无法完成保全时返回 `artifact_status`、`retained_worktree` 和 `preservation_error`，并保留工作树。`/health` 与 `gemlatch doctor` 可查询未完成回滚和托管任务恢复诊断。未完成回滚会阻止其他写入；使用记录的快照 ID 重试 `rollback_last`，先补偿到操作前状态，再显式重试完整回滚。
 
-同一规范工作区由一个网关实例持有，跨端口同样约束。输入、队列和持久化记录受预算限制，超限时保留已有有效状态。期限、私有产物保留和恢复操作见[参考文档](docs/reference.md#v065-recovery-and-resource-policy)与[委派指南](docs/delegate-guide.md)。
+同一规范工作区由一个网关实例持有，跨端口同样约束。输入、队列和持久化记录受预算限制，超限时保留已有有效状态。期限、私有产物保留和恢复操作见[参考文档](docs/reference.md#v066-recovery-and-resource-policy)与[委派指南](docs/delegate-guide.md)。

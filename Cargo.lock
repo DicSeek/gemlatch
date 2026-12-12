@@ -531,7 +531,7 @@ dependencies = [
 
 [[package]]
 name = "gemlatch"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "axum",
  "base64",

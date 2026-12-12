@@ -90,7 +90,7 @@ GemLatch is **not** a private-API wrapper (`batchexecute`), cookie/token harvest
 - `allowed_write_globs` and `forbidden_paths` constrain `safe_patch`. The global and active task scopes must both allow a write. A forbidden match takes precedence. `*` matches within a path component. Use `**` for descendants. `scoped_exec`, `shell_exec`, and acceptance commands execute with the gateway user's OS permissions.
 - Default text redaction covers known credential patterns and the gateway key. JSON tools add `redacted_secrets` when matches are detected. Text tools return a separate notice. `[redaction].extra_patterns` adds regex rules and `[redaction].allow_paths` exempts fixture paths from sensitive filename checks. `--no-redact` disables pattern filtering for the invocation. The gateway key still receives literal filtering. Rollback snapshots preserve source bytes for exact restoration. Image pixels and native attachments are sent without content redaction.
 
-### Isolation artifacts and complete delivery (v0.6.5)
+### Isolation artifacts and complete delivery (v0.6.6)
 
 An isolated task's `isolation` report object describes delivery and recovery separately. Task completion does not itself authorize worktree deletion. Old reports without the new fields remain readable; absent fields do not establish that an artifact was verified.
 
@@ -112,14 +112,15 @@ Before deletion, the gateway recaptures the current full tree, validates the dur
 
 Compact JSON receipts prioritize `artifact_status` and complete recovery locations when other report fields exceed the output budget. Paths are never shortened into unusable partial values. If even a recovery path cannot fit, `recovery_details_omitted: true` explicitly marks the omission; consult the full saved report. Markdown output labels private recovery artifacts separately from inspection-only patches and shows retained-worktree state before narrative details.
 
-### CDP transport budgets (v0.6.5)
+### CDP transport budgets (v0.6.6)
 
 A CDP connection permits at most 32 pending requests and a 32-entry outbound queue. Each outbound JSON request is encoded through a bounded writer with a 2 MiB limit, so queued serialized requests total at most 64 MiB. Incoming WebSocket messages and frames are limited to 16 MiB. Events have a separate 1 MiB wire-message limit and an eight-entry broadcast buffer (at most 8 MiB of source message content, plus parsed JSON overhead).
 
 A full pending/dispatch queue fails immediately with `resource_limit`; it does not accumulate waiting requests. Oversized outgoing requests release their pending slot without closing the connection. Incoming message or event overflow returns a structured CDP `resource_limit` to pending calls and closes that connection. Timeout or cancellation removes pending entries; unsent cancelled entries are skipped by the writer. These transport limits do not limit the size of data deliberately retained by callers after successful responses.
 
 <a id="v065-recovery-and-resource-policy"></a>
-## v0.6.5 recovery and resource policy
+<a id="v066-recovery-and-resource-policy"></a>
+## v0.6.6 recovery and resource policy
 
 Snapshot recovery diagnostics in `/health` contain journal summaries (`snapshot_id`, `status`, `pending`, `journal_path`, `file_count`, and `error`). Health checks and mutation guards validate recovery journals without hashing workspace file contents. Detailed rollback receipts inspect actual file states when recovery is attempted.
 

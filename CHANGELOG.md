@@ -1,17 +1,26 @@
 # Changelog / 更新说明
 
+## 0.6.6 (2026-12-12)
+
+- **Verified recovery artifacts / 恢复产物完整性**: Preserve complete text and binary patches in protected local storage, verify hashes, and replay against the recorded base before worktree cleanup. Failed, incomplete, or oversized exports retain the worktree and report its location. / 清理隔离工作树前保存完整文本与二进制补丁，校验哈希并对记录的基线重放；无法证明可恢复或导出超限时保留工作树并报告位置。
+- **Recoverable rollback / 可恢复回滚**: Preflight every target and backup, persist compensation and replacement progress, and recover after partial failure or process interruption. Pending restores block other mutations; retry the same snapshot ID to compensate, then explicitly retry to restore. / 全量预检目标与备份，持久化补偿副本和逐文件进度；未完成恢复阻止其他写入，同一快照首次重试完成补偿，再次显式重试执行回滚。
+- **Complete scoped delivery / 完整范围交付**: Squash the full result from the task base, including multiple task commits and pending changes, into the delivered commit. / 交付提交覆盖任务基线以来的完整结果，包括多次任务提交与尚未提交的改动，并检查任务范围。
+- **Task lifecycle / 任务生命周期**: Track worker identity, heartbeat, completed-tool progress, and acceptance independently; persist bounded recovery retries and expose failures through health/doctor. Workspace ownership is enforced across gateway instances; retained tasks remain readable through `wait` and support explicit recovery. / 分别追踪进程身份、心跳、工具进度与验收状态，恢复失败可诊断并限时重试；跨网关保护工作区所有权，保留工作树的终态任务仍可读取报告并显式恢复。
+- **Resource budgets / 资源预算**: Bound HTTP/CDP transport, queues, task stores, reports, and snapshot I/O. Oversized writes preserve previous valid records; storage admission limits preserve referenced recovery data. / 对传输、排队、持久化及快照读写设置预算，超限写入保留旧有效记录，容量门禁不删除仍被引用的恢复数据。
+- **Dependency security / 依赖安全**: Update `serde_json` for its advisory fix, replace unmaintained `chrono` with a compatible Jiff timestamp layer, update withdrawn dependencies, and add advisory/yank checks and JSON crash regressions. Source builds require Rust 1.96+. / 升级 JSON 安全修复，使用兼容历史时间戳的 Jiff 替换停止维护的 chrono，更新撤回版本并持续检查依赖；源码构建要求 Rust 1.96+。
+- **Release validation / 发行验证**: CI and release share quality gates for the same commit. Windows, Linux, and macOS release jobs require final-archive extraction and native smoke receipts before checksums, provenance, and publication. / CI 与发行复用同提交质量门禁，三平台最终归档须解压并在原生环境冒烟验证，之后才生成校验和、溯源证明并发布。
+- **Compatibility and setup / 兼容与设置**: Inherit the published v0.6.5 Chat/Task switching fix. The English README remains primary, with Chinese documentation alongside it; setup highlights an English (US) Gemini interface as the main prerequisite while explaining that account eligibility still affects availability. / 继承已发布 v0.6.5 的模式切换修复，保留英文主 README 与中文说明，突出 English (US) 界面前提及账号可用性条件。
+
+Real delegation with the released binary in a fresh Gemini session remains to be confirmed manually. / 发布二进制在新 Gemini 会话中的真实委派仍待人工确认。
+
 ## 0.6.5 (2026-12-12)
 
-- Integrate semantic Gemini Chat/Task control discovery and verify the mode transition before prompt insertion. Preserve fail-closed behavior and add DOM fixtures plus stateful CDP regression coverage.
+### 🐛 Gemini Task 模式自动切换修复
 
-- Upgrade `serde_json` to the verified advisory fix, replace unmaintained `chrono` with a wire-compatible Jiff timestamp layer, and update withdrawn dependency versions. Add isolated JSON crash regressions and continuous advisory/yank checks.
-- Preserve complete binary/text recovery patches in protected local storage, replay them against the base and compare trees before worktree cleanup. Failed or oversized exports retain the worktree and expose recovery status. Scoped squash delivery now includes the complete multi-commit result and pending changes.
-- Make snapshot rollback recoverable across multi-file failures and process interruption: preflight all backups/paths, persist compensation and progress, protect referenced snapshots, and report actual per-file state. Pending rollback transactions block unrelated mutations.
-- Track worker process identity, heartbeat, completed-tool progress and dedicated acceptance state. Persist recovery failures with bounded retries, expose them through health/doctor, and require workspace ownership across gateway instances. Retained tasks expose their terminal report and support explicit recovery retry.
-- Bound HTTP bodies/chunk framing, CDP queues/messages/events, task stores and full reports. Enforce read budgets during I/O and serialization budgets before replacing valid records. Preserve recovery artifacts when storage admission limits are reached.
-- Share quality gates between CI and release for the same SHA; add Node fixtures, isolated HTTP/MCP smoke, Rust 1.96 checks, pinned Actions, dependency lifecycle checks, and native final-archive smoke receipts before checksums/provenance/publication.
-
-Release evidence and external activation status are tracked in `docs/internal/gemlatch-v0.6.5-implementation.md`; a local passing run does not assert Linux/macOS CI or publication has completed.
+- **统一模式控件发现与激活态识别**：模式探测和切换定位共用语义控件发现逻辑，支持按钮、ARIA button/tab/menuitem/option、可访问名称与显式 mode data 属性；激活态识别 `aria-pressed`、`aria-selected`、`aria-current` 和明确 class token，并排除导航、历史消息、隐藏及禁用控件。
+- **发送前确认切换状态**：切换目标优先取自输入区所属主区域；每轮重新发现控件，并在 CDP 点击或 DOM click 回退后重新探测。找不到或无法确认 Task 时仍以退出码 `13` 拒发。
+- **回归与说明**：新增基于真实 `/devmode` DOM 的脱敏 fixture、控件发现回归及有状态 CDP 委派测试，断言切换发生在插入任务文本之前；委派指南补充控件兼容范围和 `mode_button` 自定义选择器示例。
+- **线上验收状态**：源码与自动化回归通过；已检查专用 Chrome 的 `/devmode` 控件结构。已发布二进制在新会话中的真实 Chat→Task 委派仍待人工验收。
 
 ## 0.6.4 (2026-12-11)
 

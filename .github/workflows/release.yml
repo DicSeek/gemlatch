@@ -18,13 +18,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Bind tag to Cargo version and changelog
+      - name: Bind tag to Cargo version, changelog and release notes
         run: |
           python3 - <<'PY'
           import os, pathlib, tomllib
-          version = tomllib.loads(pathlib.Path('Cargo.toml').read_text())['package']['version']
-          assert os.environ['GITHUB_REF_NAME'] == f'v{version}', 'tag and Cargo version differ'
-          assert version in pathlib.Path('CHANGELOG.md').read_text(), 'version missing from changelog'
+          version = tomllib.loads(pathlib.Path('Cargo.toml').read_text(encoding='utf-8'))['package']['version']
+          tag = os.environ['GITHUB_REF_NAME']
+          assert tag == f'v{version}', 'tag and Cargo version differ'
+          assert version in pathlib.Path('CHANGELOG.md').read_text(encoding='utf-8'), 'version missing from changelog'
+          notes = pathlib.Path('.github') / f'RELEASE_NOTES_{tag}.md'
+          assert notes.is_file(), f'release notes missing: {notes}'
+          lines = notes.read_text(encoding='utf-8').splitlines()
+          assert lines and lines[0].strip() == f'# GemLatch {tag}', 'release notes heading and tag differ'
           PY
 
   build:
@@ -122,6 +127,7 @@ jobs:
             dist/SHA256SUMS.txt
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
+          body_path: .github/RELEASE_NOTES_${{ github.ref_name }}.md
           files: |
             dist/*.zip
             dist/*.tar.gz

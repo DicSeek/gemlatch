@@ -22,17 +22,17 @@ class ReleaseReceiptTests(unittest.TestCase):
         self.root = Path(self.directory.name)
         for platform in ("windows-x86_64", "linux-x86_64", "macos-aarch64"):
             extension = "zip" if platform.startswith("windows") else "tar.gz"
-            name = f"gemlatch-v0.6.5-{platform}.{extension}"
+            name = f"gemlatch-v0.6.6-{platform}.{extension}"
             content = platform.encode()
             (self.root / name).write_bytes(content)
             (self.root / f"{platform}.verified.json").write_text(json.dumps({
                 "archive": name, "sha256": hashlib.sha256(content).hexdigest(),
                 "sha": "a" * 40, "source_dirty": False,
-                "tag": "v0.6.5", "smoke": "passed", "platform": platform,
+                "tag": "v0.6.6", "smoke": "passed", "platform": platform,
             }), encoding="utf-8")
 
     def verify(self, sha="a" * 40):
-        return subprocess.run([sys.executable, str(SCRIPT), str(self.root), sha, "v0.6.5"],
+        return subprocess.run([sys.executable, str(SCRIPT), str(self.root), sha, "v0.6.6"],
                               capture_output=True).returncode
 
     def test_exact_three_archives_generate_checksums(self):

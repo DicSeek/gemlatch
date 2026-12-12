@@ -1,11 +1,15 @@
-# GemLatch v0.6.5
+## Gemini Task mode auto-switch fix
 
-本版本修复已知 JSON 依赖问题、失败任务二进制恢复、多提交交付遗漏与部分回滚缺陷；新增任务健康判断、恢复诊断、工作区锁和资源预算。Gemini Chat/Task 控件适配在插入任务前确认模式切换，保留 fail-closed 行为。
+GemLatch now finds Gemini's visible Chat and Task controls through their text and accessibility attributes, then checks the selected state after switching. This restores `--ui-mode task` on the current Gemini `/devmode` interface while keeping the send gate fail-closed: if Task cannot be verified, GemLatch exits with code `13` without sending the prompt.
 
-- 原始恢复产物经过哈希与独立重放校验；不能证明可恢复时保留工作树并给出位置。
-- 回滚具有补偿日志与重启重试；未完成恢复阻止其他写入。
-- 受管任务使用进程身份、heartbeat 和独立验收预算，超时先取消并等待执行退出。
-- HTTP/CDP/任务记录/报告和快照设置容量限制；升级依赖并持续检测 advisory 与 yank。
-- 发布通过同提交质量门禁及 Windows/Linux/macOS 最终归档解压运行验证后，才生成校验和及 provenance 并上传。
+The release includes a sanitized fixture from a fresh Gemini `/devmode` page, a stateful CDP regression that verifies switching happens before prompt insertion, and updated selector troubleshooting in the delegation guide.
 
-验证状态及已知边界见 [实施记录](../docs/internal/gemlatch-v0.6.5-implementation.md)。真实 Gemini 新会话的发布后二进制验收仍需手动完成；本稿不表示该项或发布本身已完成。
+Automated Rust tests, Clippy, formatting, and both JavaScript DOM fixture suites pass. A real delegation with the released binary in a fresh Gemini session remains to be confirmed manually.
+
+## Gemini Task 模式自动切换修复
+
+GemLatch 现在会根据可见文本和无障碍属性查找 Gemini 的 Chat/Task 控件，并在切换后复核选中状态，修复当前 `/devmode` 页面下 `--ui-mode task` 无法自动切换的问题。如果无法确认 Task 模式，仍以退出码 `13` 拒绝发送任务文本。
+
+本版本加入了新建 `/devmode` 页面脱敏快照、有状态 CDP 回归（确认切换发生在插入任务文本之前），并更新了委派指南和选择器排障说明。
+
+Rust 测试、Clippy、格式检查及两组 JavaScript DOM fixture 均通过。使用正式发布二进制在新 Gemini 会话中的真实委派仍待人工确认。

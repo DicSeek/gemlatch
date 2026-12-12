@@ -1,6 +1,8 @@
-# v0.6.5 实施与验收记录
+# v0.6.6 实施与验收记录（原 v0.6.5 方案）
 
 日期：2026-12-12（Asia/Shanghai）。基线为 `4af086a`，实施分支为 `codex/gemlatch-v065`。Task 模式修复沿用原工作区已提交的 `ef7bcde`，仅整合相关源码、测试及说明；原工作区不被覆盖。方案见 [v0.6.5 方案书](gemlatch-v0.6.5-plan.md)。
+
+> 发布目标调整为 **v0.6.6**：v0.6.5 已由 `ef7bcde` 发布 Gemini Task 模式修复。本记录及方案文件名保留原始编号，GL-065 项目随 v0.6.6 交付，且包含既有 Task 修复。
 
 ## 实施范围
 
@@ -40,12 +42,12 @@
 
 ## 三平台 CI 跟踪
 
-草稿 PR #14 首轮 CI `48955031065` 的 Ubuntu 全套测试与隔离 HTTP/MCP 冒烟、fmt/Clippy、MSRV、依赖审计和 JavaScript fixtures 均通过。macOS 发现工作区锁可能因并发子进程继承文件描述符而延迟释放，已增加显式内核 unlock 和 Unix 共享描述符回归；Windows 长 shell 测试保留 21 秒执行语义，将 25 秒命令期限增加到 60 秒以覆盖启动余量。修复后的三平台最终状态以 PR 最新提交的 `required-quality` 为准。
+草稿 PR #14 首轮 CI `48955031065` 的 Ubuntu 全套测试与隔离 HTTP/MCP 冒烟、fmt/Clippy、MSRV、依赖审计和 JavaScript fixtures 均通过。macOS 发现工作区锁可能因并发子进程继承文件描述符而延迟释放，已增加显式内核 unlock 和 Unix 共享描述符回归；Windows 长 shell 测试保留 21 秒执行语义，将 25 秒命令期限增加到 60 秒以覆盖启动余量。随后修复 APFS 非 UTF-8 测试文件名假设。提交 `4d8f98f` 已在 [CI 48957612648](https://github.com/DicSeek/gemlatch/actions/runs/48957612648) 通过全部三平台测试、隔离 HTTP/MCP 冒烟及其他质量门禁。该证据属于版本调整前的实现基线；v0.6.6 发布准备提交须重新通过 PR 最新提交的 `required-quality`。
 
 ## 外部验收与发布条件
 
 1. 本机为 Windows；Linux/macOS 行为由新增 CI 三平台测试和各平台最终归档冒烟验证。本地通过不代表远端 CI 已执行。
 2. 依赖告警已启用，并在 2026-12-12 通过 GitHub HTTP 204 核验。主分支 required checks 尚未激活；新 workflow 到达 main 且该提交检查通过后，执行 `python scripts/configure_repository_checks.py --apply`。脚本拒绝使用旧提交成功记录激活门禁。
 3. 已发布二进制在真实 Gemini `/devmode` 新会话的 Chat→Task 验收仍为发布后手动项；当前 DOM fixtures 与有状态 CDP mock 通过，不宣称在线端到端已验收。
-4. 当前工作仅交付实现、测试和发布流程。未创建 v0.6.5 tag 或发布 Release；SHA256SUMS 与 provenance 由发布流程在三平台凭证验证成功后生成。
+4. 当前工作仅交付实现、测试和发布流程。未创建 v0.6.6 tag 或发布该版本 Release（既有 v0.6.5 保留）；SHA256SUMS 与 provenance 由发布流程在三平台凭证验证成功后生成。
 5. 此次故障注入覆盖进程突然退出、损坏备份、替换/补偿失败、恢复重启、伪造进程身份、文件超限及导出失败；不宣称完成物理断电或全系统磁盘耗尽实验。

@@ -1,6 +1,6 @@
 [package]
 name = "gemlatch"
-version = "0.6.5"
+version = "0.6.6"
 edition = "2024"
 rust-version = "1.96"
 description = "Turn Gemini Web into your local Coding Agent and a native Antigravity Subagent — single-binary Rust Streamable HTTP MCP gateway with closed-loop delegation, workspace hot-switch, atomic patches, and rollback."

@@ -17,14 +17,16 @@ Let Claude Code, Cursor, or Antigravity delegate heavy repo work to Gemini Web w
 
 ## Prerequisites
 
-GemLatch relies on Google's official Custom MCP Apps / Gemini Apps Developer Mode ([gemini.google.com/devmode](https://gemini.google.com/devmode)). Per Google's requirements, **all four** are mandatory or the Developer Mode entry stays hidden:
+GemLatch relies on Google's official Custom MCP Apps / Gemini Apps Developer Mode ([gemini.google.com/devmode](https://gemini.google.com/devmode)). **The main prerequisite is an English interface**: set your Google Account language to **English (United States)** and reload Gemini Web before looking for Developer Mode.
 
-1. **Gemini / Google Account UI language set to English** (`English` / `United States`).
-2. **Account and network in the US region, age 18+.**
-3. **Personal Google account only** (Google Workspace business/education accounts are not supported).
-4. **Gemini Apps Activity / History enabled.**
+Also check the account setup:
+
+1. **Use a personal Google account** (Google Workspace business/education accounts are not supported).
+2. **Enable Gemini Apps Activity / History.**
 
 Google also requires a **public HTTPS Streamable HTTP** endpoint (MCP `2025-03-26`–`2025-11-25`) — direct `localhost` URLs and legacy SSE are not accepted, so pair GemLatch with an HTTPS tunnel (`ngrok` recommended, or `cloudflared`). Optional `delegate` mode additionally requires Chrome launched with `--remote-debugging-port=9222` and a separate `--user-data-dir` (required since Chrome 136).
+
+(Availability reference: US region and age 18+ may affect access. Check whether Developer Mode is actually available for your account; the language setting alone does not guarantee access.)
 
 ## Installation
 
@@ -98,8 +100,8 @@ This mode adds `get_pending_task`, `report_task_done`, and loopback Chrome CDP f
 GNU GPLv3 (`GPL-3.0-only`) — see [LICENSE](LICENSE).
 
 
-### v0.6.5 recovery and limits
+### v0.6.6 recovery and limits
 
 Isolated tasks preserve verified private binary recovery patches before cleanup and deliver the complete scoped result as one commit. A retained worktree is reported explicitly; inspect `artifact_status`, `retained_worktree` and `preservation_error` before cleanup. `/health` and `gemlatch doctor` expose interrupted rollback and managed recovery diagnostics. A pending rollback blocks other writes; retry `rollback_last` with the recorded snapshot ID to compensate first, then explicitly retry the rollback.
 
-Only one gateway may own a canonical workspace at a time, including across ports. Input, queue and persistence budgets fail with controlled errors while keeping valid stored state. See [recovery and resource limits](docs/reference.md#v065-recovery-and-resource-policy) and the [delegate guide](docs/delegate-guide.md) for deadlines, private artifact retention and recovery operations.
+Only one gateway may own a canonical workspace at a time, including across ports. Input, queue and persistence budgets fail with controlled errors while keeping valid stored state. See [recovery and resource limits](docs/reference.md#v066-recovery-and-resource-policy) and the [delegate guide](docs/delegate-guide.md) for deadlines, private artifact retention and recovery operations.
