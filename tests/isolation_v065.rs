@@ -369,10 +369,16 @@ async fn merged_history_delivers_one_complete_tree_and_unicode_names() {
 #[cfg(unix)]
 #[tokio::test]
 async fn unix_scope_names_modes_symlinks_and_private_permissions_round_trip() {
+    #[cfg(not(target_os = "macos"))]
     use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     let mut f = Fixture::new(None, false).await;
+    // APFS rejects non-UTF-8 names; both platforms still exercise literal
+    // backslashes, while Linux additionally covers arbitrary filename bytes.
+    #[cfg(target_os = "macos")]
+    let name = std::ffi::OsString::from("scope\\literal-任务");
+    #[cfg(not(target_os = "macos"))]
     let name = std::ffi::OsString::from_vec(b"scope\\literal-\xff".to_vec());
     let scope = f.isolated().join(&name);
     fs::create_dir(&scope).unwrap();
