@@ -381,17 +381,48 @@ impl AgentTools {
     }
 
     pub async fn rollback_last(&self, args: RollbackLastArgs) -> String {
-        bounded(self.rollback_last_inner(args).await)
+        let output = self.rollback_last_inner(args).await;
+        let output = output.map(|text| self.redactor.redact(TextKind::Source, &text));
+        bounded(output)
     }
 
     pub(super) async fn rollback_last_inner(&self, args: RollbackLastArgs) -> ToolResult<String> {
         let _operation = self.mutation.lock().await;
-        self.check_mutation()?;
+        self.check_mutation_for_restore()?;
         let id = match args.snapshot_id {
             Some(id) => id,
             None => self.snapshots.most_recent_id()?,
         };
-        self.snapshots.restore_snapshot(Some(&id))?;
+        // Persist invalidation before the first possible filesystem change. Even a
+        // compensated failure or interrupted operation must not leave a green check.
+        self.ledger
+            .lock()
+            .map_err(poisoned)?
+            .record_edits(&[], &id)?;
+        let report = self.snapshots.restore_snapshot_detailed(Some(&id))?;
+        if report.status != "restored" {
+            let mut receipt = serde_json::to_value(&report)?;
+            let total_files = report.files.len();
+            // Keep a valid JSON receipt even for large restores. The durable
+            // journal carries the full list and is named before the inline list.
+            while serde_json::to_vec(&receipt)?.len() > 24 * 1024 {
+                let files = receipt["files"].as_array_mut().expect("restore files");
+                if files.is_empty() {
+                    break;
+                }
+                files.truncate(files.len() / 2);
+            }
+            receipt["total_files"] = serde_json::json!(total_files);
+            receipt["files_truncated"] = serde_json::json!(
+                receipt["files"].as_array().expect("restore files").len() < total_files
+            );
+            return Ok(format!(
+                "[RESTORE {}] {}\n{}",
+                report.status.to_uppercase(),
+                id,
+                serde_json::to_string(&receipt)?
+            ));
+        }
         if let Err(error) = self.ledger.lock().map_err(poisoned)?.record_rollback(&id) {
             return Ok(format!(
                 "[RESTORED] {id}\n[LEDGER ERROR] files restored, state not saved: {error}"

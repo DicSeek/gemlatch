@@ -932,7 +932,7 @@ async fn expired_dead_worker_is_recovered_without_wait_side_effects() {
         assert_eq!(libc::kill(pid as i32, libc::SIGKILL), 0);
     }
     wait_for_lease_release(&lease_path).await;
-    assert!(lease.expires_at > chrono::Utc::now());
+    assert!(lease.expires_at > gemlatch::clock::Utc::now());
     let recovered = cli_json(
         &run_cli(
             ["wait", id, "--port", &port, "--timeout", "1"]
@@ -966,7 +966,7 @@ async fn expired_managed_lease_without_worker_is_recovered() {
         serde_json::from_slice(&fs::read(&lease_path).unwrap()).unwrap();
     assert!(lease.worker_pid.is_none());
     assert!(!lease.orphaned());
-    lease.expires_at = chrono::Utc::now() - chrono::TimeDelta::seconds(1);
+    lease.expires_at = gemlatch::clock::Utc::now() - gemlatch::clock::TimeDelta::seconds(1);
     gemlatch::runtime_state::write_json(&lease_path, &lease).unwrap();
 
     wait_for_lease_release(&lease_path).await;

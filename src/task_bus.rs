@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use chrono::{SecondsFormat, Utc};
+use crate::clock::{SecondsFormat, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
@@ -335,6 +335,12 @@ pub struct ToolTrace {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct McpHeartbeat {
     pub in_flight_calls: usize,
+    #[serde(default)]
+    pub completed_calls: u64,
+    #[serde(default)]
+    pub acceptance_in_flight: usize,
+    #[serde(default)]
+    pub acceptance_started_unix: u64,
     pub total_calls_for_task: u64,
     pub last_tool_name: Option<String>,
     pub last_activity_at: Option<String>,
@@ -352,6 +358,25 @@ pub struct TaskSnapshot {
 #[serde(default)]
 struct TaskStoreData {
     tasks: Vec<TaskRecord>,
+}
+
+// Active tasks and managed recovery references are never evicted by history retention.
+// Managed records are bounded by the store byte budget until explicitly archived.
+fn trim_history(data: &mut TaskStoreData) {
+    let mut excess = data
+        .tasks
+        .iter()
+        .filter(|t| !t.managed && t.status.is_terminal())
+        .count()
+        .saturating_sub(MAX_TASK_HISTORY);
+    data.tasks.retain(|t| {
+        if !t.managed && t.status.is_terminal() && excess > 0 {
+            excess -= 1;
+            false
+        } else {
+            true
+        }
+    });
 }
 
 struct BusState {
@@ -372,13 +397,12 @@ impl TaskBus {
     pub fn load(root: impl AsRef<Path>) -> Result<Self, TaskBusError> {
         let sandbox = SandboxPath::new(root)?;
         let path = storage_path(&sandbox)?;
-        let mut data = match fs::read(&path) {
+        let mut data = match crate::budgets::read_file(&path, crate::budgets::TASK_STORE_BYTES) {
             Ok(bytes) => serde_json::from_slice::<TaskStoreData>(&bytes)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => TaskStoreData::default(),
             Err(error) => return Err(error.into()),
         };
-        let excess = data.tasks.len().saturating_sub(MAX_TASK_HISTORY);
-        data.tasks.drain(..excess);
+        trim_history(&mut data);
         let initial_seq = data.tasks.iter().map(|task| task.seq).max().unwrap_or(0);
         let (notify_tx, _) = watch::channel(initial_seq);
         Ok(Self {
@@ -482,8 +506,10 @@ impl TaskBus {
         for task in &mut safe.tasks {
             Self::redact_task(&redactor, task);
         }
+        let bytes = crate::budgets::encode_json(&safe, crate::budgets::TASK_STORE_BYTES)?;
+        crate::budgets::check_bytes(bytes.len(), crate::budgets::TASK_STORE_BYTES, "task store")?;
         if let Some(path) = &self.global_storage {
-            crate::runtime_state::write_json(path, &safe)?;
+            crate::runtime_state::write_atomic(path, &bytes)?;
             Ok(())
         } else {
             persist_store(&self.sandbox, &safe)
@@ -512,6 +538,11 @@ impl TaskBus {
         if req.prompt.trim().is_empty() {
             return Err(TaskBusError::InvalidInput(
                 "prompt must not be empty".into(),
+            ));
+        }
+        if req.acceptance_commands.len() > 16 {
+            return Err(TaskBusError::InvalidInput(
+                "at most 16 acceptance commands are allowed".into(),
             ));
         }
         for cmd in &req.acceptance_commands {
@@ -615,20 +646,7 @@ impl TaskBus {
             seq: next_seq,
         };
         next_data.tasks.push(record.clone());
-        let mut excess = next_data
-            .tasks
-            .iter()
-            .filter(|task| !task.managed)
-            .count()
-            .saturating_sub(MAX_TASK_HISTORY);
-        next_data.tasks.retain(|task| {
-            if !task.managed && excess > 0 {
-                excess -= 1;
-                false
-            } else {
-                true
-            }
-        });
+        trim_history(&mut next_data);
 
         self.persist(&next_data)?;
         guard.data = next_data;
@@ -1080,6 +1098,13 @@ impl TaskBus {
         let mut guard = self.state.lock().expect("task bus mutex poisoned");
         let timestamp = now();
         guard.heartbeat.in_flight_calls = guard.heartbeat.in_flight_calls.saturating_add(1);
+        if tool_name == "report_task_done" {
+            if guard.heartbeat.acceptance_in_flight == 0 {
+                guard.heartbeat.acceptance_started_unix = crate::runtime_state::unix_now();
+            }
+            guard.heartbeat.acceptance_in_flight =
+                guard.heartbeat.acceptance_in_flight.saturating_add(1);
+        }
         guard.heartbeat.last_tool_name = Some(tool_name.to_owned());
         guard.heartbeat.last_activity_at = Some(timestamp.clone());
         let mut should_notify = false;
@@ -1114,6 +1139,11 @@ impl TaskBus {
         let mut guard = self.state.lock().expect("task bus mutex poisoned");
         let timestamp = now();
         guard.heartbeat.in_flight_calls = guard.heartbeat.in_flight_calls.saturating_sub(1);
+        guard.heartbeat.completed_calls = guard.heartbeat.completed_calls.saturating_add(1);
+        if tool_name == "report_task_done" {
+            guard.heartbeat.acceptance_in_flight =
+                guard.heartbeat.acceptance_in_flight.saturating_sub(1);
+        }
         guard.heartbeat.last_tool_name = Some(tool_name.to_owned());
         guard.heartbeat.last_activity_at = Some(timestamp.clone());
         guard.heartbeat.recent_tools.push(ToolTrace {
@@ -1168,9 +1198,9 @@ fn storage_path(sandbox: &SandboxPath) -> Result<PathBuf, TaskBusError> {
 
 fn read_store(path: &Path) -> Result<Option<TaskStoreData>, TaskBusError> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_file() => {
-            Ok(Some(serde_json::from_slice(&fs::read(path)?)?))
-        }
+        Ok(meta) if meta.file_type().is_file() => Ok(Some(serde_json::from_slice(
+            &crate::budgets::read_file(path, crate::budgets::TASK_STORE_BYTES)?,
+        )?)),
         Ok(_) => Err(TaskBusError::UnsafeStorage(path.to_path_buf())),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err.into()),
@@ -1183,7 +1213,9 @@ fn persist_store(sandbox: &SandboxPath, data: &TaskStoreData) -> Result<(), Task
     fs::create_dir_all(parent)?;
     let path = storage_path(sandbox)?;
     let mut temporary = NamedTempFile::new_in(path.parent().expect("tasks parent"))?;
-    temporary.write_all(&serde_json::to_vec_pretty(data)?)?;
+    let bytes = crate::budgets::encode_json(data, crate::budgets::TASK_STORE_BYTES)?;
+    crate::budgets::check_bytes(bytes.len(), crate::budgets::TASK_STORE_BYTES, "task store")?;
+    temporary.write_all(&bytes)?;
     temporary.as_file().sync_all()?;
     if storage_path(sandbox)? != path {
         return Err(TaskBusError::UnsafeStorage(path));
@@ -1243,6 +1275,27 @@ mod tests {
             batch_index: None,
             force,
         }
+    }
+
+    #[test]
+    fn oversized_persist_keeps_previous_valid_store() {
+        let temp = tempdir().unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+        bus.submit_task(sample_req("first", false)).unwrap();
+        let before = fs::read(temp.path().join(TASKS_PATH)).unwrap();
+        let mut request = sample_req("second", true);
+        request.constraints = vec!["x".repeat(crate::budgets::TASK_STORE_BYTES + 1)];
+        assert!(bus.submit_task(request).is_err());
+        assert_eq!(fs::read(temp.path().join(TASKS_PATH)).unwrap(), before);
+        assert_eq!(
+            TaskBus::load(temp.path())
+                .unwrap()
+                .latest_task()
+                .unwrap()
+                .task
+                .prompt,
+            "first"
+        );
     }
 
     #[test]

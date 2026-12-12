@@ -2,10 +2,14 @@
 
 ## Prerequisites
 
+**The main Gemini Web prerequisite is an English interface**: set your Google Account language to **English (United States)** and reload Gemini Web before looking for Developer Mode.
+
 - **Rust Toolchain**: Rust `1.96+` (Edition `2024`; required only when building from source — prebuilt releases do not need Rust).
 - **Public HTTPS Tunnel CLI**: [ngrok](https://ngrok.com/) (**recommended** — includes a free static domain on signup and avoids Cloudflare rate limits during frequent tool calls) or [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) in `PATH` (or placed in the extraction/repo root on Windows).
-- **Gemini Web Account**: English (US) UI, US region (18+), personal Google account, Gemini Apps Activity enabled, and Developer Mode (`gemini.google.com/devmode`) per [Google's Custom Connected Apps documentation](https://support.google.com/gemini/answer/17209137).
+- **Gemini Web Account**: use a personal Google account, enable Gemini Apps Activity / History, and check for Developer Mode (`gemini.google.com/devmode`). See [Google's Custom Connected Apps documentation](https://support.google.com/gemini/answer/17209137).
 - **Subagent Delegation (optional)**: Chrome started with loopback `--remote-debugging-port=9222` and a dedicated `--user-data-dir=<path>` (since Chrome 136, the default profile silently ignores `--remote-debugging-port`; sign in once in that profile).
+
+(Availability reference: US region and age 18+ may affect access. Check whether Developer Mode is actually available for your account; the language setting alone does not guarantee access.)
 
 ## Installation & Startup
 

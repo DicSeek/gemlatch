@@ -1,5 +1,18 @@
 # Changelog / 更新说明
 
+## 0.6.6 (2026-12-12)
+
+- **Verified recovery artifacts / 恢复产物完整性**: Preserve complete text and binary patches in protected local storage, verify hashes, and replay against the recorded base before worktree cleanup. Failed, incomplete, or oversized exports retain the worktree and report its location. / 清理隔离工作树前保存完整文本与二进制补丁，校验哈希并对记录的基线重放；无法证明可恢复或导出超限时保留工作树并报告位置。
+- **Recoverable rollback / 可恢复回滚**: Preflight every target and backup, persist compensation and replacement progress, and recover after partial failure or process interruption. Pending restores block other mutations; retry the same snapshot ID to compensate, then explicitly retry to restore. / 全量预检目标与备份，持久化补偿副本和逐文件进度；未完成恢复阻止其他写入，同一快照首次重试完成补偿，再次显式重试执行回滚。
+- **Complete scoped delivery / 完整范围交付**: Squash the full result from the task base, including multiple task commits and pending changes, into the delivered commit. / 交付提交覆盖任务基线以来的完整结果，包括多次任务提交与尚未提交的改动，并检查任务范围。
+- **Task lifecycle / 任务生命周期**: Track worker identity, heartbeat, completed-tool progress, and acceptance independently; persist bounded recovery retries and expose failures through health/doctor. Workspace ownership is enforced across gateway instances; retained tasks remain readable through `wait` and support explicit recovery. / 分别追踪进程身份、心跳、工具进度与验收状态，恢复失败可诊断并限时重试；跨网关保护工作区所有权，保留工作树的终态任务仍可读取报告并显式恢复。
+- **Resource budgets / 资源预算**: Bound HTTP/CDP transport, queues, task stores, reports, and snapshot I/O. Oversized writes preserve previous valid records; storage admission limits preserve referenced recovery data. / 对传输、排队、持久化及快照读写设置预算，超限写入保留旧有效记录，容量门禁不删除仍被引用的恢复数据。
+- **Dependency security / 依赖安全**: Update `serde_json` for its advisory fix, replace unmaintained `chrono` with a compatible Jiff timestamp layer, update withdrawn dependencies, and add advisory/yank checks and JSON crash regressions. Source builds require Rust 1.96+. / 升级 JSON 安全修复，使用兼容历史时间戳的 Jiff 替换停止维护的 chrono，更新撤回版本并持续检查依赖；源码构建要求 Rust 1.96+。
+- **Release validation / 发行验证**: CI and release share quality gates for the same commit. Windows, Linux, and macOS release jobs require final-archive extraction and native smoke receipts before checksums, provenance, and publication. / CI 与发行复用同提交质量门禁，三平台最终归档须解压并在原生环境冒烟验证，之后才生成校验和、溯源证明并发布。
+- **Compatibility and setup / 兼容与设置**: Inherit the published v0.6.5 Chat/Task switching fix. The English README remains primary, with Chinese documentation alongside it; setup highlights an English (US) Gemini interface as the main prerequisite while explaining that account eligibility still affects availability. / 继承已发布 v0.6.5 的模式切换修复，保留英文主 README 与中文说明，突出 English (US) 界面前提及账号可用性条件。
+
+Real delegation with the released binary in a fresh Gemini session remains to be confirmed manually. / 发布二进制在新 Gemini 会话中的真实委派仍待人工确认。
+
 ## 0.6.5 (2026-12-12)
 
 ### 🐛 Gemini Task 模式自动切换修复

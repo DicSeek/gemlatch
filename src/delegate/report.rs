@@ -372,31 +372,32 @@ pub(super) fn update_persisted_full_report(compact: &mut DelegateReport) {
 }
 
 pub fn update_managed_full_report(path: &Path, compact: &DelegateReport) -> io::Result<()> {
-    let mut full: FullDelegateReport = match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => FullDelegateReport {
-            task_id: compact.task_id.clone(),
-            duration_ms: compact.duration_ms,
-            mcp_tool_calls: compact.mcp_tool_calls,
-            chat_url: compact.chat_url.clone(),
-            ui_mode: compact.ui_mode.clone(),
-            web_model: compact.web_model.clone(),
-            requested_models: compact.requested_models.clone(),
-            acceptance_passed: compact.acceptance_passed,
-            acceptance_attempts: compact.acceptance_attempts,
-            acceptance_summary: compact.acceptance_summary.clone(),
-            summary: compact.summary.clone(),
-            changed_files: compact.changed_files.clone(),
-            git_diff_stat: compact.git_diff_stat.clone(),
-            risk_points: compact.risk_points.clone(),
-            questions: compact.questions.clone(),
-            blockers: compact.blockers.clone(),
-            partial_output: compact.partial_output,
-            web_reply_excerpt: compact.web_reply_excerpt.clone(),
-            ..Default::default()
-        },
-        Err(error) => return Err(error),
-    };
+    let mut full: FullDelegateReport =
+        match crate::budgets::read_file(path, crate::budgets::REPORT_BYTES) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => FullDelegateReport {
+                task_id: compact.task_id.clone(),
+                duration_ms: compact.duration_ms,
+                mcp_tool_calls: compact.mcp_tool_calls,
+                chat_url: compact.chat_url.clone(),
+                ui_mode: compact.ui_mode.clone(),
+                web_model: compact.web_model.clone(),
+                requested_models: compact.requested_models.clone(),
+                acceptance_passed: compact.acceptance_passed,
+                acceptance_attempts: compact.acceptance_attempts,
+                acceptance_summary: compact.acceptance_summary.clone(),
+                summary: compact.summary.clone(),
+                changed_files: compact.changed_files.clone(),
+                git_diff_stat: compact.git_diff_stat.clone(),
+                risk_points: compact.risk_points.clone(),
+                questions: compact.questions.clone(),
+                blockers: compact.blockers.clone(),
+                partial_output: compact.partial_output,
+                web_reply_excerpt: compact.web_reply_excerpt.clone(),
+                ..Default::default()
+            },
+            Err(error) => return Err(error),
+        };
     full.exit_code = compact.exit_code;
     full.exit_reason = compact.exit_reason.clone();
     full.status = compact.status;
@@ -491,7 +492,7 @@ fn write_full_report(report: &mut FullDelegateReport, target: &Path) -> io::Resu
     let abs_target = fs::canonicalize(parent)?.join(name);
     report.report_path = Some(strip_verbatim_prefix(&abs_target).display().to_string());
     let save = || {
-        let bytes = serde_json::to_vec_pretty(&report)?;
+        let bytes = crate::budgets::encode_json(&report, crate::budgets::REPORT_BYTES)?;
         let mut temp = NamedTempFile::new_in(parent)?;
         temp.write_all(&bytes)?;
         temp.as_file().sync_all()?;
@@ -538,6 +539,9 @@ pub fn serialize_bounded_json(report: &DelegateReport, max_bytes: usize) -> Stri
         trimmed.git_diff_stat = truncate_utf8(&trimmed.git_diff_stat, cap, "…");
         if let Some(isolation) = &mut trimmed.isolation {
             isolation.diff_stat = truncate_utf8(&isolation.diff_stat, cap, "…");
+            if let Some(reason) = &mut isolation.preservation_error {
+                *reason = truncate_utf8(reason, cap.max(128), "…");
+            }
         }
         trimmed.summary = truncate_utf8(&trimmed.summary, cap.max(128), "…");
         if let Some(ref mut action) = trimmed.action_required {
@@ -590,18 +594,10 @@ pub fn serialize_bounded_json(report: &DelegateReport, max_bytes: usize) -> Stri
         }
     }
     trimmed.review = None;
-    for keep_paths in [true, false] {
-        if !keep_paths {
-            trimmed.report_path = None;
-            if let Some(isolation) = &mut trimmed.isolation {
-                isolation.patch_path = None;
-            }
-        }
-        if let Ok(text) = serde_json::to_string(&trimmed)
-            && text.len() <= max_bytes
-        {
-            return text;
-        }
+    // Paths are actionable recovery coordinates. Never truncate a path into a
+    // plausible but unusable value, or discard isolation state for ordinary prose.
+    if let Some(text) = recovery_fallback(report, max_bytes) {
+        return text;
     }
     let minimal = serde_json::json!({
         "task_id": report.task_id, "status": report.status, "exit_code": report.exit_code, "exit_reason": report.exit_reason
@@ -610,6 +606,128 @@ pub fn serialize_bounded_json(report: &DelegateReport, max_bytes: usize) -> Stri
         minimal
     } else {
         "{}".into()
+    }
+}
+
+fn recovery_fallback(report: &DelegateReport, max_bytes: usize) -> Option<String> {
+    let isolation = report.isolation.as_ref()?;
+    let mut receipt = serde_json::json!({
+        "task_id": report.task_id, "status": report.status,
+        "exit_code": report.exit_code, "exit_reason": report.exit_reason,
+        "report_path": report.report_path,
+        "isolation": {
+            "artifact_status": isolation.artifact_status,
+            "retained_worktree": isolation.retained_worktree,
+            "recovery_path": isolation.recovery_path,
+            "delivery_patch_path": isolation.delivery_patch_path,
+            "recovery_sha256": isolation.recovery_sha256,
+            "delivery_tree": isolation.delivery_tree,
+            "merge_command": isolation.merge_command,
+            "patch_applicable": isolation.patch_applicable,
+            "preservation_error": isolation.preservation_error.as_ref().map(|reason| truncate_utf8(reason, 256, "…")),
+        }
+    });
+    let fields = [
+        "preservation_error",
+        "delivery_tree",
+        "recovery_sha256",
+        "merge_command",
+        "delivery_patch_path",
+    ];
+    for field in fields {
+        let text = receipt.to_string();
+        if text.len() <= max_bytes {
+            return Some(text);
+        }
+        receipt["isolation"].as_object_mut()?.remove(field);
+    }
+    receipt.as_object_mut()?.remove("exit_reason");
+    let text = receipt.to_string();
+    if text.len() <= max_bytes {
+        return Some(text);
+    }
+    receipt.as_object_mut()?.remove("report_path");
+    let text = receipt.to_string();
+    if text.len() <= max_bytes {
+        return Some(text);
+    }
+    // Prefer the retained workspace for blocked recovery; otherwise prefer the
+    // verified raw artifact. The full report retains all omitted coordinates.
+    if isolation.retained_worktree.is_some() {
+        receipt["isolation"]
+            .as_object_mut()?
+            .remove("recovery_path");
+    } else {
+        receipt["isolation"]
+            .as_object_mut()?
+            .remove("retained_worktree");
+    }
+    let text = receipt.to_string();
+    if text.len() <= max_bytes {
+        return Some(text);
+    }
+    receipt["isolation"]
+        .as_object_mut()?
+        .remove("recovery_path");
+    receipt["isolation"]
+        .as_object_mut()?
+        .remove("retained_worktree");
+    receipt["isolation"]["recovery_details_omitted"] = serde_json::json!(true);
+    let text = receipt.to_string();
+    (text.len() <= max_bytes).then_some(text)
+}
+
+fn append_isolation_markdown(out: &mut String, isolation: &crate::runtime_state::IsolationResult) {
+    if let Some(status) = &isolation.artifact_status {
+        out.push_str(&format!("- **Artifact status**: `{status}`\n"));
+    }
+    if let Some(path) = &isolation.retained_worktree {
+        out.push_str(&format!(
+            "- **Retained worktree**: `{}` (do not remove before verified recovery)\n",
+            strip_verbatim_prefix(path).display()
+        ));
+    }
+    if let Some(path) = &isolation.recovery_path {
+        out.push_str(&format!(
+            "- **Private recovery artifact**: `{}`\n",
+            strip_verbatim_prefix(path).display()
+        ));
+    }
+    if let Some(reason) = &isolation.preservation_error {
+        out.push_str(&format!(
+            "- **Preservation error**: {}\n",
+            truncate_utf8(reason, 256, "…")
+        ));
+    }
+    if let Some(path) = &isolation.delivery_patch_path {
+        out.push_str(&format!(
+            "- **Private delivery patch**: `{}`\n",
+            strip_verbatim_prefix(path).display()
+        ));
+    }
+    if let Some(hash) = &isolation.recovery_sha256 {
+        out.push_str(&format!("- **Recovery SHA256**: `{hash}`\n"));
+    }
+    if let Some(tree) = &isolation.delivery_tree {
+        out.push_str(&format!("- **Delivery tree**: `{tree}`\n"));
+    }
+    out.push_str(&format!(
+        "- **Isolation branch**: `{}`\n",
+        isolation.isolation_branch
+    ));
+    if let Some(command) = &isolation.merge_command {
+        out.push_str(&format!("- **Merge command**: `{command}`\n"));
+    }
+    if let Some(path) = &isolation.patch_path {
+        out.push_str(&format!(
+            "- **Inspection patch**: `{}` ({})\n",
+            strip_verbatim_prefix(path).display(),
+            if isolation.patch_applicable {
+                "applicable text patch"
+            } else {
+                "inspection only; do not apply"
+            }
+        ));
     }
 }
 
@@ -631,16 +749,7 @@ pub(super) fn emit_report(report: &DelegateReport, format: OutputFormat, max_std
                 out.push_str(&format!("- **Full Report**: `{path}`\n"));
             }
             if let Some(isolation) = &report.isolation {
-                out.push_str(&format!(
-                    "- **Isolation branch** `{}`\n",
-                    isolation.isolation_branch
-                ));
-                if let Some(command) = &isolation.merge_command {
-                    out.push_str(&format!("- **Merge command** `{command}`\n"));
-                }
-                if let Some(path) = &isolation.patch_path {
-                    out.push_str(&format!("- **Patch** `{}`\n", path.display()));
-                }
+                append_isolation_markdown(&mut out, isolation);
             }
             if let Some(retry) = report.retry_after_sec {
                 out.push_str(&format!("- **Retry after** {retry}s\n"));
@@ -740,4 +849,68 @@ pub(super) fn has_workspace_git_diff(root: &Path) -> bool {
     output.ok().is_some_and(|out| {
         out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty()
     })
+}
+
+#[cfg(test)]
+mod artifact_receipt_tests {
+    use super::*;
+    use crate::runtime_state::IsolationResult;
+
+    fn retained_report() -> DelegateReport {
+        DelegateReport {
+            task_id: "t_recovery".into(),
+            summary: "large summary".repeat(1000),
+            changed_files: vec!["large path".repeat(1000)],
+            report_path: Some("/private/reports/full.json".into()),
+            isolation: Some(IsolationResult {
+                isolation_branch: "branch".repeat(1000),
+                artifact_status: Some("worktree_retained".into()),
+                retained_worktree: Some("/private/worktrees/task".into()),
+                recovery_path: Some("/private/recovery/task.patch".into()),
+                preservation_error: Some("failed to verify".repeat(1000)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn bounded_fallback_preserves_recovery_status_and_complete_location() {
+        let report = retained_report();
+        let text = serialize_bounded_json(&report, 600);
+        assert!(text.len() <= 600);
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["isolation"]["artifact_status"], "worktree_retained");
+        assert_eq!(
+            value["isolation"]["retained_worktree"],
+            "/private/worktrees/task"
+        );
+        assert_eq!(
+            value["isolation"]["recovery_path"],
+            "/private/recovery/task.patch"
+        );
+    }
+    #[test]
+    fn oversized_recovery_path_is_explicitly_omitted_and_never_truncated() {
+        let mut report = retained_report();
+        report.isolation.as_mut().unwrap().retained_worktree = Some("long".repeat(3000).into());
+        report.isolation.as_mut().unwrap().recovery_path = None;
+        let text = serialize_bounded_json(&report, 300);
+        assert!(text.len() <= 300);
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["isolation"]["artifact_status"], "worktree_retained");
+        assert_eq!(value["isolation"]["recovery_details_omitted"], true);
+        assert!(value["isolation"].get("retained_worktree").is_none());
+    }
+    #[test]
+    fn human_receipt_distinguishes_private_recovery_and_inspection_patch() {
+        let mut report = retained_report();
+        let isolation = report.isolation.as_mut().unwrap();
+        isolation.patch_path = Some("/reports/diagnostic.patch".into());
+        let mut text = String::new();
+        append_isolation_markdown(&mut text, isolation);
+        assert!(text.starts_with("- **Artifact status**: `worktree_retained`"));
+        assert!(text.contains("**Retained worktree**: `/private/worktrees/task`"));
+        assert!(text.contains("**Private recovery artifact**"));
+        assert!(text.contains("inspection only; do not apply"));
+    }
 }

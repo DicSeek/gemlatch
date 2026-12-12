@@ -331,7 +331,9 @@ mod mcp_tests {
         request.arguments = Some(
             serde_json::from_value(serde_json::json!({
                 "command": "Start-Sleep -Seconds 21; [Console]::Write('completed after 20s')",
-                "timeout_ms": 25_000,
+                // Keep execution above the ordinary 20s guard, with enough
+                // allowance for PowerShell startup on a loaded Windows runner.
+                "timeout_ms": 60_000,
             }))
             .unwrap(),
         );

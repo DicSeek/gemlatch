@@ -776,7 +776,20 @@ impl AgentTools {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    pub fn recovery_status(&self) -> serde_json::Value {
+        match self.snapshots.pending_restore_summaries() {
+            Ok(records) => serde_json::json!({"pending": records}),
+            Err(error) => serde_json::json!({"error": error.to_string()}),
+        }
+    }
+
     fn check_mutation(&self) -> ToolResult<()> {
+        self.check_mutation_for_restore()?;
+        self.snapshots.ensure_no_pending_restore()?;
+        Ok(())
+    }
+
+    fn check_mutation_for_restore(&self) -> ToolResult<()> {
         if self.retired.load(std::sync::atomic::Ordering::Acquire) {
             return Err(helpers::problem(
                 "workspace changed before the tool started",

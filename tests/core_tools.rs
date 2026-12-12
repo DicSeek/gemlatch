@@ -1112,8 +1112,24 @@ async fn safe_patch_creates_nested_and_empty_files_with_verify_and_rollback() {
             .join(format!(".mcp-trash/{snapshot_id}/manifest.json")),
     )
     .unwrap();
-    assert!(manifest.contains("\"existed\": false"), "{manifest}");
-    assert!(manifest.contains("\"existed\": true"), "{manifest}");
+    let manifest: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+    let files = manifest["files"].as_array().unwrap();
+    assert_eq!(files.len(), 3, "{manifest}");
+    for (relative_path, existed) in [
+        ("src/nested/extra.rs", false),
+        ("docs/empty/placeholder.txt", false),
+        ("src/lib.rs", true),
+    ] {
+        let entry = files
+            .iter()
+            .find(|entry| {
+                entry["original_relative_path"]
+                    .as_str()
+                    .is_some_and(|path| Path::new(path) == Path::new(relative_path))
+            })
+            .unwrap_or_else(|| panic!("missing {relative_path} in {manifest}"));
+        assert_eq!(entry["existed"].as_bool(), Some(existed), "{entry}");
+    }
 
     let restored = tools.rollback_last(RollbackLastArgs::default()).await;
     assert!(

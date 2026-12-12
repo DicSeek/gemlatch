@@ -1,4 +1,6 @@
+pub mod budgets;
 pub mod cdp;
+pub mod clock;
 pub mod delegate;
 pub mod exec;
 pub mod gemini_dom;

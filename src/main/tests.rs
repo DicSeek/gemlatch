@@ -124,6 +124,7 @@ async fn http_auth_body_limit_and_local_isolation_enforce_policies() {
     let guard = ExecutionGuard::new();
     let shared = Arc::new(std::sync::RwLock::new(Arc::new(tools)));
     let manager = Arc::new(WorkspaceManager {
+        workspace_lock: std::sync::Mutex::new(std::collections::HashMap::new()),
         current: shared.clone(),
         switch_lock: tokio::sync::Mutex::new(()),
         allowlist_path: allowlist,
@@ -322,6 +323,7 @@ async fn workspace_hot_switch_preserves_cli_read_roots_and_read_image_flags() {
 
     let shared = Arc::new(std::sync::RwLock::new(Arc::new(tools)));
     let manager = WorkspaceManager {
+        workspace_lock: std::sync::Mutex::new(std::collections::HashMap::new()),
         current: shared,
         switch_lock: tokio::sync::Mutex::new(()),
         allowlist_path: allowlist,

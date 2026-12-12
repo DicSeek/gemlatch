@@ -27,7 +27,7 @@ pub(super) async fn run_managed(
 ) -> Result<Option<DelegateReport>, DelegateError> {
     let prepared = Box::pin(prepare_delegate(opts)).await?;
     if !prepared.opts.detach {
-        return finish(prepared).await.map(Some);
+        return Box::pin(finish(prepared)).await.map(Some);
     }
     let id = &prepared.submitted.task_id;
     match spawn_worker(&prepared) {
@@ -44,7 +44,7 @@ pub(super) async fn run_managed(
                 DelegateErrorKind::LocalError,
                 format!("cannot start delegate worker: {error}"),
             );
-            let _ = finish_remote(prepared.opts.port, &failure_report(id, &err)).await;
+            let _ = Box::pin(finish_remote(prepared.opts.port, &failure_report(id, &err))).await;
             Err(err)
         }
     }
@@ -143,7 +143,7 @@ pub async fn run_delegate_worker(id: &str) -> i32 {
     if claim.is_err() {
         return EXIT_LOCAL_ERROR;
     }
-    match finish(prepared).await {
+    match Box::pin(finish(prepared)).await {
         Ok(report) => report.exit_code,
         Err(error) => error.kind.exit_code(),
     }
@@ -153,18 +153,51 @@ async fn finish(prepared: PreparedDelegate) -> Result<DelegateReport, DelegateEr
     let port = prepared.opts.port;
     let id = prepared.submitted.task_id.clone();
     let override_path = prepared.opts.report_path.clone();
-    let report = match Box::pin(execute_prepared(prepared)).await {
+    // The worker identity and heartbeat are independent of MCP tool activity.
+    let claim_path = format!("/local/tasks/{id}/worker");
+    post_json::<Value>(
+        port,
+        &claim_path,
+        &json!({"pid": std::process::id()}),
+        Duration::from_secs(5),
+    )
+    .await
+    .map_err(|e| classify_http_error(&e, "claiming managed worker"))?;
+    let mut execution = Box::pin(execute_prepared(prepared));
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
+    let outcome = loop {
+        tokio::select! {
+            result = &mut execution => break result,
+            _ = heartbeat.tick() => {
+                if let Err(error) = post_json::<Value>(port, &claim_path, &json!({"pid": std::process::id()}), Duration::from_secs(5)).await {
+                    break Err(classify_http_error(&error, "managed worker heartbeat"));
+                }
+                if let Ok(envelope) = get_json::<TaskEnvelope>(port, &format!("/local/tasks/{id}"), Duration::from_secs(5)).await
+                    && matches!(envelope.task.status, TaskStatus::Cancelled | TaskStatus::TimedOut) {
+                        break Err(DelegateError::new(DelegateErrorKind::LocalError, "managed worker cancelled by gateway"));
+                }
+            }
+        }
+    };
+    drop(execution);
+    let report = match outcome {
         Ok(report) => report,
         Err(error) => failure_report(&id, &error),
     };
-    let mut report = finish_remote(port, &report).await?;
+    let mut report = Box::pin(finish_remote(port, &report)).await?;
     if let (Some(target), Some(source)) = (override_path, report.report_path.as_deref()) {
         let copy = || -> io::Result<()> {
             if let Some(parent) = target.parent().filter(|path| !path.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent)?;
             }
             let target = std::path::absolute(target)?;
-            write_atomic(&target, &std::fs::read(source)?)
+            write_atomic(
+                &target,
+                &crate::budgets::read_file(
+                    std::path::Path::new(source),
+                    crate::budgets::REPORT_BYTES,
+                )?,
+            )
         };
         if copy().is_err() {
             report.blockers.push(
