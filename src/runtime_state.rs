@@ -443,10 +443,18 @@ fn read_json<T: DeserializeOwned>(path: &Path, limit: usize) -> io::Result<Optio
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     }
+    read_json_contents(path, limit)
+}
+
+fn read_json_contents<T: DeserializeOwned>(path: &Path, limit: usize) -> io::Result<Option<T>> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        // A concurrent release may remove the lease after the metadata check.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
     let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)?;
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > limit {
         return Err(io::Error::other("runtime record exceeds its size limit"));
     }
@@ -540,9 +548,41 @@ pub fn process_alive(pid: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::make_directory;
+    use super::{make_directory, read_json, read_json_contents};
     use std::fs;
     use tempfile::tempdir;
+
+    #[test]
+    fn runtime_record_removed_after_metadata_is_absent() {
+        let temp = tempdir().unwrap();
+        let record = temp.path().join("lease.json");
+        fs::write(&record, b"{}").unwrap();
+        assert!(fs::symlink_metadata(&record).unwrap().file_type().is_file());
+        fs::remove_file(&record).unwrap();
+
+        // Exercise the open immediately following read_json's metadata check.
+        assert_eq!(
+            read_json_contents::<serde_json::Value>(&record, 64).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn runtime_record_read_still_rejects_invalid_records() {
+        let temp = tempdir().unwrap();
+        assert!(read_json::<serde_json::Value>(temp.path(), 64).is_err());
+        assert!(read_json_contents::<serde_json::Value>(temp.path(), 64).is_err());
+
+        let record = temp.path().join("lease.json");
+        fs::write(&record, b"invalid json").unwrap();
+        assert!(read_json::<serde_json::Value>(&record, 64).is_err());
+        fs::write(&record, b"{}").unwrap();
+        assert!(read_json::<serde_json::Value>(&record, 1).is_err());
+        assert_eq!(
+            read_json::<serde_json::Value>(&record, 64).unwrap(),
+            Some(serde_json::json!({}))
+        );
+    }
 
     #[cfg(unix)]
     #[test]

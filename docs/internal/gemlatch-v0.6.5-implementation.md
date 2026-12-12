@@ -44,6 +44,8 @@
 
 草稿 PR #14 首轮 CI `48955031065` 的 Ubuntu 全套测试与隔离 HTTP/MCP 冒烟、fmt/Clippy、MSRV、依赖审计和 JavaScript fixtures 均通过。macOS 发现工作区锁可能因并发子进程继承文件描述符而延迟释放，已增加显式内核 unlock 和 Unix 共享描述符回归；Windows 长 shell 测试保留 21 秒执行语义，将 25 秒命令期限增加到 60 秒以覆盖启动余量。随后修复 APFS 非 UTF-8 测试文件名假设。提交 `4d8f98f` 已在 [CI 48957612648](https://github.com/DicSeek/gemlatch/actions/runs/48957612648) 通过全部三平台测试、隔离 HTTP/MCP 冒烟及其他质量门禁。该证据属于版本调整前的实现基线；v0.6.6 发布准备提交须重新通过 PR 最新提交的 `required-quality`。
 
+v0.6.6 发布准备提交 `7b4e392` 的 [CI 48964428985](https://github.com/DicSeek/gemlatch/actions/runs/48964428985) 通过 Linux/macOS 及其他质量检查，Windows 后台委派回归捕获租约删除与读取之间的竞争：文件元数据查询成功后，完成清理删除租约，随后打开文件返回 NotFound，使 `wait` 得到 HTTP 500。修复将打开阶段的 NotFound 视为记录已不存在，其他错误继续传播，并增加确定性删除回归。最终修复提交须重新通过三平台 CI；旧提交安装包不可作为修复后的发布凭证。
+
 ## 外部验收与发布条件
 
 1. 本机为 Windows；Linux/macOS 行为由新增 CI 三平台测试和各平台最终归档冒烟验证。本地通过不代表远端 CI 已执行。
