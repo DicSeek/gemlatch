@@ -29,7 +29,7 @@ use super::session::{
     DelegateSession, FinalizeRemoteInput, HealthResponse, SubmitResponse, TaskEnvelope,
     WebSessionMeta, cancel_remote, classify_dom_error, classify_http_error, finalize_remote,
     is_specific_gemini_chat_url, load_session, maybe_update_session_chat_url,
-    refresh_final_chat_url, save_session, select_or_open_tab,
+    refresh_final_chat_url, save_session, select_or_open_tab, validate_session_name,
 };
 use super::{
     DelegateError, DelegateErrorKind, DelegateOptions, EXIT_NEEDS_HUMAN, EXIT_REVIEW_REJECTED,
@@ -243,6 +243,7 @@ impl DelegatePage<'_> {
         maybe_update_session_chat_url(
             self.opts.persist_session,
             self.workspace_root,
+            self.opts.session_name.as_deref(),
             session,
             last_saved_url,
             candidate,
@@ -259,6 +260,7 @@ impl DelegatePage<'_> {
             &self.cdp,
             &mut self.current_url,
             self.workspace_root,
+            self.opts.session_name.as_deref(),
             session,
             last_saved_url,
         )
@@ -282,7 +284,7 @@ impl PreparedDelegate {
         if self.opts.continue_chat {
             self.workspace_root
                 .as_deref()
-                .and_then(load_session)
+                .and_then(|root| load_session(root, self.opts.session_name.as_deref()))
                 .map(|session| session.chat_url)
                 .unwrap_or_else(|| super::GEMINI_APP_URL.into())
         } else {
@@ -301,6 +303,11 @@ pub(super) async fn execute_delegate_internal(
 pub(super) async fn prepare_delegate(
     mut opts: DelegateOptions,
 ) -> Result<PreparedDelegate, DelegateError> {
+    if let Some(raw_session) = opts.session_name.as_deref() {
+        let validated = validate_session_name(raw_session)
+            .map_err(|msg| DelegateError::new(DelegateErrorKind::LocalError, msg))?;
+        opts.session_name = Some(validated);
+    }
     let selectors = DomSelectors::load_optional(opts.selectors_path.as_deref())
         .map_err(|err| DelegateError::new(DelegateErrorKind::LocalError, err.to_string()))?;
 
@@ -519,7 +526,9 @@ pub(super) async fn execute_prepared(
     let task_id = submitted.task_id;
 
     let session = if opts.continue_chat {
-        workspace_root.as_deref().and_then(load_session)
+        workspace_root
+            .as_deref()
+            .and_then(|root| load_session(root, opts.session_name.as_deref()))
     } else {
         None
     };
@@ -577,35 +586,36 @@ pub(super) async fn execute_prepared(
         redactor: &redactor,
         started,
     };
-    let baseline_replies =
-        match Box::pin(page.prepare_and_send(session.as_ref(), skip_mention)).await {
-            Ok(baseline_replies) => baseline_replies,
-            Err(StartError::NeedsHuman {
-                block,
-                url,
-                last_reply_preview,
-            }) => {
-                if !url.is_empty() {
-                    page.current_url = url;
-                }
-                let report = page.finish_human(None, block, &last_reply_preview).await;
-                if matches!(block, HumanBlock::ApprovalCard)
-                    && opts.persist_session
-                    && is_specific_gemini_chat_url(&page.current_url)
-                    && let Some(root) = page.workspace_root
-                {
-                    let _ = save_session(root, &page.session(target.id));
-                }
-                return Ok(report);
+    let baseline_replies = match Box::pin(page.prepare_and_send(session.as_ref(), skip_mention))
+        .await
+    {
+        Ok(baseline_replies) => baseline_replies,
+        Err(StartError::NeedsHuman {
+            block,
+            url,
+            last_reply_preview,
+        }) => {
+            if !url.is_empty() {
+                page.current_url = url;
             }
-            Err(StartError::Delegate(err)) => {
-                if opened_new_tab {
-                    let _ = close_tab(opts.cdp_port, &target.id, Duration::from_secs(2)).await;
-                }
-                let _ = cancel_remote(opts.port, &task_id, false).await;
-                return Err(err);
+            let report = page.finish_human(None, block, &last_reply_preview).await;
+            if matches!(block, HumanBlock::ApprovalCard)
+                && opts.persist_session
+                && is_specific_gemini_chat_url(&page.current_url)
+                && let Some(root) = page.workspace_root
+            {
+                let _ = save_session(root, opts.session_name.as_deref(), &page.session(target.id));
             }
-        };
+            return Ok(report);
+        }
+        Err(StartError::Delegate(err)) => {
+            if opened_new_tab {
+                let _ = close_tab(opts.cdp_port, &target.id, Duration::from_secs(2)).await;
+            }
+            let _ = cancel_remote(opts.port, &task_id, false).await;
+            return Err(err);
+        }
+    };
     let mut session_state = page.session(target.id);
     let mut last_saved_url = if is_specific_gemini_chat_url(&session_state.chat_url) {
         session_state.chat_url.clone()
@@ -615,7 +625,7 @@ pub(super) async fn execute_prepared(
     if opts.persist_session
         && let Some(root) = workspace_root.as_deref()
     {
-        let _ = save_session(root, &session_state);
+        let _ = save_session(root, opts.session_name.as_deref(), &session_state);
     }
 
     let mut report = Box::pin(watchdog_loop(
@@ -684,7 +694,7 @@ impl DelegatePage<'_> {
                 current_url.clone_from(&probe.url);
             }
             let fresh_chat_ok =
-                opts.continue_chat || (probe.reply_count == 0 && !probe.url.starts_with("about:"));
+                !probe.url.starts_with("about:") && (opts.continue_chat || probe.reply_count == 0);
             let gates_mounted =
                 (opts.continue_chat || opts.ui_mode.is_none() || probe.ui_mode.is_some())
                     && (opts.web_model_candidates.is_empty() || probe.web_model.is_some());

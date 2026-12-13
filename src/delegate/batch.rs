@@ -63,6 +63,8 @@ pub struct BatchTaskItem {
     pub task_file: Option<PathBuf>,
     pub template: Option<TaskTemplate>,
     pub mode: Option<String>,
+    #[serde(default)]
+    pub session: Option<String>,
     pub workspace: Option<PathBuf>,
     #[serde(default, alias = "constraints")]
     pub constraint: Vec<String>,
@@ -500,6 +502,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                 .or_else(|| manifest.defaults.ui_mode.clone()),
             web_model_candidates: item_models,
             continue_chat,
+            session_name: item.session,
             force: false,
             timeout_sec: item
                 .timeout_sec

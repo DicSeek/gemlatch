@@ -284,6 +284,10 @@ pub(super) struct DelegateArgs {
     /// Reuse the previous Gemini Web chat tab and skip @-mention.
     #[arg(long = "continue", conflicts_with = "new_chat")]
     pub(super) continue_chat: bool,
+    /// Optional named session identifier for isolating multiple Gemini Web conversations
+    /// (stored under .mcp-trash/delegate-sessions/<name>.json). Omit for the default session.
+    #[arg(long = "session", value_name = "NAME")]
+    pub(super) session_name: Option<String>,
     /// Cancel any currently active task before submitting this one.
     #[arg(long)]
     pub(super) force: bool,
