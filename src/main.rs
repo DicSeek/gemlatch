@@ -236,6 +236,16 @@ async fn main() {
             } else {
                 Vec::new()
             };
+            let web_model_candidates = args
+                .task_reasoning
+                .filter(|reasoning| *reasoning != gemlatch::delegate::TaskReasoning::Auto)
+                .map(|reasoning| vec![reasoning.web_model().to_owned()])
+                .unwrap_or(web_model_candidates);
+            let ui_mode = if args.task_reasoning.is_some() {
+                Some("task".to_owned())
+            } else {
+                ui_mode
+            };
             let review_model_candidates = parse_web_model_candidates(&args.review_models);
             if args.isolate {
                 eprintln!(
@@ -277,6 +287,7 @@ async fn main() {
                 cdp_port: args.cdp_port,
                 mention,
                 ui_mode,
+                task_reasoning: args.task_reasoning,
                 web_model_candidates,
                 continue_chat: args.continue_chat,
                 force: args.force,
@@ -325,12 +336,23 @@ async fn main() {
             } else {
                 Vec::new()
             };
+            let web_model_candidates = args
+                .task_reasoning
+                .filter(|reasoning| *reasoning != gemlatch::delegate::TaskReasoning::Auto)
+                .map(|reasoning| vec![reasoning.web_model().to_owned()])
+                .unwrap_or(web_model_candidates);
+            let ui_mode = if args.task_reasoning.is_some() {
+                Some("task".to_owned())
+            } else {
+                ui_mode
+            };
             let code = Box::pin(run_delegate_batch(BatchCliOptions {
                 batch_file: args.batch_file,
                 port: args.port,
                 cdp_port: args.cdp_port,
                 mention,
                 ui_mode,
+                task_reasoning: args.task_reasoning,
                 web_model_candidates,
                 stop_on_error: args.stop_on_error,
                 max_stdout_bytes: args.max_stdout_bytes,

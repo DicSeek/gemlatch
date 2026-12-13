@@ -235,6 +235,7 @@ pub(super) async fn run_cross_review(
         cdp_port: primary_opts.cdp_port,
         mention: primary_opts.mention.clone(),
         ui_mode: primary_opts.ui_mode.clone(),
+        task_reasoning: None,
         web_model_candidates: review_models,
         continue_chat: false,
         force: false,

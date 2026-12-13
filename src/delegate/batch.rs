@@ -12,6 +12,7 @@ use crate::local_http::get_json;
 use crate::sandbox::strip_verbatim_prefix;
 use crate::task_bus::TaskTemplate;
 
+use super::TaskReasoning;
 use super::session::HealthResponse;
 use super::watchdog::execute_delegate_internal;
 use super::{
@@ -42,6 +43,7 @@ impl StringOrVec {
 pub struct BatchDefaults {
     pub workspace: Option<PathBuf>,
     pub ui_mode: Option<String>,
+    pub task_reasoning: Option<TaskReasoning>,
     pub web_model: Option<StringOrVec>,
     pub mention: Option<String>,
     pub timeout_sec: Option<u64>,
@@ -76,6 +78,7 @@ pub struct BatchTaskItem {
     pub timeout_sec: Option<u64>,
     pub web_model: Option<StringOrVec>,
     pub ui_mode: Option<String>,
+    pub task_reasoning: Option<TaskReasoning>,
     pub cross_review: Option<bool>,
     pub fail_on_review_blocker: Option<bool>,
     pub continue_on_error: Option<bool>,
@@ -101,6 +104,7 @@ pub struct BatchCliOptions {
     pub cdp_port: u16,
     pub mention: Option<String>,
     pub ui_mode: Option<String>,
+    pub task_reasoning: Option<TaskReasoning>,
     pub web_model_candidates: Vec<String>,
     pub stop_on_error: bool,
     pub max_stdout_bytes: usize,
@@ -445,12 +449,22 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
             continue;
         }
 
-        let item_models = item
-            .web_model
-            .clone()
-            .map(|m| parse_web_model_candidates(&m.into_vec()))
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| default_models.clone());
+        let item_reasoning = item.task_reasoning.or_else(|| {
+            if item.web_model.is_none() {
+                cli.task_reasoning.or(manifest.defaults.task_reasoning)
+            } else {
+                None
+            }
+        });
+        let item_models = if let Some(reasoning) = item_reasoning {
+            vec![reasoning.web_model().to_owned()]
+        } else {
+            item.web_model
+                .clone()
+                .map(|m| parse_web_model_candidates(&m.into_vec()))
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| default_models.clone())
+        };
         let continue_chat = item.mode.as_deref() == Some("continue");
         let attachments: Vec<String> = item
             .attach
@@ -494,10 +508,14 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                 .mention
                 .clone()
                 .or_else(|| manifest.defaults.mention.clone()),
-            ui_mode: item
-                .ui_mode
-                .or_else(|| cli.ui_mode.clone())
-                .or_else(|| manifest.defaults.ui_mode.clone()),
+            ui_mode: if item_reasoning.is_some() {
+                Some("task".to_owned())
+            } else {
+                item.ui_mode
+                    .or_else(|| cli.ui_mode.clone())
+                    .or_else(|| manifest.defaults.ui_mode.clone())
+            },
+            task_reasoning: item_reasoning,
             web_model_candidates: item_models,
             continue_chat,
             force: false,

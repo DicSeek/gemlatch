@@ -301,6 +301,21 @@ pub(super) async fn execute_delegate_internal(
 pub(super) async fn prepare_delegate(
     mut opts: DelegateOptions,
 ) -> Result<PreparedDelegate, DelegateError> {
+    if opts.task_reasoning.is_none()
+        && opts.web_model_candidates.is_empty()
+        && opts
+            .ui_mode
+            .as_deref()
+            .is_some_and(|mode| ui_mode_matches(Some(mode), "task"))
+    {
+        opts.task_reasoning = Some(super::TaskReasoning::Auto);
+    }
+    if let Some(reasoning) = opts.task_reasoning {
+        let reasoning = reasoning.resolve(&opts.prompt);
+        opts.task_reasoning = Some(reasoning);
+        opts.ui_mode = Some("task".to_owned());
+        opts.web_model_candidates = vec![reasoning.web_model().to_owned()];
+    }
     let selectors = DomSelectors::load_optional(opts.selectors_path.as_deref())
         .map_err(|err| DelegateError::new(DelegateErrorKind::LocalError, err.to_string()))?;
 

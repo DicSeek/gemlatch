@@ -95,6 +95,41 @@ fn version_flag_outputs_package_version() {
     }
 }
 
+#[test]
+fn task_reasoning_selects_task_mode_models_and_conflicts_with_web_model() {
+    let cli = Cli::try_parse_from([
+        "gemlatch",
+        "delegate",
+        "--prompt",
+        "task",
+        "--task-reasoning",
+        "deep",
+    ])
+    .unwrap();
+    let Some(Commands::Delegate(args)) = cli.command else {
+        panic!("expected delegate command");
+    };
+    let reasoning = args.task_reasoning.unwrap();
+    assert_eq!(reasoning, gemlatch::delegate::TaskReasoning::Deep);
+    assert_eq!(reasoning.web_model(), "Neon");
+    assert_eq!(
+        gemlatch::delegate::TaskReasoning::Everyday.web_model(),
+        "Hydrogen"
+    );
+
+    let conflict = Cli::try_parse_from([
+        "gemlatch",
+        "delegate",
+        "--prompt",
+        "task",
+        "--task-reasoning",
+        "everyday",
+        "--web-model",
+        "Hydrogen",
+    ]);
+    assert!(conflict.is_err());
+}
+
 async fn send_raw_http(addr: SocketAddr, request: &str) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();

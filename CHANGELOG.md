@@ -1,5 +1,10 @@
 # Changelog / 更新说明
 
+## 0.6.7 (2026-12-13)
+
+- **Task 模式推理强度选择 / Task-mode reasoning selection**: When Task mode is selected without a configured web model, choose `Hydrogen` / `Everyday help` or `Neon` / `Deeper analysis` from task text. Use `--task-reasoning auto`, `everyday`, or `deep` to choose or override the level. Delegate batches accept the same setting in defaults or individual tasks. / 选择 Task 模式且未配置网页模型时，根据任务文本自动选择 `Hydrogen` / `Everyday help` 或 `Neon` / `Deeper analysis`；可通过 `--task-reasoning auto`、`everyday` 或 `deep` 指定或覆盖档位。批处理支持全局默认值和单项设置。
+- **Fail-closed model selection / 模型选择失败即拒发**: Reasoning settings select and verify the requested Task mode model before prompt insertion. Automatic selection uses local text heuristics and may not match every task's needs; explicit levels override it. / 推理强度设置会在插入任务文本前选择并验证对应的 Task 模型。自动判断基于本地文本规则，复杂度判断可能不完全符合预期，可显式指定强度覆盖。
+
 ## 0.6.6 (2026-12-12)
 
 - **Verified recovery artifacts / 恢复产物完整性**: Preserve complete text and binary patches in protected local storage, verify hashes, and replay against the recorded base before worktree cleanup. Failed, incomplete, or oversized exports retain the worktree and report its location. / 清理隔离工作树前保存完整文本与二进制补丁，校验哈希并对记录的基线重放；无法证明可恢复或导出超限时保留工作树并报告位置。

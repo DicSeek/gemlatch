@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use gemlatch::delegate::MAX_COMPACT_REPORT_BYTES;
+use gemlatch::delegate::TaskReasoning;
 use gemlatch::install_rule::{RuleAgent, RuleLanguage, RuleScope};
 use gemlatch::task_bus::{
     DEFAULT_ACCEPTANCE_TIMEOUT_SEC, DEFAULT_MAX_ACCEPTANCE_RETRIES, TaskTemplate,
@@ -278,6 +279,9 @@ pub(super) struct DelegateArgs {
     /// Required Gemini Web model name(s), comma-separated or repeatable (e.g. "Hydrogen,Pro"; or GEMLATCH_WEB_MODEL env). Fails closed if none match.
     #[arg(long = "web-model")]
     pub(super) web_models: Vec<String>,
+    /// Reasoning level for Gemini Web Task mode (auto, everyday=Hydrogen, deep=Neon).
+    #[arg(long = "task-reasoning", value_enum, conflicts_with = "web_models")]
+    pub(super) task_reasoning: Option<TaskReasoning>,
     /// Start a fresh Gemini Web chat (default).
     #[arg(long, conflicts_with = "continue_chat")]
     pub(super) new_chat: bool,
@@ -348,6 +352,9 @@ pub(super) struct DelegateBatchArgs {
     /// Default candidate Gemini Web model(s), comma-separated or repeatable (or GEMLATCH_WEB_MODEL env).
     #[arg(long = "web-model")]
     pub(super) web_models: Vec<String>,
+    /// Default reasoning level for Gemini Web Task mode (auto, everyday=Hydrogen, deep=Neon).
+    #[arg(long = "task-reasoning", value_enum, conflicts_with = "web_models")]
+    pub(super) task_reasoning: Option<TaskReasoning>,
     /// Stop queue on general task failure (blocking errors always abort).
     #[arg(long)]
     pub(super) stop_on_error: bool,
