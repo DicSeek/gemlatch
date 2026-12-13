@@ -9,6 +9,23 @@ use super::*;
 use crate::task_bus::TaskStatus;
 
 #[test]
+fn automatic_task_reasoning_uses_deep_for_complex_work_and_everyday_by_default() {
+    assert_eq!(
+        TaskReasoning::Auto.resolve("帮我总结这段文字"),
+        TaskReasoning::Everyday
+    );
+    assert_eq!(
+        TaskReasoning::Auto.resolve("请做一次安全审计并分析竞态条件的根因"),
+        TaskReasoning::Deep
+    );
+    assert_eq!(
+        TaskReasoning::Auto
+            .resolve("Implement a new feature.\n- Update the API\n- Add tests\n- Update docs"),
+        TaskReasoning::Deep
+    );
+}
+
+#[test]
 fn specific_gemini_chat_url_detection() {
     assert!(is_specific_gemini_chat_url(
         "https://gemini.google.com/app/9f3eb000901ad530"

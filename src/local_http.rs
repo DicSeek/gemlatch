@@ -595,4 +595,13 @@ mod tests {
         assert_eq!(val["ok"], true);
         server.abort();
     }
+
+    #[test]
+    fn chunked_decoder_rejects_overflow_and_missing_chunk_terminator() {
+        assert!(try_decode_chunked(b"ffffffffffffffff\r\n").is_err());
+        assert!(matches!(
+            try_decode_chunked(b"1\r\naX\r\n0\r\n\r\n"),
+            Err(LocalHttpError::Protocol(_))
+        ));
+    }
 }
