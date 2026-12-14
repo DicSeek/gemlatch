@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{self, Permissions};
 use std::io::{self, Write};
@@ -215,9 +216,11 @@ impl AgentTools {
                     )));
                 }
             }
+            let (old_str, new_str) =
+                resolve_patch_edit(&file.updated, &edit.old_str, &edit.new_str);
             let matches = file
                 .updated
-                .match_indices(&edit.old_str)
+                .match_indices(old_str.as_ref())
                 .map(|(offset, _)| offset)
                 .collect::<Vec<_>>();
             let expected = edit.expect.unwrap_or(1);
@@ -246,7 +249,7 @@ impl AgentTools {
                     }
                 )));
             }
-            file.updated = file.updated.replace(&edit.old_str, &edit.new_str);
+            file.updated = file.updated.replace(old_str.as_ref(), new_str.as_ref());
             if file.updated.len() as u64 > MAX_FILE_BYTES {
                 return Err(problem(
                     "patched file exceeds 8MiB safety limit; no files changed",
@@ -522,5 +525,99 @@ fn compensate(files: &[PreparedFile], snapshot_id: &str, cause: ToolError) -> To
             "commit failed: {cause}; RECOVERY REQUIRED: {}; snapshot: {snapshot_id}",
             failures.join("; ")
         ))
+    }
+}
+
+fn resolve_patch_edit<'a>(
+    content: &str,
+    old_str: &'a str,
+    new_str: &'a str,
+) -> (Cow<'a, str>, Cow<'a, str>) {
+    if content.contains(old_str) {
+        if !old_str.contains('\n')
+            && new_str.contains('\n')
+            && !new_str.contains("\r\n")
+            && is_pure_crlf(content)
+        {
+            return (Cow::Borrowed(old_str), Cow::Owned(to_crlf(new_str)));
+        }
+        return (Cow::Borrowed(old_str), Cow::Borrowed(new_str));
+    }
+    if !old_str.contains("\r\n") && old_str.contains('\n') && content.contains("\r\n") {
+        let crlf_old = to_crlf(old_str);
+        if content.contains(&crlf_old) {
+            return (Cow::Owned(crlf_old), Cow::Owned(to_crlf(new_str)));
+        }
+    }
+    (Cow::Borrowed(old_str), Cow::Borrowed(new_str))
+}
+
+fn is_pure_crlf(content: &str) -> bool {
+    let bytes = content.as_bytes();
+    let mut has_crlf = false;
+    for (index, &byte) in bytes.iter().enumerate() {
+        if byte == b'\n' {
+            if index > 0 && bytes[index - 1] == b'\r' {
+                has_crlf = true;
+            } else {
+                return false;
+            }
+        }
+    }
+    has_crlf
+}
+
+fn to_crlf(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_cr = false;
+    for ch in text.chars() {
+        if ch == '\n' && !prev_cr {
+            out.push('\r');
+        }
+        out.push(ch);
+        prev_cr = ch == '\r';
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_patch_edit_normalizes_multiline_lf_for_crlf_files() {
+        let content = "line1\r\nline2\r\nline3\r\n";
+        let (old, new) = resolve_patch_edit(content, "line1\nline2", "line1\nupdated");
+        assert_eq!(old.as_ref(), "line1\r\nline2");
+        assert_eq!(new.as_ref(), "line1\r\nupdated");
+    }
+
+    #[test]
+    fn resolve_patch_edit_preserves_crlf_for_single_line_anchor() {
+        let content = "alpha\r\nbeta\r\n";
+        let (old, new) = resolve_patch_edit(content, "beta", "beta\ngamma");
+        assert_eq!(old.as_ref(), "beta");
+        assert_eq!(new.as_ref(), "beta\r\ngamma");
+    }
+
+    #[test]
+    fn resolve_patch_edit_preserves_explicit_crlf_to_lf_conversion() {
+        let content = "alpha\r\nbeta\r\n";
+        let (old, new) = resolve_patch_edit(content, "alpha\r\nbeta", "alpha\nbeta");
+        assert_eq!(old.as_ref(), "alpha\r\nbeta");
+        assert_eq!(new.as_ref(), "alpha\nbeta");
+    }
+
+    #[test]
+    fn resolve_patch_edit_leaves_lf_files_untouched() {
+        let content = "alpha\nbeta\n";
+        let (old, new) = resolve_patch_edit(content, "alpha\nbeta", "alpha\ngamma");
+        assert_eq!(old.as_ref(), "alpha\nbeta");
+        assert_eq!(new.as_ref(), "alpha\ngamma");
+    }
+
+    #[test]
+    fn to_crlf_does_not_double_existing_crlf() {
+        assert_eq!(to_crlf("a\r\nb\nc"), "a\r\nb\r\nc");
     }
 }

@@ -758,4 +758,49 @@ mod mcp_tests {
             "SERVER_INSTRUCTIONS leaked raw host path: {instr}"
         );
     }
+
+    #[tokio::test]
+    async fn safe_patch_matches_lf_edits_against_crlf_files_and_rolls_back() {
+        use crate::tools::{PatchEdit, RollbackLastArgs, SafePatchArgs};
+
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let original = "using System;\r\nclass Foo {\r\n    int X = 1;\r\n}\r\n";
+        fs::write(root.join("Program.cs"), original).unwrap();
+        let allowlist = directory.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+        let core = AgentTools::new(&root, allowlist).unwrap();
+        let cancel = CancellationToken::new();
+
+        let patched = core
+            .safe_patch(
+                SafePatchArgs {
+                    edits: vec![PatchEdit {
+                        path: "Program.cs".into(),
+                        old_str: "class Foo {\n    int X = 1;\n}".into(),
+                        new_str: "class Foo {\n    int X = 2;\n    int Y = 3;\n}".into(),
+                        expect: None,
+                        expected_sha256: None,
+                        create: false,
+                    }],
+                    verify: None,
+                },
+                cancel,
+            )
+            .await;
+        assert!(patched.starts_with("[SNAPSHOT]"), "{patched}");
+        let on_disk = fs::read_to_string(root.join("Program.cs")).unwrap();
+        assert_eq!(
+            on_disk,
+            "using System;\r\nclass Foo {\r\n    int X = 2;\r\n    int Y = 3;\r\n}\r\n"
+        );
+
+        let rolled = core.rollback_last(RollbackLastArgs::default()).await;
+        assert!(rolled.starts_with("[RESTORED]"), "{rolled}");
+        assert_eq!(
+            fs::read_to_string(root.join("Program.cs")).unwrap(),
+            original
+        );
+    }
 }
