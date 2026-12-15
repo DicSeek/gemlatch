@@ -18,6 +18,9 @@ fn automatic_task_reasoning_uses_deep_for_complex_work_and_everyday_by_default()
         TaskReasoning::Auto.resolve("请做一次安全审计并分析竞态条件的根因"),
         TaskReasoning::Deep
     );
+    for prompt in ["深度审计这个项目", "Do a deep audit of this project"] {
+        assert_eq!(TaskReasoning::Auto.resolve(prompt), TaskReasoning::Deep);
+    }
     assert_eq!(
         TaskReasoning::Auto
             .resolve("Implement a new feature.\n- Update the API\n- Add tests\n- Update docs"),
@@ -200,6 +203,8 @@ fn parses_candidate_models_review_findings_and_batch_priority() {
 
     let huge_batch = BatchDelegateReport {
         batch_id: "batch_big".into(),
+        retry_after_sec: Some(120),
+        report_error: None,
         status: "failed".into(),
         exit_code: 2,
         exit_reason: "failed".into(),
@@ -212,6 +217,9 @@ fn parses_candidate_models_review_findings_and_batch_priority() {
         items: (0..10)
             .map(|idx| BatchItemCompact {
                 id: format!("item_{idx}"),
+                retry_after_sec: None,
+                prompt_truncated_bytes: 0,
+                model_source: String::new(),
                 index: idx,
                 task_id: Some(format!("task_{idx}")),
                 status: "completed".into(),
@@ -223,10 +231,21 @@ fn parses_candidate_models_review_findings_and_batch_priority() {
             })
             .collect(),
     };
+    for cap in [39, 119, 241, 512] {
+        let small = serialize_bounded_batch_json(&huge_batch, cap);
+        assert!(small.len() <= cap);
+        assert_eq!(
+            serde_json::from_str::<Value>(&small).unwrap()["exit_code"],
+            2
+        );
+    }
+    assert_eq!(aggregate_batch_exit_code(&[2, 6, 15]), 15);
+    assert_eq!(aggregate_batch_exit_code(&[4, 15]), 4);
     let encoded = serialize_bounded_batch_json(&huge_batch, 3072);
     assert!(encoded.len() <= 3072, "len={}", encoded.len());
     let val: Value = serde_json::from_str(&encoded).unwrap();
     assert_eq!(val["batch_id"], "batch_big");
+    assert_eq!(val["retry_after_sec"], 120);
     assert_eq!(val["exit_code"], 2);
 }
 

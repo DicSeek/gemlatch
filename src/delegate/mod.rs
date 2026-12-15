@@ -19,8 +19,8 @@ pub use batch::{
     run_delegate_batch, serialize_bounded_batch_json,
 };
 pub use doctor::{DoctorCheck, DoctorCheckStatus, DoctorFormat, DoctorOptions, run_doctor};
-pub use report::update_managed_full_report;
 pub use report::{DelegateReport, FullDelegateReport, serialize_bounded_json};
+pub use report::{save_report_copy_result, update_managed_full_report};
 pub use review::{CrossReviewSummary, parse_review_findings};
 pub use session::is_specific_gemini_chat_url;
 pub use worker::{run_delegate_worker, run_wait};
@@ -127,6 +127,12 @@ pub fn parse_web_model_candidates(values: &[String]) -> Vec<String> {
     out
 }
 
+fn environment_web_models() -> Vec<String> {
+    std::env::var("GEMLATCH_WEB_MODEL")
+        .map(|value| parse_web_model_candidates(&[value]))
+        .unwrap_or_default()
+}
+
 pub fn exit_reason_for_code(code: i32) -> &'static str {
     match code {
         EXIT_COMPLETED => "completed",
@@ -200,6 +206,10 @@ impl TaskReasoning {
             "race condition",
             "root cause",
             "deep review",
+            "deep audit",
+            "comprehensive audit",
+            "深度审计",
+            "全面审计",
             "comprehensive review",
             "distributed",
         ];
@@ -264,6 +274,8 @@ pub struct DelegateOptions {
     pub cdp_port: u16,
     pub mention: Option<String>,
     pub ui_mode: Option<String>,
+    #[serde(default)]
+    pub model_source: Option<String>,
     pub task_reasoning: Option<TaskReasoning>,
     pub web_model_candidates: Vec<String>,
     pub continue_chat: bool,
@@ -453,6 +465,11 @@ pub async fn run_task_cancel(port: u16, task_id: &str, abort_inflight: bool) -> 
 }
 
 pub async fn run_task_submit(port: u16, opts: TaskSubmitOptions) -> i32 {
+    if opts.template.is_some_and(TaskTemplate::is_read_only) && !opts.acceptance_commands.is_empty()
+    {
+        eprintln!("read-only task templates cannot run acceptance commands");
+        return EXIT_LOCAL_ERROR;
+    }
     match post_json::<Value>(
         port,
         "/local/tasks",
@@ -549,7 +566,12 @@ pub fn emit_error_json(err: &DelegateError) -> String {
 
 pub async fn run_delegate(opts: DelegateOptions) -> i32 {
     let format = opts.format;
-    let max_stdout_bytes = opts.max_stdout_bytes;
+    let minimum = if opts.detach { 112 } else { 40 };
+    if opts.max_stdout_bytes < minimum {
+        eprintln!("--max-stdout-bytes must be at least {minimum} including the newline");
+        return EXIT_LOCAL_ERROR;
+    }
+    let max_stdout_bytes = opts.max_stdout_bytes - 1;
     let result = if opts.managed.is_some() {
         Box::pin(worker::run_managed(opts)).await
     } else {
@@ -564,7 +586,15 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
         Err(err) => {
             eprintln!("gemlatch delegate: {}", err.message);
             if format == OutputFormat::Json {
-                println!("{}", emit_error_json(&err));
+                let detail = emit_error_json(&err);
+                if detail.len() <= max_stdout_bytes {
+                    println!("{detail}");
+                } else {
+                    println!(
+                        "{{\"exit_code\":{},\"truncated\":true}}",
+                        err.kind.exit_code()
+                    );
+                }
             }
             err.kind.exit_code()
         }

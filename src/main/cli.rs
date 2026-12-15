@@ -1,4 +1,3 @@
-use std::fs;
 use std::io;
 use std::path::PathBuf;
 
@@ -315,7 +314,7 @@ pub(super) struct DelegateArgs {
     /// Optional path overriding full report JSON output (defaults to .mcp-trash/reports/<task_id>.json).
     #[arg(long)]
     pub(super) report_path: Option<PathBuf>,
-    /// Maximum UTF-8 bytes for compact stdout report (default 3072).
+    /// UTF-8 bytes including the newline. Minimum 40, or 112 with --detach.
     #[arg(long, default_value_t = MAX_COMPACT_REPORT_BYTES)]
     pub(super) max_stdout_bytes: usize,
     /// Run a second independent read-only Gemini Web session to cross-review changes.
@@ -358,7 +357,7 @@ pub(super) struct DelegateBatchArgs {
     /// Stop queue on general task failure (blocking errors always abort).
     #[arg(long)]
     pub(super) stop_on_error: bool,
-    /// Maximum UTF-8 bytes for compact stdout report (default 3072).
+    /// UTF-8 bytes including the newline. Minimum 40.
     #[arg(long, default_value_t = MAX_COMPACT_REPORT_BYTES)]
     pub(super) max_stdout_bytes: usize,
     /// Optional path overriding full batch report JSON output.
@@ -437,9 +436,13 @@ pub(super) fn resolve_prompt(
     prompt: Option<String>,
 ) -> AppResult<String> {
     if let Some(path) = task_file {
-        return Ok(fs::read_to_string(path)?);
+        return Ok(String::from_utf8(gemlatch::budgets::read_file(
+            &path,
+            gemlatch::budgets::TASK_INPUT_BYTES,
+        )?)?);
     }
     if let Some(text) = prompt {
+        gemlatch::budgets::check_bytes(text.len(), gemlatch::budgets::TASK_INPUT_BYTES, "prompt")?;
         return Ok(text);
     }
     Err(io::Error::other("either --task-file or --prompt must be provided").into())

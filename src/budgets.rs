@@ -6,7 +6,9 @@ use std::{
 };
 pub const HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub const HTTP_WIRE_BYTES: usize = 20 * 1024 * 1024;
+pub const TASK_INPUT_BYTES: usize = 1024 * 1024;
 pub const TASK_STORE_BYTES: usize = 16 * 1024 * 1024;
+pub const COMPACT_REPORT_BYTES: usize = 1024 * 1024;
 pub const REPORT_BYTES: usize = 16 * 1024 * 1024;
 pub const CDP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const CDP_PENDING: usize = 32;

@@ -45,13 +45,13 @@ pub(crate) fn supported(path: &Path) -> bool {
     )
 }
 
-pub(crate) fn extract(path: &Path, source: &str) -> Vec<Symbol> {
+pub(crate) fn extract(path: &Path, source: &str) -> Option<Vec<Symbol>> {
     match path.extension().and_then(|ext| ext.to_str()) {
         Some("rs") => syn::parse_file(source)
             .map(|ast| rust_symbols(&ast.items))
-            .unwrap_or_default(),
-        Some("ts" | "tsx") => crate::typescript::symbols(source),
-        _ => Vec::new(),
+            .ok(),
+        Some("ts" | "tsx") => Some(crate::typescript::symbols(source)),
+        _ => Some(Vec::new()),
     }
 }
 

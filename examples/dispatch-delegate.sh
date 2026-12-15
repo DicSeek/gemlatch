@@ -26,7 +26,8 @@ BATCH_FILE=""
 STOP_ON_ERROR=0
 MENTION="${GEMLATCH_MENTION:-gemlatch}"
 UI_MODE="${GEMLATCH_UI_MODE:-}"
-WEB_MODEL="${GEMLATCH_WEB_MODEL:-}"
+WEB_MODEL=""
+TASK_REASONING=""
 GEMLATCH_BIN="${GEMLATCH_BIN:-}"
 TIMEOUT_SEC=600
 APPROVAL_TIMEOUT_SEC=180
@@ -65,6 +66,7 @@ while [[ $# -gt 0 ]]; do
     --mention) MENTION="$2"; shift 2 ;;
     --ui-mode) UI_MODE="$2"; shift 2 ;;
     --web-model) WEB_MODEL="$2"; shift 2 ;;
+    --task-reasoning) TASK_REASONING="$2"; shift 2 ;;
     --gemlatch-bin) GEMLATCH_BIN="$2"; shift 2 ;;
     --timeout-sec) TIMEOUT_SEC="$2"; shift 2 ;;
     --approval-timeout-sec) APPROVAL_TIMEOUT_SEC="$2"; shift 2 ;;
@@ -254,6 +256,9 @@ PY
   if [[ -n "$UI_MODE" ]]; then
     CMD+=(--ui-mode "$UI_MODE")
   fi
+  if [[ -n "$TASK_REASONING" ]]; then
+    CMD+=(--task-reasoning "$TASK_REASONING")
+  fi
   if [[ -n "$WEB_MODEL" ]]; then
     CMD+=(--web-model "$WEB_MODEL")
   fi
@@ -343,6 +348,9 @@ PY
   fi
   if [[ -n "$UI_MODE" ]]; then
     CMD+=(--ui-mode "$UI_MODE")
+  fi
+  if [[ -n "$TASK_REASONING" ]]; then
+    CMD+=(--task-reasoning "$TASK_REASONING")
   fi
   if [[ -n "$WEB_MODEL" ]]; then
     CMD+=(--web-model "$WEB_MODEL")

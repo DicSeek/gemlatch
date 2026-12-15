@@ -36,21 +36,6 @@ pub(super) fn task_bus_status(error: &TaskBusError) -> StatusCode {
     }
 }
 
-pub(super) fn resolve_git_head(root: &Path) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .current_dir(strip_verbatim_prefix(root))
-        .args(["rev-parse", "--short", "HEAD"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let head = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if head.is_empty() { None } else { Some(head) }
-}
-
 #[derive(serde::Deserialize)]
 struct SwitchWorkspaceRequest {
     root: String,
@@ -444,12 +429,13 @@ pub(super) fn app_with_max_mcp_body(
                     return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "delegate mode is disabled; restart with --enable-delegate" }))));
                 };
                 let req = body.map(|Json(v)| v).unwrap_or_default();
-                let aborted = if req.abort_inflight { srv.execution_guard().cancel_all() } else { 0 };
-                match bus.cancel_task(&id) {
-                    Ok(record) => Ok(Json(json!({
+                let abort=req.abort_inflight;
+                match bus.cancel_with_transition(&id) {
+                    Ok((record,changed)) => Ok(Json(json!({
                         "task_id": record.task_id,
                         "status": record.status,
-                        "aborted_inflight": aborted,
+                        "seq":record.seq,
+                        "aborted_inflight": if abort && changed {srv.execution_guard().cancel_task(&id)} else {0},
                     }))),
                     Err(error) => Err((task_bus_status(&error), Json(json!({ "error": error.to_string() })))),
                 }
@@ -462,12 +448,13 @@ pub(super) fn app_with_max_mcp_body(
                 let Some(bus) = srv.task_bus() else {
                     return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "delegate mode is disabled; restart with --enable-delegate" }))));
                 };
-                let aborted = if req.abort_inflight { srv.execution_guard().cancel_all() } else { 0 };
-                match bus.finalize_task(&id, req) {
-                    Ok(record) => Ok(Json(json!({
+                let abort=req.abort_inflight;
+                match bus.finalize_with_transition(&id, req) {
+                    Ok((record,changed)) => Ok(Json(json!({
                         "task_id": record.task_id,
                         "status": record.status,
-                        "aborted_inflight": aborted,
+                        "seq":record.seq,
+                        "aborted_inflight": if abort && changed {srv.execution_guard().cancel_task(&id)} else {0},
                     }))),
                     Err(error) => Err((task_bus_status(&error), Json(json!({ "error": error.to_string() })))),
                 }

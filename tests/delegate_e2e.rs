@@ -153,6 +153,8 @@ enum MockMode {
     ApprovalCard,
     TimeoutGenerating,
     LostSendConfirmation,
+    MissingMentionChip,
+    DelayedSendConfirmation,
     FallbackReply(String),
     NonceReply {
         case: NonceCase,
@@ -367,6 +369,7 @@ async fn spawn_mock_chrome(
                                 if matches!(
                                     mode,
                                     MockMode::NormalMcp
+                                        | MockMode::DelayedSendConfirmation
                                         | MockMode::NormalTaskHydrogen
                                         | MockMode::FallbackModelPro
                                         | MockMode::FallbackModelCarbonDisabledNeon
@@ -399,7 +402,12 @@ async fn spawn_mock_chrome(
                             );
                             if expr.contains("btn.click()") {
                                 send_clicked = true;
-                                if matches!(mode, MockMode::LostSendConfirmation) {
+                                if matches!(
+                                    mode,
+                                    MockMode::LostSendConfirmation
+                                        | MockMode::MissingMentionChip
+                                        | MockMode::DelayedSendConfirmation
+                                ) {
                                     recorded.lock().unwrap().push("mock send click".into());
                                 }
                             }
@@ -580,6 +588,14 @@ async fn spawn_mock_chrome(
                                 || expr.contains("model-response")
                             {
                                 json!(reply.unwrap_or_default())
+                            } else if matches!(mode, MockMode::MissingMentionChip)
+                                && expr.contains("const chips=")
+                            {
+                                json!(false)
+                            } else if matches!(mode, MockMode::DelayedSendConfirmation)
+                                && expr.contains(".trim().length === 0")
+                            {
+                                json!(post_send_probes >= 8)
                             } else if matches!(mode, MockMode::LostSendConfirmation)
                                 && expr.contains(".trim().length === 0")
                             {
@@ -950,6 +966,31 @@ async fn expired_dead_worker_is_recovered_without_wait_side_effects() {
 }
 
 #[tokio::test]
+async fn invalid_isolated_submission_cleans_only_the_new_branch_and_worktree() {
+    let gateway = GatewayGuard::spawn(true).await;
+    let root = isolated_repo(&gateway);
+    git_in(&root, &["branch", "gemlatch/existing"]);
+    let refs = || git_in(&root, &["for-each-ref", "refs/heads"]);
+    let before = refs();
+    let result = gemlatch::local_http::post_json::<Value>(
+        gateway.port, "/local/tasks",
+        &json!({"prompt":"invalid directory", "acceptance_cwd":"missing-dir", "managed":{"isolate":true}}),
+        Duration::from_secs(20),
+    ).await;
+    assert!(result.unwrap_err().to_string().contains("acceptance_cwd"));
+    assert_eq!(before, refs());
+    assert!(gateway.active_task_id().await.is_none());
+    assert!(!gateway.runtime_dir().join("isolation_lease.json").exists());
+    assert_eq!(
+        String::from_utf8(git_in(&root, &["worktree", "list"]))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn expired_managed_lease_without_worker_is_recovered() {
     let gateway = GatewayGuard::spawn(true).await;
     let started = gemlatch::local_http::post_json::<Value>(
@@ -1248,6 +1289,48 @@ async fn login_approval_and_timeout_exit_cleanly_without_leaking_active_task() {
         gw.active_task_id().await.is_none(),
         "timeout must finalize task"
     );
+}
+
+#[tokio::test]
+async fn unconfirmed_mention_stops_before_prompt_and_slow_ack_sends_once() {
+    let gateway = GatewayGuard::spawn(true).await;
+    for mode in [
+        MockMode::MissingMentionChip,
+        MockMode::DelayedSendConfirmation,
+    ] {
+        let missing = matches!(mode, MockMode::MissingMentionChip);
+        let (cdp, log) = spawn_mock_chrome(gateway.port, gateway.key.clone(), mode).await;
+        let output = run_cli(vec![
+            "delegate".into(),
+            "--prompt".into(),
+            "Send once".into(),
+            "--mention".into(),
+            "gemlatch".into(),
+            "--new-chat".into(),
+            "--port".into(),
+            gateway.port.to_string(),
+            "--cdp-port".into(),
+            cdp.to_string(),
+            "--timeout-sec".into(),
+            "12".into(),
+        ])
+        .await;
+        assert_eq!(
+            output.status.success(),
+            !missing,
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(gateway.active_task_id().await.is_none());
+        let requests = log.lock().unwrap();
+        for action in ["mock send click", "get_pending_task"] {
+            assert_eq!(
+                requests.iter().filter(|s| s.contains(action)).count(),
+                usize::from(!missing),
+                "{requests:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -1817,6 +1900,7 @@ async fn task_subcommands_and_bounded_json_work() {
         review: None,
         isolation: None,
         retry_after_sec: None,
+        ..Default::default()
     };
     let encoded = serialize_bounded_json(&huge, 3072);
     assert!(encoded.len() <= 3072, "len={}", encoded.len());
@@ -2037,6 +2121,46 @@ async fn delegate_with_workspace_flag_auto_switches_gateway_before_submit() {
 }
 
 #[tokio::test]
+async fn detached_copy_failure_remains_visible_in_wait_and_full_report() {
+    let gateway = GatewayGuard::spawn(true).await;
+    let (cdp, _) = spawn_mock_chrome(gateway.port, gateway.key.clone(), MockMode::NormalMcp).await;
+    let output = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "Finish in background".into(),
+        "--report-path".into(),
+        gateway._dir.path().display().to_string(),
+        "--detach".into(),
+        "--port".into(),
+        gateway.port.to_string(),
+        "--cdp-port".into(),
+        cdp.to_string(),
+        "--timeout-sec".into(),
+        "15".into(),
+    ])
+    .await;
+    let receipt = cli_json(&output, 0);
+    let id = receipt["task_id"].as_str().unwrap();
+    let wait = run_cli(vec![
+        "wait".into(),
+        id.into(),
+        "--port".into(),
+        gateway.port.to_string(),
+    ])
+    .await;
+    let report = cli_json(&wait, 0);
+    assert!(
+        report["report_copy_error"]
+            .as_str()
+            .unwrap()
+            .contains("--report-path")
+    );
+    let full = read_full_report(&report);
+    assert_eq!(full["report_copy_error"], report["report_copy_error"]);
+    assert!(full["report_copy_pending_since"].is_null());
+}
+
+#[tokio::test]
 async fn delegate_writes_full_report_to_custom_report_path() {
     let gw = GatewayGuard::spawn(true).await;
     let custom_report = gw._dir.path().join("custom/report.json");
@@ -2253,19 +2377,23 @@ async fn candidate_model_fallback_cross_review_and_batch_queue_work() {
         &ok_manifest,
         json!({
             "batch_id": "batch_e2e_ok",
+            "defaults": { "task_reasoning": "deep", "ui_mode": "task" },
             "tasks": [
-                { "id": "step1", "prompt": "First batch task", "timeout_sec": 15 },
-                { "id": "step2", "prompt": "Second batch task", "timeout_sec": 15 }
+                { "id": "step1", "prompt": "First batch task", "web_model": "Hydrogen", "timeout_sec": 15 },
+                { "id": "step2", "prompt": "Second batch task", "web_model": " , ", "timeout_sec": 15 }
             ]
         })
         .to_string(),
     )
     .unwrap();
-    let (batch_cdp, _) = spawn_mock_chrome(gw.port, gw.key.clone(), MockMode::NormalMcp).await;
+    let (batch_cdp, _) =
+        spawn_mock_chrome(gw.port, gw.key.clone(), MockMode::NormalTaskHydrogen).await;
     let ok_batch_out = run_cli(vec![
         "delegate-batch".into(),
         "--batch-file".into(),
         ok_manifest.to_str().unwrap().into(),
+        "--web-model".into(),
+        "Hydrogen".into(),
         "--port".into(),
         gw.port.to_string(),
         "--cdp-port".into(),
@@ -2284,6 +2412,8 @@ async fn candidate_model_fallback_cross_review_and_batch_queue_work() {
     assert_eq!(batch_rep["succeeded"], 2);
     assert_eq!(batch_rep["failed"], 0);
     assert_eq!(batch_rep["skipped"], 0);
+    assert_eq!(batch_rep["items"][0]["model_source"], "item");
+    assert_eq!(batch_rep["items"][1]["model_source"], "cli");
     let batch_report_path = batch_rep["report_path"].as_str().unwrap();
     assert!(fs::metadata(batch_report_path).is_ok());
 

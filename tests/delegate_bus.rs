@@ -196,7 +196,7 @@ fn delegate_flag_controls_tool_count_and_rejects_when_disabled() {
         .iter()
         .find(|t| t["name"] == "get_pending_task")
         .unwrap();
-    assert_eq!(get_tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(get_tool["annotations"]["readOnlyHint"], false);
     assert_eq!(get_tool["annotations"]["destructiveHint"], false);
     let report_tool = tools
         .iter()
@@ -543,7 +543,7 @@ fn templates_inject_standardized_instructions_into_get_pending_task() {
                 &json!({
                     "prompt": format!("Run {tpl}"),
                     "template": tpl,
-                    "acceptance_commands": ["preset:git_readonly"],
+                    "acceptance_commands": if matches!(tpl,"recon"|"review"){vec![]}else{vec!["preset:git_readonly"]},
                     "force": true
                 })
                 .to_string(),
@@ -680,6 +680,75 @@ fn acceptance_gate_rejects_bad_cwd_and_skips_for_failed_or_needs_input() {
 }
 
 #[test]
+fn concurrent_completions_and_old_cancellations_do_not_repeat_or_interrupt_acceptance() {
+    let srv = TestServer::spawn(true, false);
+    let post = |path: &str, payload: Value| {
+        let (status, body) = http_request(
+            srv.port,
+            "POST",
+            path,
+            &[("Content-Type", "application/json")],
+            Some(&payload.to_string()),
+        )
+        .unwrap();
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str::<Value>(&body).unwrap()
+    };
+    let old = post("/local/tasks", json!({"prompt":"old"}));
+    let old_id = old["task_id"].as_str().unwrap();
+    let cancel_path = format!("/local/tasks/{old_id}/cancel");
+    post(&cancel_path, json!({}));
+    let command = if cfg!(windows) {
+        "Add-Content count.txt once; Start-Sleep -Milliseconds 500"
+    } else {
+        "echo once >> count.txt; sleep 0.5"
+    };
+    let task = post(
+        "/local/tasks",
+        json!({"prompt":"new", "acceptance_commands":[command]}),
+    );
+    let id = task["task_id"].as_str().unwrap();
+    let count = srv._dir.path().join("root/count.txt");
+    let barrier = std::sync::Barrier::new(2);
+    let complete = || {
+        barrier.wait();
+        srv.rpc(
+            "tools/call",
+            Some(json!({"name":"report_task_done", "arguments":{
+            "task_id":id, "status":"completed", "summary":"done"}})),
+        )
+    };
+    std::thread::scope(|scope| {
+        let calls = [scope.spawn(complete), scope.spawn(complete)];
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !count.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(count.exists());
+        let cancelled = post(&cancel_path, json!({"abort_inflight":true}));
+        assert_eq!(cancelled["aborted_inflight"], 0);
+        let finalized = post(
+            &format!("/local/tasks/{old_id}/finalize"),
+            json!({"status":"cancelled", "abort_inflight":true}),
+        );
+        assert_eq!(finalized["aborted_inflight"], 0);
+        for call in calls {
+            let reply = call.join().unwrap();
+            assert_ne!(reply["result"]["isError"], true, "{reply}");
+        }
+    });
+    assert_eq!(fs::read_to_string(count).unwrap().trim(), "once");
+    let (_, body) =
+        http_request(srv.port, "GET", &format!("/local/tasks/{id}"), &[], None).unwrap();
+    let snap: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(snap["task"]["status"], "completed");
+    assert_eq!(
+        snap["task"]["acceptance_history"].as_array().unwrap().len(),
+        1
+    );
+}
+
+#[test]
 fn acceptance_gate_handles_retry_pass_exhaustion_and_preset_commands() {
     let srv = TestServer::spawn(true, false);
     let root = srv._dir.path().join("root");
@@ -749,6 +818,12 @@ fn acceptance_gate_handles_retry_pass_exhaustion_and_preset_commands() {
     assert_eq!(snap["task"]["acceptance_attempts"], 1);
 
     fs::write(sub.join("ok.txt"), "fixed").unwrap();
+    let replay = srv.rpc(
+        "tools/call",
+        Some(json!({"name":"report_task_done", "arguments":{
+        "task_id":tid,"status":"completed","summary":"retry after lost response"}})),
+    );
+    assert_eq!(replay["result"]["content"], first_try["result"]["content"]);
     let second_try = srv.rpc(
         "tools/call",
         Some(json!({
@@ -757,6 +832,7 @@ fn acceptance_gate_handles_retry_pass_exhaustion_and_preset_commands() {
                 "task_id": tid,
                 "status": "completed",
                 "summary": "Fixed and passing",
+                "acceptance_attempt": 2,
                 "risk_points": ["none"]
             }
         })),
@@ -808,7 +884,7 @@ fn acceptance_gate_handles_retry_pass_exhaustion_and_preset_commands() {
         "tools/call",
         Some(json!({
             "name": "report_task_done",
-            "arguments": {"task_id": tid2, "status": "completed", "summary": "try 2"}
+            "arguments": {"task_id": tid2, "status": "completed", "summary": "try 2", "acceptance_attempt": 2}
         })),
     );
     assert_eq!(r2["result"]["isError"], true);

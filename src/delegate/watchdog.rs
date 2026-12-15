@@ -21,8 +21,8 @@ use super::attach::{AttachmentPolicy, WorkspaceInfoResponse, resolve_attachments
 use super::monitor::{Observation, observe_page, observe_reply, observe_task};
 use super::report::{
     DelegateReport, ReportAssemblyInput, ReportContext, ReportPersistence,
-    assemble_and_persist_reports, build_final_report, build_human_report, compute_git_diff_stat,
-    has_partial_output, update_persisted_full_report,
+    assemble_and_persist_reports, build_final_report, build_human_report, has_partial_output,
+    update_persisted_full_report,
 };
 use super::review::run_cross_review;
 use super::session::{
@@ -188,7 +188,7 @@ impl DelegatePage<'_> {
             )
             .await;
             let reason = block.reason();
-            let _ = finalize_remote(
+            let confirmation = finalize_remote(
                 self.opts.port,
                 self.task_id,
                 FinalizeRemoteInput::new(TaskStatus::RateLimited, reason),
@@ -199,10 +199,11 @@ impl DelegatePage<'_> {
                 TaskStatus::RateLimited,
                 Some(self.capture_reply(reply_preview).await),
                 Some(reason.into()),
-            );
+            )
+            .await;
             report.retry_after_sec = Some(retry);
             update_persisted_full_report(&mut report);
-            return report;
+            return confirmed_report(report, confirmation);
         }
         let approval_card = matches!(block, HumanBlock::ApprovalCard);
         if approval_card {
@@ -213,7 +214,7 @@ impl DelegatePage<'_> {
         }
         let reason = block.reason();
         let blockers = [reason.to_owned()];
-        let (_, reply) = tokio::join!(
+        let (confirmation, reply) = tokio::join!(
             finalize_remote(
                 self.opts.port,
                 self.task_id,
@@ -225,7 +226,10 @@ impl DelegatePage<'_> {
             ),
             self.capture_reply(reply_preview),
         );
-        build_human_report(&self.report_context(envelope), reason, reply)
+        confirmed_report(
+            build_human_report(&self.report_context(envelope), reason, reply).await,
+            confirmation,
+        )
     }
 
     fn observe_chat_url(
@@ -301,6 +305,29 @@ pub(super) async fn execute_delegate_internal(
 pub(super) async fn prepare_delegate(
     mut opts: DelegateOptions,
 ) -> Result<PreparedDelegate, DelegateError> {
+    if opts
+        .template
+        .is_some_and(crate::task_bus::TaskTemplate::is_read_only)
+        && !opts.acceptance_commands.is_empty()
+    {
+        return Err(DelegateError::new(
+            DelegateErrorKind::LocalError,
+            "read-only task templates cannot run acceptance commands",
+        ));
+    }
+    if opts.model_source.is_none() {
+        let source = if opts.task_reasoning.is_some() || !opts.web_model_candidates.is_empty() {
+            "cli"
+        } else {
+            opts.web_model_candidates = super::environment_web_models();
+            if opts.web_model_candidates.is_empty() {
+                "automatic"
+            } else {
+                "environment"
+            }
+        };
+        opts.model_source = Some(source.into());
+    }
     if opts.task_reasoning.is_none()
         && opts.web_model_candidates.is_empty()
         && opts
@@ -490,6 +517,12 @@ pub(super) async fn prepare_delegate(
     )
     .await
     .map_err(|err| classify_http_error(&err, "failed to submit task"))?;
+    if submitted.prompt_truncated_bytes > 0 {
+        eprintln!(
+            "gemlatch: prompt truncated by {} source bytes",
+            submitted.prompt_truncated_bytes
+        );
+    }
     if let Some(root) = &submitted.root {
         workspace_root = Some(root.clone());
     }
@@ -586,7 +619,12 @@ pub(super) async fn execute_prepared(
         selectors: &selectors,
         task_id: &task_id,
         current_url: target.url.clone(),
-        web_meta: WebSessionMeta::default(),
+        web_meta: WebSessionMeta {
+            base_head: submitted.base_head,
+            model_source: opts.model_source.clone(),
+            prompt_truncated_bytes: submitted.prompt_truncated_bytes,
+            ..Default::default()
+        },
         workspace_root: workspace_root.as_deref(),
         validated_attachments: &validated_attachments,
         redactor: &redactor,
@@ -1075,6 +1113,7 @@ async fn watchdog_loop(
     let mut saved_partial_reply: Option<String> = None;
     let mut nudge_deadline: Option<Instant> = None;
     let mut last_envelope: Option<TaskEnvelope> = None;
+    let mut round_deadline = deadline.execution;
 
     loop {
         let iter_started = Instant::now();
@@ -1099,9 +1138,51 @@ async fn watchdog_loop(
                     TaskStatus::Cancelled,
                     None,
                     Some("Cancelled by Ctrl+C".into()),
-                ));
+                ).await);
             }
-            result = async { tokio::try_join!(wait_fut, probe_fut) } => result,
+            result = tokio::time::timeout_at(round_deadline.into(),async { tokio::try_join!(wait_fut, probe_fut) }) => result,
+        };
+        let round = match round {
+            Ok(result) => result,
+            Err(_) => {
+                // A tool may have begun acceptance while the page probe was stalled.
+                let path = format!("/local/tasks/{}", page.task_id);
+                if let Ok(env) = Box::pin(get_json::<TaskEnvelope>(
+                    page.opts.port,
+                    &path,
+                    Duration::from_millis(500),
+                ))
+                .await
+                {
+                    if env.task.status.is_terminal() {
+                        return Ok(build_final_report(
+                            &page.report_context(Some(&env)),
+                            env.task.status,
+                            saved_partial_reply,
+                            None,
+                        )
+                        .await);
+                    }
+                    round_deadline = deadline.observe(
+                        Instant::now(),
+                        crate::runtime_state::unix_now(),
+                        &env.mcp_heartbeat,
+                        env.task.acceptance_timeout_sec,
+                        env.task.acceptance_commands.len(),
+                    );
+                    last_seq = env.seq;
+                    last_envelope = Some(env);
+                    if Instant::now() < round_deadline {
+                        continue;
+                    }
+                }
+                return Ok(finish_timeout(
+                    &page,
+                    last_envelope.as_ref(),
+                    available_reply(stability.last_preview(), saved_partial_reply.as_deref()),
+                )
+                .await);
+            }
         };
         let (wait_res, probe_res) = match round {
             Ok(pair) => pair,
@@ -1137,12 +1218,9 @@ async fn watchdog_loop(
             } else {
                 None
             };
-            return Ok(build_final_report(
-                &page.report_context(Some(&env)),
-                status,
-                reply,
-                None,
-            ));
+            return Ok(
+                build_final_report(&page.report_context(Some(&env)), status, reply, None).await,
+            );
         }
         let now = Instant::now();
         let effective_deadline = deadline.observe(
@@ -1153,30 +1231,14 @@ async fn watchdog_loop(
             env.task.acceptance_commands.len(),
         );
         last_envelope = Some(env);
-        if now >= effective_deadline {
-            page.refresh_chat_url(session, last_saved_url).await;
-            let reason = "Delegation exceeded its execution or bounded acceptance deadline";
-            let blockers = [reason.to_owned()];
-            let fallback =
-                available_reply(stability.last_preview(), saved_partial_reply.as_deref());
-            let (_, reply) = tokio::join!(
-                finalize_remote(
-                    page.opts.port,
-                    page.task_id,
-                    FinalizeRemoteInput {
-                        blockers: &blockers,
-                        abort_inflight: true,
-                        ..FinalizeRemoteInput::new(TaskStatus::TimedOut, reason)
-                    }
-                ),
-                page.capture_reply(fallback),
-            );
-            return Ok(build_final_report(
-                &page.report_context(last_envelope.as_ref()),
-                TaskStatus::TimedOut,
-                Some(reply),
-                Some(reason.into()),
-            ));
+        round_deadline = effective_deadline;
+        if now >= round_deadline {
+            return Ok(finish_timeout(
+                &page,
+                last_envelope.as_ref(),
+                available_reply(stability.last_preview(), saved_partial_reply.as_deref()),
+            )
+            .await);
         }
 
         let probe = match probe_res {
@@ -1203,22 +1265,38 @@ async fn watchdog_loop(
         let has_new_reply =
             probe.reply_count > baseline_replies && (read_only || probe.last_reply_len > 0);
         if !stability.observe(&probe, has_new_reply, heartbeat_active) {
-            sleep_remainder(iter_started, Duration::from_millis(500)).await;
+            sleep_remainder(
+                iter_started,
+                Duration::from_millis(500)
+                    .min(round_deadline.saturating_duration_since(iter_started)),
+            )
+            .await;
             continue;
         }
 
         if read_only {
             let nonce = envelope.and_then(|env| env.task.nonce.as_deref());
             let Some(nonce) = nonce else {
-                sleep_remainder(iter_started, Duration::from_millis(500)).await;
+                sleep_remainder(
+                    iter_started,
+                    Duration::from_millis(500)
+                        .min(round_deadline.saturating_duration_since(iter_started)),
+                )
+                .await;
                 continue;
             };
             let Observation {
                 value: (latest, reply),
                 recovered,
-            } = match observe_reply(&mut page.cdp, page.selectors).await {
-                Ok(observation) => observation,
-                Err(err) => return Err(page.cdp_monitor_error(err).await),
+            } = match tokio::time::timeout_at(
+                round_deadline.into(),
+                observe_reply(&mut page.cdp, page.selectors),
+            )
+            .await
+            {
+                Ok(Ok(observation)) => observation,
+                Ok(Err(err)) => return Err(page.cdp_monitor_error(err).await),
+                Err(_) => continue,
             };
             if recovered {
                 stability.reset_idle();
@@ -1229,7 +1307,12 @@ async fn watchdog_loop(
                 return Ok(page.finish_human(envelope, block, fallback).await);
             }
             if !stability.observe(&latest, latest.reply_count > baseline_replies, false) {
-                sleep_remainder(iter_started, Duration::from_millis(500)).await;
+                sleep_remainder(
+                    iter_started,
+                    Duration::from_millis(500)
+                        .min(round_deadline.saturating_duration_since(iter_started)),
+                )
+                .await;
                 continue;
             }
             if let Some(result) = extract_nonce_result(&reply, nonce) {
@@ -1267,10 +1350,10 @@ async fn watchdog_loop(
                 TaskStatus::CompletedUnreported,
                 "Gemini Web reply lacks a valid nonce-delimited result.",
                 Some(reply.clone()),
-            );
+            )
+            .await;
             if !checkpoint.saved_to_requested_path {
-                finalize_nonce_report(&page, &checkpoint.report).await;
-                return Ok(checkpoint.report);
+                return Ok(finalize_nonce_report(&page, checkpoint.report).await);
             }
             let (open, close) = result_delimiters(nonce);
             let nudge = format!("Please resend the same result wrapped with {open} and {close}.");
@@ -1330,11 +1413,44 @@ async fn watchdog_loop(
             page.refresh_chat_url(session, last_saved_url).await;
             return Ok(finish_with_fallback(&page, envelope, fallback).await);
         }
-        sleep_remainder(iter_started, Duration::from_millis(500)).await;
+        sleep_remainder(
+            iter_started,
+            Duration::from_millis(500).min(round_deadline.saturating_duration_since(iter_started)),
+        )
+        .await;
     }
 }
 
-fn build_nonce_report(
+async fn finish_timeout(
+    page: &DelegatePage<'_>,
+    env: Option<&TaskEnvelope>,
+    fallback: &str,
+) -> DelegateReport {
+    let reason = "Delegation exceeded its execution or bounded acceptance deadline";
+    let blockers = [reason.to_owned()];
+    let (confirmation, reply) = tokio::join!(
+        finalize_remote(
+            page.opts.port,
+            page.task_id,
+            FinalizeRemoteInput {
+                blockers: &blockers,
+                abort_inflight: true,
+                ..FinalizeRemoteInput::new(TaskStatus::TimedOut, reason)
+            }
+        ),
+        tokio::time::timeout(Duration::from_secs(1), page.capture_reply(fallback)),
+    );
+    let report = build_final_report(
+        &page.report_context(env),
+        TaskStatus::TimedOut,
+        Some(reply.unwrap_or_else(|_| fallback.into())),
+        Some(reason.into()),
+    )
+    .await;
+    confirmed_report(report, confirmation)
+}
+
+async fn build_nonce_report(
     ctx: &ReportContext<'_>,
     status: TaskStatus,
     summary: &str,
@@ -1350,10 +1466,7 @@ fn build_nonce_report(
         status,
         ReportAssemblyInput {
             summary: summary.to_owned(),
-            git_stat: ctx
-                .workspace_root
-                .map(compute_git_diff_stat)
-                .unwrap_or_default(),
+            git_stat: ctx.git_stat().await,
             risk_points,
             web_reply_excerpt: partial_reply,
             allow_compact_excerpt: true,
@@ -1375,13 +1488,40 @@ async fn finish_nonce_report(
         summary,
         partial_reply,
     )
+    .await
     .report;
-    finalize_nonce_report(page, &report).await;
+    finalize_nonce_report(page, report).await
+}
+
+fn confirmed_report(
+    mut report: DelegateReport,
+    confirmation: Result<TaskStatus, String>,
+) -> DelegateReport {
+    match confirmation {
+        Ok(status) if status == report.status => return report,
+        Ok(status) => {
+            report.status = status;
+            report.exit_code = super::exit_code_for_status(status);
+            report.exit_reason = exit_reason_for_code(report.exit_code).into();
+            report.summary = format!("Gateway confirmed task status {status:?}.");
+            report.action_required = None;
+            report.retry_after_sec = None;
+        }
+        Err(reason) => {
+            report.status = TaskStatus::Failed;
+            report.exit_code = super::EXIT_GATEWAY_UNREACHABLE;
+            report.exit_reason = "finalization_unconfirmed".into();
+            report.worker_error = Some(reason.clone());
+            report.action_required = Some(reason);
+        }
+    }
+    report.partial_output = true;
+    update_persisted_full_report(&mut report);
     report
 }
 
-async fn finalize_nonce_report(page: &DelegatePage<'_>, report: &DelegateReport) {
-    let _ = finalize_remote(
+async fn finalize_nonce_report(page: &DelegatePage<'_>, report: DelegateReport) -> DelegateReport {
+    let confirmation = finalize_remote(
         page.opts.port,
         page.task_id,
         FinalizeRemoteInput {
@@ -1391,6 +1531,7 @@ async fn finalize_nonce_report(page: &DelegatePage<'_>, report: &DelegateReport)
         },
     )
     .await;
+    confirmed_report(report, confirmation)
 }
 
 async fn sleep_remainder(started: Instant, min_interval: Duration) {
@@ -1442,12 +1583,11 @@ async fn finish_with_sentinel(
     } else {
         sentinel.status.into()
     };
-    let git_stat = git_stat.map(str::to_owned).unwrap_or_else(|| {
-        page.workspace_root
-            .map(compute_git_diff_stat)
-            .unwrap_or_default()
-    });
-    let _ = finalize_remote(
+    let git_stat = match git_stat {
+        Some(stat) => stat.into(),
+        None => page.report_context(envelope).git_stat().await,
+    };
+    let confirmation = finalize_remote(
         page.opts.port,
         page.task_id,
         FinalizeRemoteInput {
@@ -1455,11 +1595,12 @@ async fn finish_with_sentinel(
             verification: sentinel.verification.as_deref(),
             blockers: &blockers,
             questions: &sentinel.questions,
+            risk_points: &risk_points,
             ..FinalizeRemoteInput::new(status, &sentinel.summary)
         },
     )
     .await;
-    assemble_and_persist_reports(
+    let report = assemble_and_persist_reports(
         &page.report_context(envelope),
         status,
         ReportAssemblyInput {
@@ -1475,7 +1616,8 @@ async fn finish_with_sentinel(
             allow_compact_excerpt: false,
         },
     )
-    .report
+    .report;
+    confirmed_report(report, confirmation)
 }
 
 async fn finish_with_fallback(
@@ -1484,16 +1626,14 @@ async fn finish_with_fallback(
     reply_preview: &str,
 ) -> DelegateReport {
     let reply = read_last_reply(&page.cdp, page.selectors).await.ok();
-    let git_stat = page
-        .workspace_root
-        .map(compute_git_diff_stat)
-        .unwrap_or_default();
+    let git_stat = page.report_context(envelope).git_stat().await;
     if let Some(sentinel) = matching_sentinel(page, reply.as_deref()) {
         return finish_with_sentinel(page, envelope, sentinel, reply.as_deref(), Some(&git_stat))
             .await;
     }
 
-    let looks_like_question = git_stat.trim().is_empty()
+    let looks_like_question = (git_stat.trim().is_empty()
+        || git_stat.starts_with("[Git status unavailable"))
         && reply
             .as_deref()
             .is_some_and(|text| text.trim_end().ends_with(['?', '？']));
@@ -1507,18 +1647,35 @@ async fn finish_with_fallback(
     } else {
         "Gemini Web finished without calling report_task_done; see web_reply_excerpt and git_diff_stat."
     };
-    let _ = finalize_remote(
+    let reply = reply.unwrap_or_else(|| reply_preview.to_owned());
+    let questions = if looks_like_question {
+        vec![reply.clone()]
+    } else {
+        vec![]
+    };
+    let confirmation = finalize_remote(
         page.opts.port,
         page.task_id,
-        FinalizeRemoteInput::new(status, fallback_summary),
+        FinalizeRemoteInput {
+            questions: &questions,
+            ..FinalizeRemoteInput::new(status, fallback_summary)
+        },
     )
     .await;
-    build_final_report(
+    let report = assemble_and_persist_reports(
         &page.report_context(envelope),
         status,
-        Some(reply.unwrap_or_else(|| reply_preview.to_owned())),
-        None,
+        ReportAssemblyInput {
+            summary: fallback_summary.into(),
+            git_stat,
+            questions,
+            web_reply_excerpt: Some(reply),
+            allow_compact_excerpt: true,
+            ..Default::default()
+        },
     )
+    .report;
+    confirmed_report(report, confirmation)
 }
 
 #[cfg(test)]

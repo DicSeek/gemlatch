@@ -1,11 +1,10 @@
 use std::fs;
-use std::io::Write;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::clock::Utc;
 use serde::{Deserialize, Serialize};
-use tempfile::NamedTempFile;
 
 use crate::guard::truncate_utf8;
 use crate::local_http::get_json;
@@ -18,8 +17,8 @@ use super::watchdog::execute_delegate_internal;
 use super::{
     DelegateError, DelegateErrorKind, EXIT_CANCELLED, EXIT_CDP_UNAVAILABLE, EXIT_COMPLETED,
     EXIT_COMPLETED_UNREPORTED, EXIT_FAILED, EXIT_GATE_MISMATCH, EXIT_GATEWAY_UNREACHABLE,
-    EXIT_LOCAL_ERROR, EXIT_NEEDS_HUMAN, EXIT_NEEDS_INPUT, EXIT_REVIEW_REJECTED, EXIT_TIMED_OUT,
-    EXIT_WORKSPACE_CONFLICT, OutputFormat, emit_error_json, exit_reason_for_code,
+    EXIT_LOCAL_ERROR, EXIT_NEEDS_HUMAN, EXIT_NEEDS_INPUT, EXIT_RATE_LIMITED, EXIT_REVIEW_REJECTED,
+    EXIT_TIMED_OUT, EXIT_WORKSPACE_CONFLICT, OutputFormat, emit_error_json, exit_reason_for_code,
     parse_web_model_candidates,
 };
 
@@ -127,6 +126,12 @@ pub struct BatchItemCompact {
     pub report_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_sec: Option<u64>,
+    #[serde(default)]
+    pub prompt_truncated_bytes: usize,
+    #[serde(default)]
+    pub model_source: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -143,6 +148,10 @@ pub struct BatchDelegateReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_path: Option<String>,
     pub items: Vec<BatchItemCompact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_sec: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_error: Option<String>,
 }
 
 fn generate_batch_id() -> String {
@@ -159,7 +168,8 @@ fn generate_batch_id() -> String {
 
 pub fn batch_exit_code_priority(code: i32) -> u8 {
     match code {
-        EXIT_NEEDS_HUMAN => 12,
+        EXIT_NEEDS_HUMAN => 13,
+        EXIT_RATE_LIMITED => 12,
         EXIT_GATEWAY_UNREACHABLE => 11,
         EXIT_CDP_UNAVAILABLE => 10,
         EXIT_GATE_MISMATCH => 9,
@@ -187,7 +197,7 @@ pub fn aggregate_batch_exit_code(codes: &[i32]) -> i32 {
 fn is_blocking_batch_exit(code: i32) -> bool {
     matches!(
         code,
-        EXIT_NEEDS_HUMAN | EXIT_GATEWAY_UNREACHABLE | EXIT_CDP_UNAVAILABLE
+        EXIT_NEEDS_HUMAN | EXIT_GATEWAY_UNREACHABLE | EXIT_CDP_UNAVAILABLE | EXIT_RATE_LIMITED
     )
 }
 
@@ -225,176 +235,204 @@ pub fn serialize_bounded_batch_json(report: &BatchDelegateReport, max_bytes: usi
     {
         return compact;
     }
-    while trimmed.items.len() > 1 {
-        trimmed.items.pop();
+    while !trimmed.items.is_empty() {
+        trimmed.items.truncate(trimmed.items.len() / 2);
         if let Ok(compact) = serde_json::to_string(&trimmed)
             && compact.len() <= max_bytes
         {
             return compact;
         }
     }
-    trimmed.items.clear();
-    serde_json::to_string(&trimmed).unwrap_or_else(|_| "{}".into())
+    let mut minimal =
+        serde_json::json!({"exit_code":report.exit_code,"truncated":true,"total":report.total});
+    if report.report_error.is_some() {
+        minimal["report_error"] = true.into();
+    }
+    if let Some(seconds) = report.retry_after_sec {
+        minimal["retry_after_sec"] = seconds.into();
+    }
+    let compact = minimal.to_string();
+    if compact.len() <= max_bytes {
+        return compact;
+    }
+    let fallback = format!("{{\"exit_code\":{},\"truncated\":true}}", report.exit_code);
+    if fallback.len() <= max_bytes {
+        fallback
+    } else if max_bytes >= 2 {
+        "{}".into()
+    } else {
+        String::new()
+    }
 }
 
 fn write_batch_report(
     report: &mut BatchDelegateReport,
-    workspace_root: Option<&Path>,
+    root: Option<&Path>,
     override_path: Option<&Path>,
-) -> Option<String> {
-    let raw_target = match override_path {
-        Some(p) if p.is_absolute() => p.to_path_buf(),
-        Some(p) => workspace_root.unwrap_or(Path::new(".")).join(p),
-        None => workspace_root
-            .unwrap_or(Path::new("."))
-            .join(".mcp-trash")
-            .join("reports")
-            .join(format!("{}.json", report.batch_id)),
+) {
+    let root = root.unwrap_or(Path::new("."));
+    let default = root
+        .join(".mcp-trash")
+        .join("reports")
+        .join(format!("{}.json", report.batch_id));
+    let requested = override_path
+        .map(|p| root.join(p))
+        .unwrap_or_else(|| default.clone());
+    let save = |report: &BatchDelegateReport, target: &Path| -> io::Result<String> {
+        let parent = target
+            .parent()
+            .ok_or_else(|| io::Error::other("missing report parent"))?;
+        fs::create_dir_all(parent)?;
+        let path = parent.canonicalize()?.join(
+            target
+                .file_name()
+                .ok_or_else(|| io::Error::other("missing report name"))?,
+        );
+        let display = strip_verbatim_prefix(&path).display().to_string();
+        let mut saved = report.clone();
+        saved.report_path = Some(display.clone());
+        crate::runtime_state::write_atomic(
+            &path,
+            &crate::budgets::encode_json(&saved, crate::budgets::REPORT_BYTES)?,
+        )?;
+        Ok(display)
     };
-    let parent = raw_target.parent()?;
-    if fs::create_dir_all(parent).is_err() {
-        return None;
+    match save(report, &requested) {
+        Ok(path) => report.report_path = Some(path),
+        Err(error) => {
+            report.report_error = Some(format!(
+                "failed to save batch report at {}: {error}",
+                requested.display()
+            ));
+            if requested != default {
+                match save(report, &default) {
+                    Ok(path) => report.report_path = Some(path),
+                    Err(error) => report
+                        .report_error
+                        .as_mut()
+                        .unwrap()
+                        .push_str(&format!("; fallback failed: {error}")),
+                }
+            }
+            eprintln!(
+                "gemlatch delegate-batch: {}",
+                report.report_error.as_deref().unwrap()
+            );
+        }
     }
-    let abs_target = fs::canonicalize(parent)
-        .ok()
-        .and_then(|p| raw_target.file_name().map(|name| p.join(name)))
-        .unwrap_or_else(|| raw_target.clone());
-    let display_path = strip_verbatim_prefix(&abs_target).display().to_string();
-    report.report_path = Some(display_path.clone());
-    let Ok(bytes) = serde_json::to_vec_pretty(report) else {
-        return None;
-    };
-    let Ok(mut temp) = NamedTempFile::new_in(parent) else {
-        return None;
-    };
-    if temp.write_all(&bytes).is_err() || temp.as_file().sync_all().is_err() {
-        return None;
-    }
-    if temp.persist(&abs_target).is_err() {
-        return None;
-    }
-    Some(display_path)
 }
+
+fn batch_error(cli: &BatchCliOptions, error: DelegateError) -> i32 {
+    eprintln!("gemlatch delegate-batch: {}", error.message);
+    if cli.format == OutputFormat::Json {
+        let detail = emit_error_json(&error);
+        if detail.len() < cli.max_stdout_bytes {
+            println!("{detail}");
+        } else if cli.max_stdout_bytes >= 40 {
+            println!("{{\"exit_code\":1,\"error\":\"local_error\"}}");
+        }
+    }
+    EXIT_LOCAL_ERROR
+}
+
+fn read_input(path: &Path, limit: usize) -> io::Result<String> {
+    String::from_utf8(crate::budgets::read_file(path, limit)?)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
 pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
     let started = Instant::now();
-    let raw = match fs::read_to_string(&cli.batch_file) {
+    const BATCH_BYTES: usize = 16 * 1024 * 1024;
+    let invalid = |message: String| {
+        batch_error(
+            &cli,
+            DelegateError::new(DelegateErrorKind::LocalError, message),
+        )
+    };
+    if cli.max_stdout_bytes < 40 {
+        return invalid("--max-stdout-bytes must be at least 40 including the newline".into());
+    }
+    let raw = match read_input(&cli.batch_file, BATCH_BYTES) {
         Ok(s) => s,
         Err(err) => {
-            let de = DelegateError::new(
-                DelegateErrorKind::LocalError,
-                format!(
-                    "failed to read batch file {}: {err}",
-                    cli.batch_file.display()
-                ),
-            );
-            eprintln!("gemlatch delegate-batch: {}", de.message);
-            if cli.format == OutputFormat::Json {
-                println!("{}", emit_error_json(&de));
-            }
-            return EXIT_LOCAL_ERROR;
+            return invalid(format!(
+                "failed to read batch file {}: {err}",
+                cli.batch_file.display()
+            ));
         }
     };
-    let manifest: BatchManifest = match serde_json::from_str(&raw) {
+    let mut manifest: BatchManifest = match serde_json::from_str(&raw) {
         Ok(m) => m,
-        Err(err) => {
-            let de = DelegateError::new(
-                DelegateErrorKind::LocalError,
-                format!("invalid batch manifest JSON: {err}"),
-            );
-            eprintln!("gemlatch delegate-batch: {}", de.message);
-            if cli.format == OutputFormat::Json {
-                println!("{}", emit_error_json(&de));
-            }
-            return EXIT_LOCAL_ERROR;
-        }
+        Err(err) => return invalid(format!("invalid batch manifest JSON: {err}")),
     };
+    let mut input_bytes = raw.len();
+    drop(raw);
     if manifest.tasks.is_empty() {
-        let de = DelegateError::new(
-            DelegateErrorKind::LocalError,
-            "batch manifest must contain at least one task",
-        );
-        eprintln!("gemlatch delegate-batch: {}", de.message);
-        if cli.format == OutputFormat::Json {
-            println!("{}", emit_error_json(&de));
-        }
-        return EXIT_LOCAL_ERROR;
+        return invalid("batch manifest must contain at least one task".into());
     }
-
+    if manifest.defaults.task_reasoning.is_some() && manifest.defaults.web_model.is_some() {
+        return invalid("defaults: web_model and task_reasoning are mutually exclusive".into());
+    }
     let manifest_dir = cli
         .batch_file
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+        .unwrap_or(Path::new("."));
     let mut resolved_prompts = Vec::with_capacity(manifest.tasks.len());
-    for (idx, item) in manifest.tasks.iter().enumerate() {
-        let item_label = item
+    for (idx, item) in manifest.tasks.iter_mut().enumerate() {
+        let label = item
             .id
             .clone()
             .unwrap_or_else(|| format!("item_{}", idx + 1));
         if let Some(mode) = item.mode.as_deref()
             && !matches!(mode, "new" | "continue")
         {
-            let de = DelegateError::new(
-                DelegateErrorKind::LocalError,
-                format!("task '{item_label}' has unsupported mode '{mode}'"),
-            );
-            eprintln!("gemlatch delegate-batch: {}", de.message);
-            if cli.format == OutputFormat::Json {
-                println!("{}", emit_error_json(&de));
-            }
-            return EXIT_LOCAL_ERROR;
+            return invalid(format!("task '{label}' has unsupported mode '{mode}'"));
         }
-        let prompt = match (&item.prompt, &item.task_file) {
-            (Some(p), None) if !p.trim().is_empty() => p.clone(),
+        if item.template.is_some_and(TaskTemplate::is_read_only) && !item.acceptance.is_empty() {
+            return invalid(format!(
+                "task '{label}': read-only task templates cannot run acceptance commands"
+            ));
+        }
+        if item.task_reasoning.is_some() && item.web_model.is_some() {
+            return invalid(format!(
+                "task '{label}': web_model and task_reasoning are mutually exclusive"
+            ));
+        }
+        let prompt = match (item.prompt.take(), &item.task_file) {
+            (Some(text), None) if !text.trim().is_empty() => text,
             (None, Some(tf)) => {
-                let path = if tf.is_absolute() {
-                    tf.clone()
-                } else {
-                    manifest_dir.join(tf)
-                };
-                match fs::read_to_string(&path) {
-                    Ok(content) if !content.trim().is_empty() => content,
+                let path = manifest_dir.join(tf);
+                let text = match read_input(
+                    &path,
+                    crate::budgets::TASK_INPUT_BYTES.min(BATCH_BYTES.saturating_sub(input_bytes)),
+                ) {
+                    Ok(text) if !text.trim().is_empty() => text,
                     Ok(_) => {
-                        let de = DelegateError::new(
-                            DelegateErrorKind::LocalError,
-                            format!("task '{item_label}' task_file {} is empty", path.display()),
-                        );
-                        eprintln!("gemlatch delegate-batch: {}", de.message);
-                        if cli.format == OutputFormat::Json {
-                            println!("{}", emit_error_json(&de));
-                        }
-                        return EXIT_LOCAL_ERROR;
+                        return invalid(format!(
+                            "task '{label}' task_file {} is empty",
+                            path.display()
+                        ));
                     }
                     Err(err) => {
-                        let de = DelegateError::new(
-                            DelegateErrorKind::LocalError,
-                            format!(
-                                "task '{item_label}' cannot read task_file {}: {err}",
-                                path.display()
-                            ),
-                        );
-                        eprintln!("gemlatch delegate-batch: {}", de.message);
-                        if cli.format == OutputFormat::Json {
-                            println!("{}", emit_error_json(&de));
-                        }
-                        return EXIT_LOCAL_ERROR;
+                        return invalid(format!(
+                            "task '{label}' cannot read task_file {}: {err}",
+                            path.display()
+                        ));
                     }
-                }
+                };
+                input_bytes += text.len();
+                text
             }
             _ => {
-                let de = DelegateError::new(
-                    DelegateErrorKind::LocalError,
-                    format!(
-                        "task '{item_label}' must specify either non-empty prompt or task_file"
-                    ),
-                );
-                eprintln!("gemlatch delegate-batch: {}", de.message);
-                if cli.format == OutputFormat::Json {
-                    println!("{}", emit_error_json(&de));
-                }
-                return EXIT_LOCAL_ERROR;
+                return invalid(format!(
+                    "task '{label}' must specify either non-empty prompt or task_file"
+                ));
             }
         };
+        if prompt.len() > crate::budgets::TASK_INPUT_BYTES {
+            return invalid(format!("task '{label}' exceeds 1 MiB"));
+        }
         resolved_prompts.push(prompt);
     }
     let batch_id = manifest
@@ -411,17 +449,16 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
         .map(PathBuf::from);
     let report_workspace_root = manifest.defaults.workspace.clone().or(health_root);
 
-    let default_models = if !cli.web_model_candidates.is_empty() {
-        cli.web_model_candidates.clone()
-    } else if let Some(m) = manifest.defaults.web_model.clone() {
-        parse_web_model_candidates(&m.into_vec())
-    } else {
-        Vec::new()
-    };
+    let default_models = manifest
+        .defaults
+        .web_model
+        .map(|m| parse_web_model_candidates(&m.into_vec()))
+        .unwrap_or_default();
+    let environment_models = super::environment_web_models();
+    let environment_ui_mode = std::env::var("GEMLATCH_UI_MODE").ok();
     let default_review_models = manifest
         .defaults
         .review_model
-        .clone()
         .map(|m| parse_web_model_candidates(&m.into_vec()))
         .unwrap_or_default();
 
@@ -445,26 +482,39 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                 duration_ms: 0,
                 report_path: None,
                 summary: Some(reason.clone()),
+                retry_after_sec: None,
+                prompt_truncated_bytes: 0,
+                model_source: String::new(),
             });
             continue;
         }
 
-        let item_reasoning = item.task_reasoning.or_else(|| {
-            if item.web_model.is_none() {
-                cli.task_reasoning.or(manifest.defaults.task_reasoning)
+        let explicit_models = item
+            .web_model
+            .map(|m| parse_web_model_candidates(&m.into_vec()))
+            .unwrap_or_default();
+        let (item_reasoning, item_models, model_source) =
+            if item.task_reasoning.is_some() || !explicit_models.is_empty() {
+                (item.task_reasoning, explicit_models, "item")
+            } else if cli.task_reasoning.is_some() || !cli.web_model_candidates.is_empty() {
+                (cli.task_reasoning, cli.web_model_candidates.clone(), "cli")
+            } else if manifest.defaults.task_reasoning.is_some() || !default_models.is_empty() {
+                (
+                    manifest.defaults.task_reasoning,
+                    default_models.clone(),
+                    "defaults",
+                )
+            } else if !environment_models.is_empty() {
+                (None, environment_models.clone(), "environment")
             } else {
-                None
-            }
-        });
-        let item_models = if let Some(reasoning) = item_reasoning {
-            vec![reasoning.web_model().to_owned()]
-        } else {
-            item.web_model
-                .clone()
-                .map(|m| parse_web_model_candidates(&m.into_vec()))
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| default_models.clone())
-        };
+                (None, Vec::new(), "automatic")
+            };
+        let prompt_truncated_bytes = crate::task_bus::prompt_omitted_bytes(&prompt);
+        if prompt_truncated_bytes > 0 {
+            eprintln!(
+                "task '{item_id}': prompt truncated by {prompt_truncated_bytes} source bytes"
+            );
+        }
         let continue_chat = item.mode.as_deref() == Some("continue");
         let attachments: Vec<String> = item
             .attach
@@ -508,13 +558,18 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                 .mention
                 .clone()
                 .or_else(|| manifest.defaults.mention.clone()),
-            ui_mode: if item_reasoning.is_some() {
-                Some("task".to_owned())
-            } else {
-                item.ui_mode
-                    .or_else(|| cli.ui_mode.clone())
-                    .or_else(|| manifest.defaults.ui_mode.clone())
-            },
+            ui_mode: [
+                item.ui_mode.as_deref(),
+                cli.ui_mode.as_deref(),
+                manifest.defaults.ui_mode.as_deref(),
+                environment_ui_mode.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|mode| !mode.is_empty())
+            .map(str::to_owned),
+            model_source: Some(model_source.into()),
             task_reasoning: item_reasoning,
             web_model_candidates: item_models,
             continue_chat,
@@ -578,6 +633,9 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                     exit_reason: reason,
                     duration_ms: rep.duration_ms,
                     report_path: rep.report_path,
+                    retry_after_sec: rep.retry_after_sec,
+                    prompt_truncated_bytes,
+                    model_source: model_source.into(),
                     summary: Some(truncate_utf8(&rep.summary, 200, "…")),
                 });
             }
@@ -602,6 +660,9 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                     exit_reason: reason,
                     duration_ms: item_started.elapsed().as_millis() as u64,
                     report_path: None,
+                    retry_after_sec: err.retry_after_sec,
+                    prompt_truncated_bytes,
+                    model_source: model_source.into(),
                     summary: Some(truncate_utf8(&err.message, 200, "…")),
                 });
             }
@@ -636,7 +697,12 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
         skipped,
         duration_ms: started.elapsed().as_millis() as u64,
         report_path: None,
+        retry_after_sec: items_out
+            .iter()
+            .filter_map(|item| item.retry_after_sec)
+            .max(),
         items: items_out,
+        report_error: None,
     };
     write_batch_report(
         &mut report,
@@ -648,7 +714,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
         OutputFormat::Json => {
             println!(
                 "{}",
-                serialize_bounded_batch_json(&report, cli.max_stdout_bytes)
+                serialize_bounded_batch_json(&report, cli.max_stdout_bytes - 1)
             );
         }
         OutputFormat::Markdown => {
@@ -674,7 +740,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
             }
             println!(
                 "{}",
-                truncate_utf8(&out, cli.max_stdout_bytes, "\n[truncated]")
+                truncate_utf8(&out, cli.max_stdout_bytes - 1, "\n[truncated]")
             );
         }
     }

@@ -216,7 +216,12 @@ async fn main() {
                     let err = DelegateError::new(DelegateErrorKind::LocalError, error.to_string());
                     eprintln!("gemlatch delegate: {}", err.message);
                     if format == OutputFormat::Json {
-                        println!("{}", emit_error_json(&err));
+                        let detail = emit_error_json(&err);
+                        if detail.len() < args.max_stdout_bytes {
+                            println!("{detail}");
+                        } else if args.max_stdout_bytes >= 40 {
+                            println!("{{\"exit_code\":1,\"truncated\":true}}");
+                        }
                     }
                     std::process::exit(1);
                 }
@@ -229,18 +234,7 @@ async fn main() {
                 .or_else(|| std::env::var("GEMLATCH_UI_MODE").ok())
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty());
-            let web_model_candidates = if !args.web_models.is_empty() {
-                parse_web_model_candidates(&args.web_models)
-            } else if let Ok(env_val) = std::env::var("GEMLATCH_WEB_MODEL") {
-                parse_web_model_candidates(&[env_val])
-            } else {
-                Vec::new()
-            };
-            let web_model_candidates = args
-                .task_reasoning
-                .filter(|reasoning| *reasoning != gemlatch::delegate::TaskReasoning::Auto)
-                .map(|reasoning| vec![reasoning.web_model().to_owned()])
-                .unwrap_or(web_model_candidates);
+            let web_model_candidates = parse_web_model_candidates(&args.web_models);
             let ui_mode = if args.task_reasoning.is_some() {
                 Some("task".to_owned())
             } else {
@@ -287,6 +281,7 @@ async fn main() {
                 cdp_port: args.cdp_port,
                 mention,
                 ui_mode,
+                model_source: None,
                 task_reasoning: args.task_reasoning,
                 web_model_candidates,
                 continue_chat: args.continue_chat,
@@ -324,34 +319,13 @@ async fn main() {
             let mention = args
                 .mention
                 .or_else(|| std::env::var("GEMLATCH_MENTION").ok());
-            let ui_mode = args
-                .ui_mode
-                .or_else(|| std::env::var("GEMLATCH_UI_MODE").ok())
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty());
-            let web_model_candidates = if !args.web_models.is_empty() {
-                parse_web_model_candidates(&args.web_models)
-            } else if let Ok(env_val) = std::env::var("GEMLATCH_WEB_MODEL") {
-                parse_web_model_candidates(&[env_val])
-            } else {
-                Vec::new()
-            };
-            let web_model_candidates = args
-                .task_reasoning
-                .filter(|reasoning| *reasoning != gemlatch::delegate::TaskReasoning::Auto)
-                .map(|reasoning| vec![reasoning.web_model().to_owned()])
-                .unwrap_or(web_model_candidates);
-            let ui_mode = if args.task_reasoning.is_some() {
-                Some("task".to_owned())
-            } else {
-                ui_mode
-            };
+            let web_model_candidates = parse_web_model_candidates(&args.web_models);
             let code = Box::pin(run_delegate_batch(BatchCliOptions {
                 batch_file: args.batch_file,
                 port: args.port,
                 cdp_port: args.cdp_port,
                 mention,
-                ui_mode,
+                ui_mode: args.ui_mode,
                 task_reasoning: args.task_reasoning,
                 web_model_candidates,
                 stop_on_error: args.stop_on_error,

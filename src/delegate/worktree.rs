@@ -88,9 +88,11 @@ pub async fn prepare(root: &Path, id: &str, request: &ManagedTaskRequest) -> io:
     if fs::symlink_metadata(&worktree_path).is_ok() {
         return Err(io::Error::other("isolation worktree path already exists"));
     }
-    let cargo_target_dir = request.share_cargo_target.then(|| {
+    let cargo_target_dir = Some(if request.share_cargo_target {
         let configured = env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
         repo_root.join(configured.unwrap_or_else(|| PathBuf::from("target")))
+    } else {
+        parent.join(format!("{id}-target"))
     });
     lease.active_root = worktree_path.join(scope);
     lease.isolation = Some(Isolation {
@@ -100,6 +102,7 @@ pub async fn prepare(root: &Path, id: &str, request: &ManagedTaskRequest) -> io:
         base,
         export_patch_only: request.export_patch_only,
         cargo_target_dir,
+        private_cargo_target: !request.share_cargo_target,
     });
     Ok(lease)
 }
@@ -164,12 +167,27 @@ pub async fn create(lease: &Lease, runtime: &RuntimeState) -> io::Result<()> {
         16 * 1024,
     )
     .await?;
+    Ok(())
+}
+
+pub fn validate_checkout(lease: &Lease) -> io::Result<()> {
+    let Some(isolation) = &lease.isolation else {
+        return Ok(());
+    };
     if !lease.active_root.is_dir()
         || !fs::canonicalize(&lease.active_root)?.starts_with(&isolation.worktree_path)
     {
         return Err(io::Error::other(
             "workspace subdirectory is absent from the isolation base",
         ));
+    }
+    if isolation.private_cargo_target {
+        let target = isolation
+            .cargo_target_dir
+            .as_deref()
+            .expect("private Cargo target");
+        fs::create_dir(target)?;
+        fs::write(target.join(".gemlatch-owner"), &lease.task_id)?;
     }
     Ok(())
 }
@@ -186,7 +204,7 @@ struct Preservation {
     cleanup_allowed: bool,
 }
 
-const FULL_SCOPE: &[&str] = &[
+pub(super) const FULL_SCOPE: &[&str] = &[
     "--",
     ".",
     ":(exclude,glob)**/.mcp-trash/**",
@@ -656,7 +674,6 @@ pub async fn remove(lease: &Lease, runtime: &RuntimeState) -> io::Result<()> {
         if fs::canonicalize(&isolation.worktree_path)? != isolation.worktree_path {
             return Err(io::Error::other("refusing to remove a relocated worktree"));
         }
-        verify_cleanup(lease, runtime).await?;
         let mut last = None;
         for delay in [0, 100, 300, 800] {
             tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -685,6 +702,63 @@ pub async fn remove(lease: &Lease, runtime: &RuntimeState) -> io::Result<()> {
         isolation_git(&isolation.repo_root, runtime).args(["worktree", "prune"]),
         "prune isolation worktree registration",
         16 * 1024,
+    )
+    .await?;
+    if isolation.private_cargo_target
+        && let Some(target) = &isolation.cargo_target_dir
+    {
+        let expected = isolation
+            .worktree_path
+            .with_file_name(format!("{}-target", lease.task_id));
+        if target == &expected
+            && fs::canonicalize(target).as_ref().ok() == Some(target)
+            && fs::read_to_string(target.join(".gemlatch-owner"))
+                .is_ok_and(|owner| owner == lease.task_id)
+            && let Err(error) = fs::remove_dir_all(target)
+        {
+            eprintln!(
+                "could not clean private Cargo target {}: {error}",
+                target.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Only called after a successful `worktree add -b` and failed task insertion.
+pub async fn discard_unsubmitted_branch(lease: &Lease, runtime: &RuntimeState) -> io::Result<()> {
+    let Some(isolation) = &lease.isolation else {
+        return Ok(());
+    };
+    let reference = format!("refs/heads/{}", isolation.branch);
+    let branches = checked(
+        isolation_git(&isolation.repo_root, runtime).args([
+            "worktree",
+            "list",
+            "--porcelain",
+            "-z",
+        ]),
+        "check worktree branch ownership",
+        1024 * 1024,
+    )
+    .await?;
+    if branches
+        .split('\0')
+        .any(|line| line.strip_prefix("branch ") == Some(&reference))
+    {
+        return Err(io::Error::other(
+            "branch is checked out in another worktree",
+        ));
+    }
+    checked(
+        isolation_git(&isolation.repo_root, runtime).args([
+            "update-ref",
+            "-d",
+            &reference,
+            &isolation.base,
+        ]),
+        "remove unsubmitted branch at its original base",
+        4096,
     )
     .await?;
     Ok(())
