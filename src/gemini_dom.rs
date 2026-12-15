@@ -18,7 +18,9 @@ pub enum DomError {
     Selectors(String),
     #[error("Gemini Web input box not found or not ready")]
     InputNotFound,
-    #[error("failed to submit prompt in Gemini Web")]
+    #[error("Gemini Web could not confirm selection of @{0}")]
+    MentionNotSelected(String),
+    #[error("Gemini Web submission is unconfirmed. Check the conversation before retrying.")]
     SendFailed,
     #[error("Gemini Web is showing an Allow/Deny approval card.")]
     ApprovalRequired {
@@ -418,7 +420,7 @@ pub async fn send_prompt(
     mention: Option<&str>,
     text: &str,
 ) -> Result<(), DomError> {
-    send_prompt_with_attempts(cdp, selectors, mention, text, 2).await
+    submit_once(cdp, selectors, mention, text).await
 }
 
 pub(crate) async fn send_follow_up(
@@ -426,15 +428,14 @@ pub(crate) async fn send_follow_up(
     selectors: &DomSelectors,
     text: &str,
 ) -> Result<(), DomError> {
-    send_prompt_with_attempts(cdp, selectors, None, text, 1).await
+    submit_once(cdp, selectors, None, text).await
 }
 
-async fn send_prompt_with_attempts(
+async fn submit_once(
     cdp: &CdpClient,
     selectors: &DomSelectors,
     mention: Option<&str>,
     text: &str,
-    attempts: usize,
 ) -> Result<(), DomError> {
     probe_unblocked_page(cdp, selectors).await?;
     cdp.bring_to_front().await?;
@@ -442,12 +443,15 @@ async fn send_prompt_with_attempts(
 
     if let Some(app_name) = mention.filter(|m| !m.trim().is_empty()) {
         let app_name = app_name.trim().trim_start_matches('@');
+        if app_name.is_empty() {
+            return Err(DomError::MentionNotSelected(app_name.into()));
+        }
         cdp.insert_text("@").await?;
         tokio::time::sleep(Duration::from_millis(120)).await;
         cdp.insert_text(app_name).await?;
 
         let mut clicked = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline {
             if click_mention_option(cdp, selectors, app_name).await? {
                 clicked = true;
@@ -456,8 +460,15 @@ async fn send_prompt_with_attempts(
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
         if !clicked {
-            // Never press Enter here: submitting an incomplete @mention sends a stray chat turn.
             cdp.press_key("Escape", "Escape", 27).await?;
+            return Err(DomError::MentionNotSelected(app_name.into()));
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !mention_selected(cdp, selectors, app_name).await? {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(DomError::MentionNotSelected(app_name.into()));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
         cdp.insert_text(" ").await?;
@@ -475,26 +486,20 @@ async fn send_prompt_with_attempts(
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    for attempt in 0..attempts {
-        probe_unblocked_page(cdp, selectors).await?;
-        let clicked = click_send_button(cdp, selectors).await?;
-        if !clicked {
-            cdp.press_key("Enter", "Enter", 13).await?;
-        }
-        // Poll up to 3s for either Quill clearing the input or Stop button appearing.
-        let confirm_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while tokio::time::Instant::now() < confirm_deadline {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            // A lost observation leaves the first submit ambiguous. Propagate it
-            // before the normal no-acknowledgement retry can submit again.
-            if probe_unblocked_page(cdp, selectors).await?.generating
-                || input_is_empty(cdp, selectors).await?
-            {
-                return Ok(());
-            }
-        }
-        if attempt + 1 < attempts {
-            focus_input(cdp, selectors).await?;
+    let before = probe_unblocked_page(cdp, selectors).await?;
+    if !click_send_button(cdp, selectors).await? {
+        cdp.press_key("Enter", "Enter", 13).await?;
+    }
+    // A slow acknowledgement cannot distinguish a lost submission from a delivered turn.
+    let confirm_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < confirm_deadline {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let after = probe_unblocked_page(cdp, selectors).await?;
+        if after.generating
+            || after.reply_count > before.reply_count
+            || input_is_empty(cdp, selectors).await?
+        {
+            return Ok(());
         }
     }
     Err(DomError::SendFailed)
@@ -535,11 +540,37 @@ async fn click_mention_option(
             const target = {target_json};
             for (const q of {sel_json}) {{
                 const items = Array.from(document.querySelectorAll(q)).filter(isVis);
-                const match = items.find(el => (el.innerText || '').toLowerCase().includes(target));
+                const match = items.find(el => !el.disabled && el.getAttribute('aria-disabled') !== 'true' &&
+                    [el.innerText,el.getAttribute('aria-label')].some(text => (text || '').split(/\r?\n/).some(line => line.trim().replace(/^@/, '').toLowerCase() === target)));
                 if (match) {{ match.click(); return true; }}
             }}
             return false;
         }})()"#
+    );
+    Ok(cdp.eval_json(&script).await?.as_bool().unwrap_or(false))
+}
+
+async fn mention_selected(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    app_name: &str,
+) -> Result<bool, DomError> {
+    let inputs = serde_json::json!(selectors.input);
+    let target = serde_json::json!(app_name.to_lowercase());
+    let script = format!(
+        r#"(() => {{
+        {VISIBILITY_HELPER}
+        const target={target};
+        for(const selector of {inputs}) {{
+            for(const input of document.querySelectorAll(selector)) {{
+                if(!isVis(input)) continue;
+                const editor=input.closest('rich-textarea, [role="group"], form') || input.parentElement || input;
+                const chips=editor.querySelectorAll('[contenteditable="false"], [data-mention], [class*="mention"], [class*="chip"], [aria-selected="true"]');
+                if(Array.from(chips).some(chip => isVis(chip) && [chip.innerText,chip.getAttribute('aria-label'),chip.getAttribute('data-mention')].some(text=>(text || '').trim().replace(/^@/,'').toLowerCase()===target))) return true;
+            }}
+        }}
+        return false;
+    }})()"#
     );
     Ok(cdp.eval_json(&script).await?.as_bool().unwrap_or(false))
 }

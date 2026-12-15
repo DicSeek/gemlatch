@@ -35,8 +35,8 @@ flowchart TD
 | `rollback_last` | `destructiveHint: true` | Atomically restores modified files' contents and permissions and deletes files created by the latest or specified `snapshot_id` from `.mcp-trash/` (supports cross-directory rollback in unrestricted mode with protected-path checks). |
 | `shell_exec` | `destructiveHint: true` | **Opt-in (`--enable-shell-exec`).** Unrestricted PowerShell (default) or CMD; `subpath`, `60s` default / `300s` max timeout, UTF-8, process-tree kill, head/tail capture, JSON output; logged locally, no OS sandbox/rollback. |
 | `read_image` | `readOnlyHint: true` | **Opt-in (`--enable-read-image`).** Reads PNG/JPEG/WebP/GIF inside `--root` or `extra_read_roots` (`@alias/rel/path`) with TOCTOU-safe bounded streaming (default `2 MiB`, cap `8 MiB`, bypasses `96 KiB` text cap), pure-Rust magic-byte & dimension parsing (rejects SVG/HTML/HEIC/BMP/text), sensitive-filename blocklist, returning `[text metadata, ImageContent]`. Note: Gemini Web currently strips MCP `ImageContent`; use `delegate --attach` for Gemini Web vision. |
-| `get_pending_task` | `readOnlyHint: true` | **Opt-in (`--enable-delegate`).** Fetches active pending delegated task payload & constraints from local task bus (zero approval cards). |
-| `report_task_done` | `idempotentHint: true` | **Opt-in (`--enable-delegate`).** Submits structured summary, changed files, verification, blockers/questions, waking `gemlatch delegate` immediately. |
+| `get_pending_task` | `readOnlyHint: false` | **Opt-in (`--enable-delegate`).** First delivery claims a task after the required payload fits the response budget. Repeat calls read the active task. Use `GET /local/tasks/{id}` for observation. |
+| `report_task_done` | `idempotentHint: true` | **Opt-in (`--enable-delegate`).** Submits summary, files, verification, risks, blockers and questions. Acceptance runs once per task and `acceptance_attempt` (default `1`). After a fix, pass `next_acceptance_attempt` as the next `acceptance_attempt`. |
 
 ## Configuration & Tool Specs (`allowlist.toml`)
 
@@ -73,7 +73,7 @@ GemLatch is **not** a private-API wrapper (`batchexecute`), cookie/token harvest
 |---|---|
 | **Protocol Layer** | **Core MCP Gateway**: 100% official Streamable HTTP MCP (`rmcp` + native `readOnlyHint`/`destructiveHint` + Allow/Deny cards). **Optional `delegate` layer**: loopback-only Chrome CDP (`127.0.0.1`/`localhost`) for prompt input/polling — all tool calls still run over official MCP. |
 | **Credentials & Concurrency** | **Zero credential touch** (never reads cookies/tokens/passwords); single personal signed-in Chrome profile; local task bus enforces one active task at a time (`409 Conflict` on overlap). |
-| **Human-in-the-Loop Red Lines** | GemLatch uses the signed-in browser and leaves sign-in, CAPTCHA, and Allow/Deny actions to the user. Sign-in or CAPTCHA blocks and approval timeouts return code `4` (`needs_human`). Model rate limits return code `15` (`rate_limited`). |
+| **Human-in-the-Loop Red Lines** | GemLatch uses the signed-in browser and leaves sign-in, CAPTCHA, and Allow/Deny actions to the user. A sign-in block, CAPTCHA, or visible confirmation card immediately returns code `4` (`needs_human`). `--approval-timeout-sec` is accepted for compatibility. Model rate limits return code `15` (`rate_limited`). |
 | **Data Path** | Pure local binary, zero third-party relay or telemetry; direct traffic over your own HTTPS tunnel. |
 
 1. **Mode Boundary & ToS Note**: Mode 1 (Local Coding Agent) uses **zero CDP / zero browser automation** and follows [Google's Custom Connected Apps docs](https://support.google.com/gemini/answer/17209137). Mode 2 adds local real-browser input assistance on top of official MCP; platform policies remain governed by Google's Terms of Service — use strictly with your own personal account for normal development.
@@ -81,6 +81,13 @@ GemLatch is **not** a private-API wrapper (`batchexecute`), cookie/token harvest
 3. **Local Control Plane Isolation**: refuses non-loopback `--host`; `/health`, `POST /abort`, and `/local/*` verify `ConnectInfo` loopback IP and local `Host`, returning `403` on any `CF-Connecting-IP`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Real-IP`, `True-Client-IP`, `Via`, `Forwarded`, or `Origin` header. If using a header-stripping reverse proxy, expose only `/mcp/*`.
 4. **Trust Boundary & Control-File Protection**: `read_only = true` in `allowlist.toml` is an operator flag, not an OS container (`cargo check` can run `build.rs` — only point `--root` at trusted repos). Startup rejects `--allowlist` inside `--root` (`scripts/start.ps1` copies it to `$env:TEMP\gemlatch-allowlist.toml` when targeting the repo itself); `allowlist.toml` and `secret.key` stay hard-blocked even under `--unrestricted-fs`.
 5. **Sentinel Hardening**: `delegate` defaults to trusting only `report_task_done` MCP receipts (`GEMLATCH_DONE:` text lines are ignored unless `--allow-text-sentinel` is explicitly passed with matching `task_id` and no `--acceptance` commands configured).
+
+## Task, report and recovery contracts
+
+- A patch publishes its snapshot after writing all targets and the ledger. An interrupted patch takes priority in `rollback_last`. Check `snapshot_recovery.pending` in `/health` and the journal if a conflict is reported. A `compensated` or `blocked` receipt reports an error. Only `restored` confirms that a requested snapshot was restored.
+- The gateway accepts task records up to 1 MiB and encoded command lists up to 128 KiB. Prompts carry `prompt_truncated_bytes` above the 64 KiB storage budget. `recon` and `review` accept descriptive criteria only. An interrupted `acceptance_pending` round requires inspection of the command effects before cancelling and resubmitting.
+- Older managed tasks move to `tasks.archive/` beside the task store and remain queryable by task ID. Ordinary task history rotates after 20 terminal records. The compact managed report is capped at 1 MiB. `report_path` identifies the full report. `worker_error`, `report_copy_error` and isolation `preservation_error` describe execution and delivery separately. `delivery_incomplete` returns code `1` when an otherwise successful task needs recovery.
+- Isolated Cargo builds use a private directory outside the checkout. GemLatch cleans it after worktree removal. `--share-cargo-target` explicitly selects the original build directory. The full recovery tree still includes ignored user files.
 
 ## v0.6.0 tool contracts
 

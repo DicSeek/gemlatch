@@ -46,6 +46,8 @@ pub struct Isolation {
     pub base: String,
     pub export_patch_only: bool,
     pub cargo_target_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub private_cargo_target: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -95,7 +97,7 @@ pub struct IsolationResult {
 }
 
 /// Separate versioned record keeps historical leases readable.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkerHealth {
     pub task_id: String,
@@ -159,7 +161,8 @@ impl RuntimeState {
             for entry in fs::read_dir(directory)? {
                 let entry = entry?;
                 count += 1;
-                let metadata = fs::symlink_metadata(entry.path())?;
+                // On Windows directory enumeration already supplies the file size and kind.
+                let metadata = entry.metadata()?;
                 if metadata.is_dir() && !metadata.file_type().is_symlink() {
                     directories.push(entry.path());
                 } else if metadata.is_file() {
@@ -267,20 +270,24 @@ impl RuntimeState {
 
     pub fn completed_report(&self, id: &str) -> io::Result<Option<DelegateReport>> {
         validate_task_id(id)?;
-        read_json(
+        let report: Option<DelegateReport> = read_json(
             &self.reports.join(format!("{id}.compact.json")),
-            1024 * 1024,
-        )
+            crate::budgets::REPORT_BYTES,
+        )?;
+        report.map(DelegateReport::bounded_for_storage).transpose()
     }
 
-    pub fn set_completed_report(&self, report: &DelegateReport) -> io::Result<()> {
+    pub fn set_completed_report(&self, report: &DelegateReport) -> io::Result<DelegateReport> {
         validate_task_id(&report.task_id)?;
-        write_json(
+        let compact = report.clone().bounded_for_storage()?;
+        let bytes = crate::budgets::encode_json(&compact, crate::budgets::COMPACT_REPORT_BYTES)?;
+        write_atomic(
             &self
                 .reports
                 .join(format!("{}.compact.json", report.task_id)),
-            report,
-        )
+            &bytes,
+        )?;
+        Ok(compact)
     }
 
     pub fn cooldowns(&self) -> io::Result<BTreeMap<String, u64>> {

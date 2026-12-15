@@ -6,9 +6,7 @@ use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use gemlatch::delegate::{
-    DelegateReport, EXIT_COMPLETED, exit_code_for_status, exit_reason_for_status, worktree,
-};
+use gemlatch::delegate::{DelegateReport, EXIT_COMPLETED, EXIT_LOCAL_ERROR, worktree};
 use gemlatch::guard::ExecutionGuard;
 use gemlatch::redact::TextKind;
 use gemlatch::runtime_state::{
@@ -23,7 +21,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use super::server::{LocalAppState, WorkspaceManager, resolve_git_head, task_bus_status};
+use super::server::{LocalAppState, WorkspaceManager, task_bus_status};
+use gemlatch::git_diff::resolve_git_head;
 
 type HttpError = (StatusCode, Json<Value>);
 type HttpResult<T> = Result<T, HttpError>;
@@ -71,8 +70,8 @@ impl WorkspaceManager {
             .map_err(internal)
     }
 
-    fn runtime(&self) -> HttpResult<&RuntimeState> {
-        self.runtime.as_deref().ok_or_else(|| {
+    fn runtime(&self) -> HttpResult<&Arc<RuntimeState>> {
+        self.runtime.as_ref().ok_or_else(|| {
             error(
                 StatusCode::FORBIDDEN,
                 "delegate_disabled",
@@ -125,7 +124,7 @@ impl WorkspaceManager {
         };
         let Some(request) = req.managed.clone() else {
             if req.base_head.is_none() {
-                req.base_head = resolve_git_head(current.root());
+                req.base_head = resolve_git_head(current.root()).await;
             }
             let runtime = req
                 .lease_owner
@@ -133,10 +132,12 @@ impl WorkspaceManager {
                 .map(|_| self.runtime())
                 .transpose()?;
             let record = bus
-                .submit_task_at(req, current.sandbox(), None, None)
+                .submit_checked(req, current.sandbox(), None, None, |record| {
+                    current.task_payload(record, false).map(drop)
+                })
                 .map_err(map_bus)?;
             let mut response = json!({
-                "task_id": record.task_id,
+                "task_id": record.task_id,"prompt_truncated_bytes":record.prompt_truncated_bytes,
                 "status": record.status,
                 "seq": record.seq,
                 "base_head": record.base_head,
@@ -161,14 +162,22 @@ impl WorkspaceManager {
                 "a delegated task or tool call is in progress",
             ));
         }
-        runtime.ensure_report_capacity().map_err(internal)?;
+        gemlatch::task_bus::TaskBus::validate_submission(&req).map_err(map_bus)?;
+        let reports = Arc::clone(runtime);
+        tokio::task::spawn_blocking(move || reports.ensure_report_capacity())
+            .await
+            .map_err(internal)?
+            .map_err(internal)?;
         let id = new_managed_id();
         let lease = worktree::prepare(current.root(), &id, &request)
             .await
             .map_err(|e| error(StatusCode::BAD_REQUEST, "invalid_isolation", e))?;
         runtime.set_lease(&lease).map_err(internal)?;
+        let mut created = false;
         let prepared = async {
             worktree::create(&lease, runtime).await.map_err(internal)?;
+            created=true;
+            worktree::validate_checkout(&lease).map_err(internal)?;
             self.claim_workspace(&lease.original_root).map_err(internal)?;
             self.claim_workspace(&lease.active_root).map_err(internal)?;
             let tools = match &lease.isolation {
@@ -178,15 +187,15 @@ impl WorkspaceManager {
                 ),
                 None => None,
             };
-            req.base_head = lease.isolation.as_ref().map(|i| i.base.clone()).or_else(|| resolve_git_head(current.root()));
+            req.base_head=match &lease.isolation{Some(isolation)=>Some(isolation.base.clone()),None=>resolve_git_head(current.root()).await};
             let sandbox = tools.as_ref().map_or(current.sandbox(), |tools| tools.sandbox());
             let branch = lease.isolation.as_ref().map(|isolation| isolation.branch.clone());
-            let record = bus.submit_task_at(req, sandbox, Some(id.clone()), branch).map_err(map_bus)?;
+            let record = bus.submit_checked(req, sandbox, Some(id.clone()), branch,|record|current.task_payload(record,false).map(drop)).map_err(map_bus)?;
             if let Some(tools) = tools {
                 self.replace_tools(tools);
             }
             Ok(json!({
-                "task_id": record.task_id, "status": record.status, "seq": record.seq, "base_head": record.base_head,
+                "task_id": record.task_id,"prompt_truncated_bytes":record.prompt_truncated_bytes, "status": record.status, "seq": record.seq, "base_head": record.base_head,
                 "report_path": strip_verbatim_prefix(runtime.full_report_path(&id).map_err(internal)?),
                 "root": strip_verbatim_prefix(&lease.active_root),
                 "isolation_branch": record.isolation_branch,
@@ -196,6 +205,11 @@ impl WorkspaceManager {
             // Keep the lease on disk if Git is temporarily unable to remove
             // the checkout. The recovery loop will retry once it expires.
             if worktree::remove(&lease, runtime).await.is_ok() {
+                if created
+                    && let Err(error) = worktree::discard_unsubmitted_branch(&lease, runtime).await
+                {
+                    eprintln!("isolation setup failed, branch retained: {error}");
+                }
                 runtime.clear_lease().map_err(internal)?;
                 self.workspace_lock
                     .lock()
@@ -359,6 +373,7 @@ impl WorkspaceManager {
             // Legacy workers have a hard deadline, never an indefinite PID-only lease.
             return Ok(lease.expires_at <= gemlatch::clock::Utc::now());
         };
+        let previous = health.clone();
         let now = unix_now();
         if let Some(pid) = lease.worker_pid
             && health.process_identity.is_some()
@@ -391,7 +406,9 @@ impl WorkspaceManager {
                 health.phase_started_unix = snapshot.mcp_heartbeat.acceptance_started_unix;
             }
         }
-        runtime.set_worker_health(&health)?;
+        if health != previous {
+            runtime.set_worker_health(&health)?;
+        }
         let stale_heartbeat = now.saturating_sub(health.heartbeat_unix) > 30;
         let stalled = now.saturating_sub(health.progress_unix) > 900;
         let expired = if accepting {
@@ -439,26 +456,23 @@ impl WorkspaceManager {
             }
             return self.release(lease, runtime).await;
         }
-        if bus.get_task(&lease.task_id).is_err() {
-            // The gateway may have stopped after creating the lease but
-            // before the task was inserted.
-            return self.release(lease, runtime).await;
+        let snapshot = match bus.get_task(&lease.task_id) {
+            Ok(snapshot) => bus.public_snapshot(snapshot),
+            Err(gemlatch::task_bus::TaskBusError::NotFound(_)) => {
+                return self.release(lease, runtime).await;
+            }
+            Err(error) => return Err(internal(error)),
+        };
+        let mut report = DelegateReport::from_task(&snapshot.task);
+        if !report.status.is_terminal() {
+            report.status = TaskStatus::TimedOut;
+            report.summary =
+                "The gateway recovered the managed task lease with no active worker.".into();
         }
-        let status = TaskStatus::TimedOut;
-        self.finish(
-            lease,
-            DelegateReport {
-                task_id: lease.task_id.clone(),
-                status,
-                exit_code: exit_code_for_status(status),
-                exit_reason: exit_reason_for_status(status).into(),
-                summary: "The gateway recovered the managed task lease with no active worker."
-                    .into(),
-                partial_output: true,
-                ..Default::default()
-            },
-        )
-        .await?;
+        report.partial_output = true;
+        report.worker_error =
+            Some("Worker report missing. Recovered from the saved task record.".into());
+        self.finish(lease, report).await?;
         Ok(())
     }
 
@@ -477,6 +491,8 @@ impl WorkspaceManager {
         // Preserve identifiers used by the runtime protocol.
         for field in [
             "summary",
+            "worker_error",
+            "report_copy_error",
             "changed_files",
             "git_diff_stat",
             "acceptance_summary",
@@ -500,12 +516,9 @@ impl WorkspaceManager {
             ));
         }
         let snapshot = bus.get_task(&lease.task_id).map_err(internal)?;
-        let success =
-            report.exit_code == EXIT_COMPLETED && snapshot.task.status == TaskStatus::Completed;
-        report.isolation = worktree::collect(lease, runtime, success, current.redactor())
-            .await
-            .map_err(internal)?;
-        if !snapshot.task.status.is_terminal() {
+        let task = if snapshot.task.status.is_terminal() {
+            bus.public_snapshot(snapshot).task
+        } else {
             bus.finalize_task(
                 &lease.task_id,
                 FinalizeTaskRequest {
@@ -521,11 +534,31 @@ impl WorkspaceManager {
                 },
             )
             .map_err(internal)?;
+            bus.public_snapshot(bus.get_task(&lease.task_id).map_err(internal)?)
+                .task
+        };
+        report.reconcile_task(&task);
+        let success = report.status == TaskStatus::Completed && report.exit_code == EXIT_COMPLETED;
+        report.isolation = worktree::collect(lease, runtime, success, current.redactor())
+            .await
+            .map_err(internal)?;
+        if let Some(isolation) = &report.isolation
+            && (isolation.retained_worktree.is_some() || isolation.preservation_error.is_some())
+        {
+            report.partial_output = true;
+            if report.exit_code == EXIT_COMPLETED {
+                report.exit_code = EXIT_LOCAL_ERROR;
+                report.exit_reason = "delivery_incomplete".into();
+            }
+            report.action_required=Some("Delivery incomplete. Inspect preservation_error and the retained worktree before recovery.".into());
+        }
+        if report.report_copy_pending_since.is_some() {
+            report.report_copy_pending_since = Some(unix_now());
         }
         let full_path = runtime.full_report_path(&lease.task_id).map_err(internal)?;
         gemlatch::delegate::update_managed_full_report(&full_path, &report).map_err(internal)?;
         report.report_path = Some(strip_verbatim_prefix(&full_path).display().to_string());
-        runtime.set_completed_report(&report).map_err(internal)?;
+        report = runtime.set_completed_report(&report).map_err(internal)?;
         if report
             .isolation
             .as_ref()
@@ -574,6 +607,11 @@ impl WorkspaceManager {
 #[derive(Deserialize)]
 struct WorkerRequest {
     pid: u32,
+}
+
+#[derive(Deserialize)]
+struct CopyResult {
+    error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -647,12 +685,10 @@ pub(super) fn routes() -> Router<LocalAppState> {
                     }
                     health.heartbeat_unix = now;
                     runtime.set_worker_health(&health).map_err(internal)?;
-                    lease.worker_pid = Some(req.pid);
-                    state
-                        .manager
-                        .runtime()?
-                        .set_lease(&lease)
-                        .map_err(internal)?;
+                    if lease.worker_pid.is_none() {
+                        lease.worker_pid = Some(req.pid);
+                        runtime.set_lease(&lease).map_err(internal)?;
+                    }
                     Ok(Json(json!({"task_id": id, "worker_pid": req.pid})))
                 },
             ),
@@ -700,6 +736,38 @@ pub(super) fn routes() -> Router<LocalAppState> {
                             .ok_or_else(|| internal("recovery has no task report"))?;
                         Ok(Json(report))
                     }
+                },
+            ),
+        )
+        .route(
+            "/local/tasks/{id}/report-copy",
+            post(
+                |State(state): State<LocalAppState>,
+                 AxumPath(id): AxumPath<String>,
+                 Json(result): Json<CopyResult>| async move {
+                    let _switch = state.manager.switch_lock.lock().await;
+                    let runtime = state.manager.runtime()?;
+                    let mut report = runtime
+                        .completed_report(&id)
+                        .map_err(internal)?
+                        .ok_or_else(|| workspace_conflict("no completed report"))?;
+                    if report.report_copy_pending_since.take().is_some() {
+                        report.report_copy_error = result.error.map(|reason| {
+                            state.manager.current_tools().redactor().redact(
+                                TextKind::Source,
+                                &gemlatch::guard::truncate_utf8(&reason, 1024, "..."),
+                            )
+                        });
+                        let path = runtime.full_report_path(&id).map_err(internal)?;
+                        gemlatch::delegate::save_report_copy_result(
+                            &path,
+                            &path,
+                            report.report_copy_error.clone(),
+                        )
+                        .map_err(internal)?;
+                        report = runtime.set_completed_report(&report).map_err(internal)?;
+                    }
+                    Ok::<_, HttpError>(Json(report))
                 },
             ),
         )
@@ -785,6 +853,77 @@ mod recovery_tests {
             isolation: None,
         };
         (temp, manager, lease)
+    }
+
+    #[tokio::test]
+    async fn oversized_worker_report_is_readable_and_preserves_the_saved_terminal_state() {
+        let (_temp, manager, _) = fixture();
+        let req = serde_json::from_value(json!({"prompt":"start", "managed":{}})).unwrap();
+        manager.submit_task(req).await.unwrap();
+        let lease = manager.managed_lease().unwrap().unwrap();
+        let id = &lease.task_id;
+        manager
+            .current_tools()
+            .task_bus()
+            .unwrap()
+            .cancel_task(id)
+            .unwrap();
+        let stat = "文\n\"\\".repeat(200_000);
+        let report = DelegateReport {
+            task_id: id.clone(),
+            status: TaskStatus::Failed,
+            summary: "late worker failure".into(),
+            git_diff_stat: stat.clone(),
+            ..Default::default()
+        };
+        let finished = manager.finish(&lease, report).await.unwrap();
+        assert!(finished.partial_output);
+        assert_eq!(finished.status, TaskStatus::Cancelled);
+        assert!(
+            finished
+                .worker_error
+                .as_deref()
+                .unwrap()
+                .contains("late worker failure")
+        );
+        let runtime = manager.runtime().unwrap();
+        let saved = runtime.completed_report(id).unwrap().unwrap();
+        assert_eq!(saved.status, finished.status);
+        assert!(serde_json::to_vec(&saved).unwrap().len() <= 1024 * 1024);
+        let full: Value =
+            serde_json::from_slice(&std::fs::read(runtime.full_report_path(id).unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(full["status"], "cancelled");
+        assert_eq!(full["git_diff_stat"], stat);
+        assert!(manager.managed_lease().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn recovery_without_worker_report_preserves_completion_and_risks() {
+        let (_temp, manager, _) = fixture();
+        let req = serde_json::from_value(json!({"prompt":"start", "managed":{}})).unwrap();
+        manager.submit_task(req).await.unwrap();
+        let lease = manager.managed_lease().unwrap().unwrap();
+        let req =
+            serde_json::from_value(json!({"status":"completed", "risk_points":["follow up"]}))
+                .unwrap();
+        manager
+            .current_tools()
+            .task_bus()
+            .unwrap()
+            .finalize_task(&lease.task_id, req)
+            .unwrap();
+        manager.recover(&lease).await.unwrap();
+        let saved = manager
+            .runtime()
+            .unwrap()
+            .completed_report(&lease.task_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.status, TaskStatus::Completed);
+        assert_eq!(saved.exit_code, EXIT_COMPLETED);
+        assert_eq!(saved.risk_points, ["follow up"]);
+        assert!(saved.worker_error.is_some());
     }
 
     #[tokio::test]
@@ -926,6 +1065,7 @@ mod recovery_tests {
         lease.task_id = task.task_id.clone();
         bus.claim_pending_task(Some(&task.task_id)).unwrap();
         bus.on_tool_start("report_task_done");
+        let acceptance = bus.begin_acceptance(&task.task_id, 1).unwrap();
         bus.on_tool_start("batch_read");
         bus.on_tool_finish("batch_read", true, 1);
         lease.expires_at = Utc::now();
@@ -943,6 +1083,7 @@ mod recovery_tests {
             })
             .unwrap();
         assert!(!manager.recovery_needed(&lease).unwrap());
+        drop(acceptance);
         bus.on_tool_finish("report_task_done", true, 1);
         assert!(manager.recovery_needed(&lease).unwrap());
     }

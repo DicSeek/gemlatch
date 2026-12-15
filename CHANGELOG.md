@@ -1,5 +1,12 @@
 # Changelog / 更新说明
 
+## 0.6.8 (2026-12-15)
+
+- **Patch recovery / 补丁恢复** — Journal writes before replacement, preserve concurrent edits during recovery and report blocked or compensated operations as errors. / 逐文件记录写入进度，恢复时保留外部编辑，遇到冲突或已补偿时返回错误。
+- **Acceptance / 任务验收** — Deduplicate completion requests by task and attempt. After a fix, pass the returned `next_acceptance_attempt` as `acceptance_attempt`. / 按任务和轮次去重，修复后用返回的下一轮编号重新验收。取消旧任务只影响该任务。
+- **Delegation / 委派** — Verify the selected app, reconcile reports with final task state, archive older managed tasks and stop batches on rate limits. / 发送前确认应用，统一任务与报告终态，归档较早的托管任务，遇限流停止批次。
+- **Workspace / 工作区** — Reuse file reads within a request, show long-line matches and include committed and untracked changes in review decisions. / 同一请求复用文件读取结果，显示长行命中位置，审查时纳入已提交和未跟踪的改动。
+
 ## 0.6.7 (2026-12-13)
 
 - **Task 模式推理强度选择 / Task-mode reasoning selection**: When Task mode is selected without a configured web model, choose `Hydrogen` / `Everyday help` or `Neon` / `Deeper analysis` from task text. Use `--task-reasoning auto`, `everyday`, or `deep` to choose or override the level. Delegate batches accept the same setting in defaults or individual tasks. / 选择 Task 模式且未配置网页模型时，根据任务文本自动选择 `Hydrogen` / `Everyday help` 或 `Neon` / `Deeper analysis`；可通过 `--task-reasoning auto`、`everyday` 或 `deep` 指定或覆盖档位。批处理支持全局默认值和单项设置。

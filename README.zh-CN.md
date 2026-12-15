@@ -68,7 +68,9 @@ Windows 一键 PowerShell 脚本（`start.ps1` / `stop.ps1` / `rotate-key.ps1`�
 
 ### 子代理模式（`--enable-delegate`）
 
-此模式额外提供 `get_pending_task`、`report_task_done` 和本机回环 Chrome CDP，让 Claude Code、Cursor 或 Antigravity 单命令派单。`gemlatch delegate --attach <FILE>` 可将本机图片、PDF 或文档直接发送到 Gemini 网页端。工具调用走官方 MCP，主代理等待期消耗 `0` Token，完工收到最多 3 KiB 的 JSON 报告。凭证由已登录的浏览器处理。遇到登录拦截、CAPTCHA 或 Allow/Deny 审批超时会返回 `needs_human`（退出码 `4`）。运行 `gemlatch doctor` 可检查网关、委派模式、Chrome CDP 与 Gemini 网页端就绪情况。详见 [docs/delegate-guide.md](docs/delegate-guide.md)。
+此模式额外提供 `get_pending_task`、`report_task_done` 和本机回环 Chrome CDP，让 Claude Code、Cursor 或 Antigravity 单命令派单。`gemlatch delegate --attach <FILE>` 可将本机图片、PDF 或文档直接发送到 Gemini 网页端。工具调用走官方 MCP，主代理等待期消耗 `0` Token，完工默认收到最多 3 KiB 的 JSON 报告。凭证由已登录的浏览器处理。检测到登录拦截、CAPTCHA 或 Allow/Deny 确认卡片时立即返回 `needs_human`（退出码 `4`）。`--approval-timeout-sec` 仅作兼容保留。运行 `gemlatch doctor` 可检查网关、委派模式、Chrome CDP 与 Gemini 网页端就绪情况。详见 [docs/delegate-guide.md](docs/delegate-guide.md)。
+
+- **验收重试**按任务和 `acceptance_attempt`（默认 `1`）去重。修复后，将回执中的 `next_acceptance_attempt` 作为新一轮 `acceptance_attempt` 提交。只读模板 `recon` 和 `review` 使用文字验收条件。
 
 - v0.6.0 的**工作树隔离**通过 `--isolate` 从 `HEAD` 或 `--base-ref` 在仓库外创建干净的 `git worktree`。用 `--export-patch-only` 导出补丁，或用 `--share-cargo-target` 复用原有的 Cargo 构建目录。任务提交改动后，报告包含 `isolation_branch`、`commit_sha` 和 `git cherry-pick` 命令。失败任务的补丁保存在 `.runtime/<port>/reports/`。
 - **后台执行**通过 `--detach` 启用，返回任务 ID 和后台 worker PID。`gemlatch wait <task_id>` 通过回环接口读取报告，主代理等待期消耗 `0` Token。崩溃后，网关会回收孤立租约。

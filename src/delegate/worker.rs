@@ -8,7 +8,7 @@ use tokio::time::Instant;
 
 use crate::gemini_dom::web_model_matches;
 use crate::local_http::{LocalHttpError, get_json, post_json};
-use crate::runtime_state::{normalize_model, validate_task_id, write_atomic};
+use crate::runtime_state::{normalize_model, validate_task_id};
 use crate::task_bus::TaskStatus;
 
 use super::report::emit_report;
@@ -16,8 +16,7 @@ use super::session::{TaskEnvelope, classify_http_error};
 use super::watchdog::{PreparedDelegate, execute_prepared, prepare_delegate};
 use super::{
     DelegateError, DelegateErrorKind, DelegateOptions, DelegateReport, EXIT_LOCAL_ERROR,
-    EXIT_TIMED_OUT, MAX_COMPACT_REPORT_BYTES, OutputFormat, emit_error_json, exit_code_for_status,
-    exit_reason_for_status,
+    EXIT_TIMED_OUT, MAX_COMPACT_REPORT_BYTES, OutputFormat, emit_error_json,
 };
 
 const MAX_WORKER_PACKET: usize = 2 * 1024 * 1024;
@@ -32,11 +31,11 @@ pub(super) async fn run_managed(
     let id = &prepared.submitted.task_id;
     match spawn_worker(&prepared) {
         Ok(pid) => {
-            let session_url = prepared.session_url();
-            println!(
-                "{}",
-                json!({"task_id": id, "status": "running", "worker_pid": pid, "session_url": session_url})
-            );
+            let mut receipt = json!({"task_id": id, "status": "running", "worker_pid": pid, "session_url": prepared.session_url()});
+            if receipt.to_string().len() >= prepared.opts.max_stdout_bytes {
+                receipt.as_object_mut().unwrap().remove("session_url");
+            }
+            println!("{receipt}");
             Ok(None)
         }
         Err(error) => {
@@ -133,19 +132,59 @@ pub async fn run_delegate_worker(id: &str) -> i32 {
     if prepared.submitted.task_id != id || prepared.opts.managed.is_none() {
         return EXIT_LOCAL_ERROR;
     }
-    let claim = post_json::<Value>(
-        prepared.opts.port,
-        &format!("/local/tasks/{id}/worker"),
-        &json!({"pid": std::process::id()}),
-        Duration::from_secs(5),
-    )
-    .await;
-    if claim.is_err() {
-        return EXIT_LOCAL_ERROR;
-    }
     match Box::pin(finish(prepared)).await {
         Ok(report) => report.exit_code,
         Err(error) => error.kind.exit_code(),
+    }
+}
+
+fn transient(error: &LocalHttpError) -> bool {
+    matches!(
+        error,
+        LocalHttpError::Io(_)
+            | LocalHttpError::Timeout(_)
+            | LocalHttpError::HttpStatus {
+                status: 500..=599,
+                ..
+            }
+    )
+}
+
+async fn refresh_worker(port: u16, id: &str) -> Result<(), DelegateError> {
+    let path = format!("/local/tasks/{id}/worker");
+    let body = json!({"pid":std::process::id()});
+    let mut result = post_json::<Value>(port, &path, &body, Duration::from_secs(4)).await;
+    for delay in [250, 1000, 2000] {
+        if !result.as_ref().err().is_some_and(transient) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        result = post_json(port, &path, &body, Duration::from_secs(4)).await;
+    }
+    result
+        .map(drop)
+        .map_err(|e| classify_http_error(&e, "managed worker heartbeat"))
+}
+
+async fn monitor_worker(port: u16, id: &str) -> DelegateError {
+    loop {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        if let Err(error) = refresh_worker(port, id).await {
+            return error;
+        }
+        if let Ok(env) =
+            get_json::<TaskEnvelope>(port, &format!("/local/tasks/{id}"), Duration::from_secs(3))
+                .await
+            && matches!(
+                env.task.status,
+                TaskStatus::Cancelled | TaskStatus::TimedOut
+            )
+        {
+            return DelegateError::new(
+                DelegateErrorKind::LocalError,
+                "managed worker cancelled by gateway",
+            );
+        }
     }
 }
 
@@ -153,56 +192,39 @@ async fn finish(prepared: PreparedDelegate) -> Result<DelegateReport, DelegateEr
     let port = prepared.opts.port;
     let id = prepared.submitted.task_id.clone();
     let override_path = prepared.opts.report_path.clone();
-    // The worker identity and heartbeat are independent of MCP tool activity.
-    let claim_path = format!("/local/tasks/{id}/worker");
-    post_json::<Value>(
-        port,
-        &claim_path,
-        &json!({"pid": std::process::id()}),
-        Duration::from_secs(5),
-    )
-    .await
-    .map_err(|e| classify_http_error(&e, "claiming managed worker"))?;
+    refresh_worker(port, &id).await?;
     let mut execution = Box::pin(execute_prepared(prepared));
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
-    let outcome = loop {
-        tokio::select! {
-            result = &mut execution => break result,
-            _ = heartbeat.tick() => {
-                if let Err(error) = post_json::<Value>(port, &claim_path, &json!({"pid": std::process::id()}), Duration::from_secs(5)).await {
-                    break Err(classify_http_error(&error, "managed worker heartbeat"));
-                }
-                if let Ok(envelope) = get_json::<TaskEnvelope>(port, &format!("/local/tasks/{id}"), Duration::from_secs(5)).await
-                    && matches!(envelope.task.status, TaskStatus::Cancelled | TaskStatus::TimedOut) {
-                        break Err(DelegateError::new(DelegateErrorKind::LocalError, "managed worker cancelled by gateway"));
-                }
-            }
-        }
+    let outcome = tokio::select! {
+        result=&mut execution=>result,
+        error=Box::pin(monitor_worker(port,&id))=>Err(error),
     };
     drop(execution);
-    let report = match outcome {
+    let mut report = match outcome {
         Ok(report) => report,
         Err(error) => failure_report(&id, &error),
     };
+    report.report_copy_pending_since = override_path
+        .as_ref()
+        .map(|_| crate::runtime_state::unix_now());
     let mut report = Box::pin(finish_remote(port, &report)).await?;
     if let (Some(target), Some(source)) = (override_path, report.report_path.as_deref()) {
-        let copy = || -> io::Result<()> {
-            if let Some(parent) = target.parent().filter(|path| !path.as_os_str().is_empty()) {
-                std::fs::create_dir_all(parent)?;
+        let error = super::save_report_copy_result(std::path::Path::new(source), &target, None)
+            .err()
+            .map(|e| format!("could not copy the report to --report-path: {e}"));
+        let path = format!("/local/tasks/{id}/report-copy");
+        let payload = json!({"error":error});
+        let mut result = post_json(port, &path, &payload, Duration::from_secs(5)).await;
+        if result.as_ref().err().is_some_and(transient) {
+            result = post_json(port, &path, &payload, Duration::from_secs(5)).await;
+        }
+        match result {
+            Ok(saved) => report = saved,
+            Err(e) => {
+                report.report_copy_error =
+                    Some(error.unwrap_or_else(|| {
+                        format!("could not confirm report copy with gateway: {e}")
+                    }))
             }
-            let target = std::path::absolute(target)?;
-            write_atomic(
-                &target,
-                &crate::budgets::read_file(
-                    std::path::Path::new(source),
-                    crate::budgets::REPORT_BYTES,
-                )?,
-            )
-        };
-        if copy().is_err() {
-            report.blockers.push(
-                "could not copy the report to --report-path; the runtime copy is available".into(),
-            );
         }
     }
     Ok(report)
@@ -234,17 +256,7 @@ async fn finish_remote(
         .map_err(|e| DelegateError::new(DelegateErrorKind::LocalError, e.to_string()))?;
     let mut result = post_json(port, &path, &payload, Duration::from_secs(120)).await;
     for delay in [250, 1000] {
-        if !result.as_ref().err().is_some_and(|e| {
-            matches!(
-                e,
-                LocalHttpError::Io(_)
-                    | LocalHttpError::Timeout(_)
-                    | LocalHttpError::HttpStatus {
-                        status: 500..=599,
-                        ..
-                    }
-            )
-        }) {
+        if !result.as_ref().err().is_some_and(transient) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -289,7 +301,17 @@ pub async fn run_wait(port: u16, id: &str, timeout: u64, format: OutputFormat) -
                 Err(err) => return Err(classify_http_error(&err, "waiting for delegated task")),
             };
             seq = env.seq;
-            if let Some(report) = env.delegate_report {
+            if let Some(mut report) = env.delegate_report {
+                if let Some(since) = report.report_copy_pending_since {
+                    if crate::runtime_state::unix_now().saturating_sub(since) < 15
+                        && remaining > Duration::from_millis(300)
+                    {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        continue;
+                    }
+                    report.report_copy_error =
+                        Some("Report copy outcome unconfirmed. Use the runtime report.".into());
+                }
                 return Ok(report);
             }
             if env.task.status.is_terminal() {
@@ -297,21 +319,8 @@ pub async fn run_wait(port: u16, id: &str, timeout: u64, format: OutputFormat) -
                     tokio::time::sleep(Duration::from_millis(300)).await;
                     continue;
                 }
-                let status = env.task.status;
-                let mut report = DelegateReport {
-                    task_id: id.into(),
-                    status,
-                    exit_code: exit_code_for_status(status),
-                    exit_reason: exit_reason_for_status(status).into(),
-                    ..Default::default()
-                };
-                if let Some(summary) = env.task.report {
-                    report.summary = summary.summary;
-                    report.changed_files = summary.changed_files;
-                    report.blockers = summary.blockers;
-                    report.acceptance_passed = summary.acceptance_passed;
-                    report.acceptance_attempts = env.task.acceptance_attempts;
-                }
+                let mut report = DelegateReport::from_task(&env.task);
+                report.mcp_tool_calls = env.mcp_heartbeat.total_calls_for_task;
                 return Ok(report);
             }
         }

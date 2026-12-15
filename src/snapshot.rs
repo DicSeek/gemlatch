@@ -17,6 +17,8 @@ const SNAPSHOT_RETENTION: usize = 20;
 const MANIFEST_FILE: &str = "manifest.json";
 const CONTENT_DIR: &str = "content";
 const JOURNAL: &str = "restore.json";
+const PATCH: &str = "patch.json";
+const PREPARED: &str = "prepared.json";
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_FILES: usize = 4096;
@@ -105,6 +107,75 @@ struct RestoreEntry {
     desired: Option<FileState>,
     attempted: bool,
     result: RestoreFileResult,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    staged: Option<PathBuf>,
+}
+
+/// The full plan is immutable during replacement. Each synced byte authorizes
+/// one more entry, in order, so recovery also covers a crash during rename.
+struct Progress(File);
+
+impl Progress {
+    fn new(dir: &Path, name: &str) -> Result<Self, SnapshotError> {
+        let path = dir.join(name);
+        atomic_json(&path, &[])?;
+        Ok(Self(OpenOptions::new().append(true).open(path)?))
+    }
+
+    fn advance(&mut self) -> io::Result<()> {
+        self.0.write_all(b"+")?;
+        self.0.sync_all()
+    }
+}
+
+pub(crate) struct PatchTransaction<'a> {
+    manager: &'a SnapshotManager,
+    _lock: File,
+    dir: PathBuf,
+    journal: RestoreJournal,
+    progress: Progress,
+}
+
+impl PatchTransaction<'_> {
+    pub(crate) fn id(&self) -> &str {
+        &self.journal.snapshot_id
+    }
+
+    pub(crate) fn before_write(&mut self, index: usize) -> io::Result<()> {
+        self.progress.advance()?;
+        self.journal.entries[index].attempted = true;
+        Ok(())
+    }
+
+    pub(crate) fn commit(&self) -> Result<(), SnapshotError> {
+        for entry in &self.journal.entries {
+            if file_state(&entry.result.path)? != entry.desired {
+                return Err(SnapshotError::Integrity(entry.result.path.clone()));
+            }
+            sync_parent(&entry.result.path)?;
+        }
+        fs::rename(self.dir.join(PREPARED), self.dir.join(MANIFEST_FILE))?;
+        let _ = fs::remove_file(self.dir.join(PATCH));
+        let _ = fs::remove_file(self.dir.join("patch.progress"));
+        // Publication is the commit point. A retention failure must never undo it.
+        if let Err(error) = sync_parent(&self.dir.join(MANIFEST_FILE)) {
+            eprintln!("snapshot directory sync failed: {error}");
+        }
+        if let Err(error) = self
+            .manager
+            .cleanup_old_snapshots(self.dir.parent().expect("snapshot root"))
+        {
+            eprintln!("snapshot retention failed: {error}");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn abort(mut self, written: usize) -> Result<RestoreReport, SnapshotError> {
+        for entry in &mut self.journal.entries[written..] {
+            entry.attempted = false;
+        }
+        self.manager.recover_patch(&self.dir, &mut self.journal)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -167,11 +238,22 @@ impl SnapshotManager {
     pub fn create_snapshot(&self, files: &[PathBuf]) -> Result<String, SnapshotError> {
         let trash_root = self.trash_root(true)?;
         let _lock = self.operation_lock(&trash_root)?;
+        let (id, _) = self.capture(&trash_root, files, MANIFEST_FILE)?;
+        self.cleanup_old_snapshots(&trash_root)?;
+        Ok(id)
+    }
+
+    fn capture(
+        &self,
+        trash_root: &Path,
+        files: &[PathBuf],
+        name: &str,
+    ) -> Result<(String, SnapshotManifest), SnapshotError> {
         self.ensure_no_pending_restore()?;
         if files.len() > MAX_FILES {
             return Err(io::Error::other("too many snapshot files").into());
         }
-        let (snapshot_id, snapshot_dir) = self.create_snapshot_dir(&trash_root)?;
+        let (snapshot_id, snapshot_dir) = self.create_snapshot_dir(trash_root)?;
 
         let result = (|| {
             let mut manifest = SnapshotManifest { files: Vec::new() };
@@ -214,7 +296,7 @@ impl SnapshotManager {
                         .ok_or_else(|| SnapshotError::InvalidManifestPath(relative.clone()))?;
                     fs::create_dir_all(parent)?;
                     let before = file_state(&resolved)?;
-                    self.restore_file_atomically(&resolved, &backup)?;
+                    self.restore_file_atomically(&resolved, &backup, None)?;
                     if file_state(&backup)? != before || file_state(&resolved)? != before {
                         return Err(SnapshotError::Integrity(resolved));
                     }
@@ -229,24 +311,149 @@ impl SnapshotManager {
                 });
             }
 
-            let manifest_path = snapshot_dir.join(MANIFEST_FILE);
+            let manifest_path = snapshot_dir.join(name);
             let manifest_bytes =
                 crate::budgets::encode_json(&manifest, MAX_MANIFEST_BYTES as usize)?;
             atomic_json(&manifest_path, &manifest_bytes)?;
-            Ok(())
+            Ok(manifest)
         })();
 
-        if let Err(error) = result {
-            let _ = fs::remove_dir_all(&snapshot_dir);
-            return Err(error);
+        match result {
+            Ok(manifest) => Ok((snapshot_id, manifest)),
+            Err(error) => {
+                let _ = fs::remove_dir_all(&snapshot_dir);
+                Err(error)
+            }
         }
+    }
 
-        self.cleanup_old_snapshots(&trash_root)?;
-        Ok(snapshot_id)
+    pub(crate) fn begin_patch(
+        &self,
+        files: &[PathBuf],
+        staged: &[NamedTempFile],
+    ) -> Result<PatchTransaction<'_>, SnapshotError> {
+        let trash = self.trash_root(true)?;
+        let lock = self.operation_lock(&trash)?;
+        let (snapshot_id, manifest) = self.capture(&trash, files, PREPARED)?;
+        let dir = trash.join(&snapshot_id);
+        let mut entries = Vec::with_capacity(files.len());
+        for (source, temporary) in manifest.files.into_iter().zip(staged) {
+            let path = self.resolve_entry(&source)?;
+            let before = if source.existed {
+                file_state(&self.backup(&dir.join(CONTENT_DIR), &source.original_relative_path)?)?
+            } else {
+                None
+            };
+            let staged = temporary.path().to_path_buf();
+            entries.push(RestoreEntry {
+                source,
+                before,
+                desired: file_state(&staged)?,
+                attempted: false,
+                staged: Some(staged),
+                result: RestoreFileResult {
+                    path,
+                    state: "prepared".into(),
+                    current_state: String::new(),
+                    error: None,
+                },
+            });
+        }
+        let journal = RestoreJournal {
+            version: 2,
+            snapshot_id,
+            status: "applying".into(),
+            entries,
+            error: None,
+        };
+        let progress = Progress::new(&dir, "patch.progress")?;
+        self.save_journal(&dir.join(PATCH), &journal)?;
+        sync_parent(&dir)?;
+        Ok(PatchTransaction {
+            manager: self,
+            _lock: lock,
+            dir,
+            journal,
+            progress,
+        })
+    }
+
+    fn recover_patch(
+        &self,
+        dir: &Path,
+        journal: &mut RestoreJournal,
+    ) -> Result<RestoreReport, SnapshotError> {
+        for entry in journal.entries.iter_mut().rev() {
+            let result = (|| -> Result<(), SnapshotError> {
+                let path = self.resolve_entry(&entry.source)?;
+                if path != entry.result.path {
+                    return Err(SnapshotError::Integrity(path));
+                }
+                if let Some(staged) = &entry.staged
+                    && staged.parent() == path.parent()
+                    && staged
+                        .file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with(".gemlatch-stage-"))
+                    && entry.desired.is_some()
+                    && file_state(staged)? == entry.desired
+                {
+                    fs::remove_file(staged)?;
+                }
+                if !entry.attempted {
+                    return Ok(());
+                }
+                let current = file_state(&path)?;
+                if current == entry.before {
+                    return Ok(());
+                }
+                if current != entry.desired {
+                    return Err(io::Error::other(
+                        "external edit preserved; resolve conflict before retrying patch recovery",
+                    )
+                    .into());
+                }
+                let backup = entry
+                    .source
+                    .existed
+                    .then(|| {
+                        self.backup(&dir.join(CONTENT_DIR), &entry.source.original_relative_path)
+                    })
+                    .transpose()?;
+                self.apply_state(backup.as_deref(), &path, &entry.desired, &entry.before)
+            })();
+            entry.result.error = result.err().map(|e| e.to_string());
+            entry.result.state = if entry.result.error.is_some() {
+                "blocked"
+            } else {
+                "compensated"
+            }
+            .into();
+        }
+        journal.error = journal.entries.iter().find_map(|e| e.result.error.clone());
+        journal.status = if journal.error.is_some() {
+            "blocked"
+        } else {
+            "compensated"
+        }
+        .into();
+        let path = dir.join(PATCH);
+        self.save_journal(&path, journal)?;
+        if !journal.pending() {
+            let _ = fs::remove_dir_all(dir.join(CONTENT_DIR));
+            let _ = fs::remove_file(dir.join(PREPARED));
+            let _ = fs::remove_file(dir.join("patch.progress"));
+            if let Err(error) = self.cleanup_old_snapshots(dir.parent().expect("snapshot root")) {
+                eprintln!("snapshot retention failed: {error}");
+            }
+        }
+        Ok(journal.report(path))
     }
 
     /// Expose the existing selection logic so callers can ledger the exact id.
     pub fn most_recent_id(&self) -> Result<String, SnapshotError> {
+        if let Some((_, journal)) = self.pending_journals()?.first() {
+            return Ok(journal.snapshot_id.clone());
+        }
         self.latest_snapshot_id(&self.trash_root(false)?)
     }
 
@@ -307,7 +514,11 @@ impl SnapshotManager {
                 continue;
             }
             let dir = self.snapshot_dir(&trash, &id)?;
-            let path = dir.join(JOURNAL);
+            let path = if dir.join(MANIFEST_FILE).try_exists()? {
+                dir.join(JOURNAL)
+            } else {
+                dir.join(PATCH)
+            };
             if path.try_exists()? {
                 let journal = self.read_journal(&path, &id)?;
                 if journal.pending() {
@@ -381,17 +592,34 @@ impl SnapshotManager {
 
     fn read_journal(&self, path: &Path, id: &str) -> Result<RestoreJournal, SnapshotError> {
         self.reject_symlink_leaf(path)?;
-        let journal: RestoreJournal =
+        let mut journal: RestoreJournal =
             serde_json::from_slice(&read_bounded(path, MAX_MANIFEST_BYTES)?)?;
-        if journal.version != 1
+        if !matches!(journal.version, 1 | 2)
             || journal.snapshot_id != id
             || journal.entries.len() > MAX_FILES
             || !matches!(
                 journal.status.as_str(),
-                "prepared" | "restoring" | "compensating" | "restored" | "compensated" | "blocked"
+                "prepared"
+                    | "applying"
+                    | "restoring"
+                    | "compensating"
+                    | "restored"
+                    | "compensated"
+                    | "blocked"
             )
         {
             return Err(SnapshotError::Integrity(path.to_owned()));
+        }
+        if journal.version == 2 && matches!(journal.status.as_str(), "applying" | "restoring") {
+            let progress = path.with_extension("progress");
+            self.reject_symlink_leaf(&progress)?;
+            let bytes = read_bounded(&progress, journal.entries.len() as u64)?;
+            if bytes.iter().any(|b| *b != b'+') {
+                return Err(SnapshotError::Integrity(progress));
+            }
+            for entry in journal.entries.iter_mut().take(bytes.len()) {
+                entry.attempted = true;
+            }
         }
         let mut targets = HashSet::new();
         for entry in &journal.entries {
@@ -417,7 +645,7 @@ impl SnapshotManager {
         let id = match snapshot_id {
             Some(id) if valid_snapshot_id(id) => id.to_owned(),
             Some(id) => return Err(SnapshotError::InvalidSnapshotId(id.to_owned())),
-            None => self.latest_snapshot_id(&trash)?,
+            None => self.most_recent_id()?,
         };
         for (_, pending) in self.pending_journals()? {
             if pending.snapshot_id != id {
@@ -425,6 +653,13 @@ impl SnapshotManager {
             }
         }
         let dir = self.snapshot_dir(&trash, &id)?;
+        if !dir.join(MANIFEST_FILE).try_exists()? && dir.join(PATCH).try_exists()? {
+            let mut patch = self.read_journal(&dir.join(PATCH), &id)?;
+            if patch.pending() {
+                return self.recover_patch(&dir, &mut patch);
+            }
+            return Err(SnapshotError::InvalidSnapshotId(id));
+        }
         let journal_path = dir.join(JOURNAL);
         if journal_path.try_exists()? {
             let mut journal = self.read_journal(&journal_path, &id)?;
@@ -489,6 +724,7 @@ impl SnapshotManager {
                 before,
                 desired,
                 source,
+                staged: None,
                 attempted: false,
                 result: RestoreFileResult {
                     path: target,
@@ -504,7 +740,7 @@ impl SnapshotManager {
         for (index, entry) in entries.iter().enumerate() {
             if entry.before.is_some() {
                 let path = compensation.join(index.to_string());
-                self.restore_file_atomically(&entry.result.path, &path)?;
+                self.restore_file_atomically(&entry.result.path, &path, None)?;
                 if file_state(&path)? != entry.before
                     || file_state(&entry.result.path)? != entry.before
                 {
@@ -513,12 +749,13 @@ impl SnapshotManager {
             }
         }
         let mut journal = RestoreJournal {
-            version: 1,
+            version: 2,
             snapshot_id: id,
-            status: "prepared".into(),
+            status: "restoring".into(),
             entries,
             error: None,
         };
+        let mut progress = Progress::new(&dir, "restore.progress")?;
         self.save_journal(&journal_path, &journal)?;
         for index in 0..journal.entries.len() {
             let result = (|| -> Result<(), SnapshotError> {
@@ -528,9 +765,8 @@ impl SnapshotManager {
                 if file_state(&target)? != entry.before {
                     return Err(SnapshotError::Integrity(target));
                 }
+                progress.advance()?;
                 journal.entries[index].attempted = true;
-                journal.status = "restoring".into();
-                self.save_journal(&journal_path, &journal)?;
                 let entry = &journal.entries[index];
                 let backup = if entry.desired.is_some() {
                     Some(self.backup(&content, &entry.source.original_relative_path)?)
@@ -538,10 +774,9 @@ impl SnapshotManager {
                     None
                 };
                 hook("replace", index)?;
-                self.apply_state(backup.as_deref(), &target, &entry.desired)?;
+                self.apply_state(backup.as_deref(), &target, &entry.before, &entry.desired)?;
                 hook("after_replace", index)?;
                 journal.entries[index].result.state = "restored".into();
-                self.save_journal(&journal_path, &journal)?;
                 Ok(())
             })();
             if let Err(error) = result {
@@ -569,14 +804,15 @@ impl SnapshotManager {
         &self,
         backup: Option<&Path>,
         target: &Path,
+        current: &Option<FileState>,
         expected: &Option<FileState>,
     ) -> Result<(), SnapshotError> {
         if let Some(backup) = backup {
-            if file_state(backup)? != *expected {
-                return Err(SnapshotError::Integrity(backup.to_owned()));
-            }
-            self.restore_file_atomically(backup, target)?;
+            self.restore_file_atomically(backup, target, Some((current, expected)))?;
         } else {
+            if file_state(target)? != *current {
+                return Err(SnapshotError::Integrity(target.to_owned()));
+            }
             match fs::symlink_metadata(target) {
                 Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
                     fs::remove_file(target)?
@@ -602,7 +838,7 @@ impl SnapshotManager {
         let path = dir.join(JOURNAL);
         journal.status = "compensating".into();
         // The last persisted journal still identifies all potentially changed files.
-        let mut persistence_error = self
+        let persistence_error = self
             .save_journal(&path, journal)
             .err()
             .map(|e| e.to_string());
@@ -627,7 +863,7 @@ impl SnapshotManager {
                 } else {
                     None
                 };
-                self.apply_state(backup.as_deref(), &target, &entry.before)
+                self.apply_state(backup.as_deref(), &target, &entry.desired, &entry.before)
             })();
             let entry = &mut journal.entries[index];
             match result {
@@ -639,9 +875,6 @@ impl SnapshotManager {
                     entry.result.state = "blocked".into();
                     entry.result.error = Some(error.to_string());
                 }
-            }
-            if let Err(error) = self.save_journal(&path, journal) {
-                persistence_error = Some(error.to_string());
             }
         }
         journal.status = if persistence_error.is_some()
@@ -716,14 +949,27 @@ impl SnapshotManager {
 
     fn cleanup_old_snapshots(&self, trash_root: &Path) -> Result<(), SnapshotError> {
         let mut snapshots = Vec::new();
+        let mut compensated = Vec::new();
         for entry in fs::read_dir(trash_root)? {
             let entry = entry?;
             if !entry.file_type()?.is_dir() {
                 continue;
             }
             let id = entry.file_name().to_string_lossy().into_owned();
-            if valid_snapshot_id(&id) && entry.path().join(MANIFEST_FILE).is_file() {
+            if !valid_snapshot_id(&id) {
+                continue;
+            }
+            if entry.path().join(MANIFEST_FILE).is_file() {
                 snapshots.push((id, entry.path()));
+            } else if entry.path().join(PATCH).is_file() {
+                compensated.push((id, entry.path()));
+            }
+        }
+        compensated.sort();
+        let excess = compensated.len().saturating_sub(SNAPSHOT_RETENTION);
+        for (id, dir) in compensated.into_iter().take(excess) {
+            if self.read_journal(&dir.join(PATCH), &id)?.status == "compensated" {
+                fs::remove_dir_all(dir)?;
             }
         }
         snapshots.sort_by(|left, right| left.0.cmp(&right.0));
@@ -745,7 +991,12 @@ impl SnapshotManager {
         Ok(())
     }
 
-    fn restore_file_atomically(&self, source: &Path, target: &Path) -> Result<(), SnapshotError> {
+    fn restore_file_atomically(
+        &self,
+        source: &Path,
+        target: &Path,
+        transition: Option<(&Option<FileState>, &Option<FileState>)>,
+    ) -> Result<(), SnapshotError> {
         let lexical_target = self
             .sandbox
             .root()
@@ -776,9 +1027,21 @@ impl SnapshotManager {
         copy_bounded(backup, &mut temporary, MAX_FILE_BYTES)?;
         temporary.as_file().set_permissions(permissions)?;
         temporary.as_file().sync_all()?;
-        temporary
-            .persist(&safe_target)
-            .map_err(|persist_error| persist_error.error)?;
+        if let Some((current, expected)) = transition {
+            // The source and destination can both change during the bounded copy.
+            if file_state(temporary.path())? != *expected {
+                return Err(SnapshotError::Integrity(source.to_owned()));
+            }
+            if safe_target != target || file_state(&safe_target)? != *current {
+                return Err(SnapshotError::Integrity(safe_target));
+            }
+        }
+        if transition.is_some_and(|(current, _)| current.is_none()) {
+            temporary.persist_noclobber(&safe_target)
+        } else {
+            temporary.persist(&safe_target)
+        }
+        .map_err(|error| error.error)?;
         sync_parent(&safe_target)?;
         Ok(())
     }
@@ -849,6 +1112,17 @@ fn sync_parent(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+// The ledger is written immediately before the manifest is published. A crash
+// in between leaves a patch journal but no committed snapshot. A pruned or
+// legacy snapshot has no such journal and its history remains valid.
+pub(crate) fn unpublished_patch(root: &Path, id: &str) -> bool {
+    if !valid_snapshot_id(id) {
+        return false;
+    }
+    let dir = root.join(TRASH_DIR).join(id);
+    dir.join(PATCH).is_file() && !dir.join(MANIFEST_FILE).is_file()
+}
+
 fn valid_snapshot_id(id: &str) -> bool {
     let bytes = id.as_bytes();
     bytes.len() == 19
@@ -886,6 +1160,58 @@ mod tests {
     use super::SnapshotManager;
 
     #[test]
+    fn interrupted_patch_recovers_only_its_own_writes_and_preserves_latest() {
+        for existed in [false, true] {
+            for conflict in [false, true] {
+                let temp = tempdir().unwrap();
+                let root = temp.path().canonicalize().unwrap();
+                let manager = SnapshotManager::new(&root).unwrap();
+                let paths = [root.join("first"), root.join("second")];
+                if existed {
+                    fs::write(&paths[0], "old").unwrap();
+                }
+                let previous = manager.create_snapshot(&paths).unwrap();
+                let mut staged: Vec<_> = paths
+                    .iter()
+                    .map(|_| {
+                        let f = tempfile::Builder::new()
+                            .prefix(".gemlatch-stage-")
+                            .tempfile_in(&root)
+                            .unwrap();
+                        fs::write(f.path(), "patch").unwrap();
+                        f
+                    })
+                    .collect();
+                let mut txn = manager.begin_patch(&paths, &staged).unwrap();
+                let id = txn.id().to_owned();
+                txn.before_write(0).unwrap();
+                staged.remove(0).persist(&paths[0]).unwrap();
+                txn.before_write(1).unwrap();
+                let (_, leftover) = staged.remove(0).keep().unwrap();
+                drop(txn);
+                if conflict {
+                    fs::write(&paths[0], "external").unwrap();
+                }
+                let manager = SnapshotManager::new(&root).unwrap();
+                assert_eq!(manager.most_recent_id().unwrap(), id);
+                let report = manager.restore_snapshot_detailed(None).unwrap();
+                assert!(!leftover.exists());
+                assert_eq!(report.pending, conflict);
+                if conflict {
+                    assert_eq!(fs::read_to_string(&paths[0]).unwrap(), "external");
+                    fs::write(&paths[0], "patch").unwrap();
+                    assert!(!manager.restore_snapshot_detailed(None).unwrap().pending);
+                }
+                assert_eq!(paths[0].exists(), existed);
+                if existed {
+                    assert_eq!(fs::read_to_string(&paths[0]).unwrap(), "old");
+                }
+                assert_eq!(manager.most_recent_id().unwrap(), previous);
+            }
+        }
+    }
+
+    #[test]
     fn snapshot_copy_enforces_budget_while_reading() {
         let mut output = Vec::new();
         super::copy_bounded(&b"12345678"[..], &mut output, 8).unwrap();
@@ -906,7 +1232,11 @@ mod tests {
         let target = temp.path().join("target");
         fs::write(&target, b"retain").unwrap();
         let manager = SnapshotManager::new(temp.path()).unwrap();
-        assert!(manager.restore_file_atomically(&source, &target).is_err());
+        assert!(
+            manager
+                .restore_file_atomically(&source, &target, None)
+                .is_err()
+        );
         assert_eq!(fs::read(&target).unwrap(), b"retain");
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
     }

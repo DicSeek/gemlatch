@@ -112,6 +112,8 @@ pub struct GetPendingTaskArgs {
 #[serde(deny_unknown_fields)]
 pub struct ReportTaskDoneArgs {
     pub task_id: String,
+    /// One-based acceptance attempt. Repeat the same number to retrieve its result. Defaults to 1.
+    pub acceptance_attempt: Option<u32>,
     /// "completed" | "failed" | "needs_input"
     pub status: ReportStatus,
     /// Concise summary of results (truncated safely at 8 KiB).

@@ -19,6 +19,9 @@ const SESSION_REL_PATH: &str = ".mcp-trash/delegate-session.json";
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct WebSessionMeta {
+    pub(super) base_head: Option<String>,
+    pub(super) model_source: Option<String>,
+    pub(super) prompt_truncated_bytes: usize,
     pub(super) ui_mode: Option<String>,
     pub(super) web_model: Option<String>,
 }
@@ -58,6 +61,10 @@ pub(super) struct HealthResponse {
 
 #[derive(Clone, Debug, Deserialize, serde::Serialize)]
 pub(super) struct SubmitResponse {
+    #[serde(default)]
+    pub(super) base_head: Option<String>,
+    #[serde(default)]
+    pub(super) prompt_truncated_bytes: usize,
     pub(super) task_id: String,
     pub(super) seq: u64,
     #[serde(default)]
@@ -135,6 +142,7 @@ pub(super) fn classify_dom_error(err: DomError) -> DelegateError {
         DomError::Selectors(_) => DelegateErrorKind::LocalError,
         DomError::Cdp(_)
         | DomError::InputNotFound
+        | DomError::MentionNotSelected(_)
         | DomError::SendFailed
         | DomError::ApprovalRequired { .. }
         | DomError::AttachmentFailed(_) => DelegateErrorKind::CdpUnavailable,
@@ -330,7 +338,15 @@ pub(super) async fn finalize_remote(
     port: u16,
     task_id: &str,
     input: FinalizeRemoteInput<'_>,
-) -> Result<(), String> {
+) -> Result<TaskStatus, String> {
+    Box::pin(confirm_remote(port, task_id, input)).await
+}
+
+async fn confirm_remote(
+    port: u16,
+    task_id: &str,
+    input: FinalizeRemoteInput<'_>,
+) -> Result<TaskStatus, String> {
     let mut payload = json!({
         "status": input.status,
         "summary": input.summary,
@@ -344,15 +360,48 @@ pub(super) async fn finalize_remote(
     if input.approval_card {
         payload["approval_card"] = Value::Bool(true);
     }
-    post_json::<Value>(
-        port,
-        &format!("/local/tasks/{task_id}/finalize"),
-        &payload,
-        Duration::from_secs(3),
-    )
-    .await
-    .map(|_| ())
-    .map_err(|e| e.to_string())
+    #[derive(Deserialize)]
+    struct Confirmation {
+        task_id: String,
+        status: TaskStatus,
+        seq: u64,
+    }
+    let path = format!("/local/tasks/{task_id}");
+    let limit = Duration::from_secs(3);
+    for attempt in 0..2 {
+        let posted =
+            post_json::<Confirmation>(port, &format!("{path}/finalize"), &payload, limit).await;
+        if let Ok(confirmation) = &posted
+            && confirmation.task_id == task_id
+            && confirmation.status.is_terminal()
+            && confirmation.seq > 0
+        {
+            return Ok(confirmation.status);
+        }
+        let snapshot = crate::local_http::get_json::<TaskEnvelope>(port, &path, limit)
+            .await
+            .map_err(|e| format!("finalization unconfirmed for {task_id}: {e}"))?;
+        if snapshot.task.task_id != task_id {
+            return Err("finalization returned another task ID".into());
+        }
+        if snapshot.task.status.is_terminal() {
+            return Ok(snapshot.task.status);
+        }
+        if attempt == 1
+            || matches!(
+                posted,
+                Err(LocalHttpError::HttpStatus {
+                    status: 400..=499,
+                    ..
+                })
+            )
+        {
+            break;
+        }
+    }
+    Err(format!(
+        "finalization unconfirmed for {task_id}. Check the task status before retrying."
+    ))
 }
 
 fn session_path(root: &Path) -> Option<PathBuf> {

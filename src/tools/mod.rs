@@ -144,15 +144,15 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
             let get_schema = schemars::schema_for!(GetPendingTaskArgs).to_value();
             let get_tool = Tool::new(
                 "get_pending_task",
-                "Read the currently pending delegated task specification, constraints, acceptance criteria and context files. Pure read-only.",
+                "Read the currently pending delegated task specification, constraints, acceptance criteria and context files. First delivery claims the task. Subsequent calls return the active task.",
                 get_schema.as_object().expect("argument schema is an object").clone(),
             )
-            .with_annotations(ToolAnnotations::new().read_only(true).destructive(false));
+            .with_annotations(ToolAnnotations::new().read_only(false).destructive(false));
 
             let report_schema = schemars::schema_for!(ReportTaskDoneArgs).to_value();
             let report_tool = Tool::new(
                 "report_task_done",
-                "Report completion, failure, or clarifying questions for build, test, or untemplated delegated tasks.",
+                "Report completion, failure, or clarifying questions for build, test, or untemplated delegated tasks. Replays reuse acceptance_attempt (default 1). After fixing a failure, supply next_acceptance_attempt as acceptance_attempt.",
                 report_schema.as_object().expect("argument schema is an object").clone(),
             )
             .with_annotations(ToolAnnotations::new().read_only(false).destructive(false).idempotent(true));
@@ -190,6 +190,7 @@ pub struct McpServer {
     workspace: Arc<std::sync::RwLock<Arc<AgentTools>>>,
     guard: ExecutionGuard,
     next_call: Arc<AtomicU64>,
+    definitions: Arc<Vec<Tool>>,
     allow_shell_exec: bool,
     enable_delegate: bool,
     allow_read_image: bool,
@@ -198,14 +199,16 @@ pub struct McpServer {
 struct HeartbeatGuard {
     bus: Arc<TaskBus>,
     tool_name: String,
+    task_id: Option<String>,
     started: std::time::Instant,
     finished: bool,
 }
 
 impl HeartbeatGuard {
-    fn start(bus: Arc<TaskBus>, tool_name: String) -> Self {
-        bus.on_tool_start(&tool_name);
+    fn start(bus: Arc<TaskBus>, tool_name: String, requested: Option<String>) -> Self {
+        let task_id = bus.start_tool(&tool_name, requested.as_deref());
         Self {
+            task_id,
             bus,
             tool_name,
             started: std::time::Instant::now(),
@@ -214,7 +217,8 @@ impl HeartbeatGuard {
     }
     fn finish(mut self, ok: bool) {
         self.finished = true;
-        self.bus.on_tool_finish(
+        self.bus.finish_tool(
+            self.task_id.as_deref(),
             &self.tool_name,
             ok,
             self.started.elapsed().as_millis() as u64,
@@ -225,7 +229,8 @@ impl HeartbeatGuard {
 impl Drop for HeartbeatGuard {
     fn drop(&mut self) {
         if !self.finished {
-            self.bus.on_tool_finish(
+            self.bus.finish_tool(
+                self.task_id.as_deref(),
                 &self.tool_name,
                 false,
                 self.started.elapsed().as_millis() as u64,
@@ -258,6 +263,11 @@ impl McpServer {
             workspace: Arc::new(std::sync::RwLock::new(Arc::new(core))),
             guard,
             next_call: Arc::new(AtomicU64::new(1)),
+            definitions: Arc::new(tool_definitions_with_options(ToolOptions {
+                allow_shell_exec,
+                enable_delegate,
+                allow_read_image,
+            })),
             allow_shell_exec,
             enable_delegate,
             allow_read_image,
@@ -273,6 +283,7 @@ impl McpServer {
             workspace,
             guard,
             next_call: Arc::new(AtomicU64::new(1)),
+            definitions: Arc::new(tool_definitions_with_options(options)),
             allow_shell_exec: options.allow_shell_exec,
             enable_delegate: options.enable_delegate,
             allow_read_image: options.allow_read_image,
@@ -355,7 +366,8 @@ impl McpServer {
                 None,
             ));
         }
-        if !tool_definitions_with_options(self.tool_options())
+        if !self
+            .definitions
             .iter()
             .any(|tool| tool.name == request.name)
         {
@@ -366,9 +378,23 @@ impl McpServer {
             ));
         }
         let core = self.core();
-        let heartbeat = core
-            .task_bus()
-            .map(|bus| HeartbeatGuard::start(bus, request.name.to_string()));
+        let heartbeat = if let Some(bus) = core.task_bus() {
+            let name = request.name.to_string();
+            let requested = request
+                .arguments
+                .as_ref()
+                .and_then(|args| args.get("task_id"))
+                .and_then(|id| id.as_str())
+                .map(str::to_owned);
+            Some(
+                tokio::task::spawn_blocking(move || HeartbeatGuard::start(bus, name, requested))
+                    .await
+                    .map_err(|_| McpError::internal_error("task heartbeat failed", None))?,
+            )
+        } else {
+            None
+        };
+        let task_id = heartbeat.as_ref().and_then(|h| h.task_id.clone());
         // JSON-RPC request IDs can be reused by different stateless clients.
         let id = format!("tool-{}", self.next_call.fetch_add(1, Ordering::Relaxed));
         let cancel = client_cancel.child_token();
@@ -415,21 +441,20 @@ impl McpServer {
         } else {
             HARD_TIMEOUT_MS
         };
-        let output = self.guard.run_with_limit(id, timeout_ms, async move {
+        let output = self.guard.run_for_task(id,task_id, timeout_ms, async move {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Ok(ToolOutput::failure("execution was cancelled", uses_json)),
                 output = async move {
+                    if matches!(request.name.as_ref(),"shell_exec"|"scoped_exec") {
+                        // Supervise async commands independently of the blocking filesystem pool.
+                        return tokio::spawn(dispatch_tool(core,request,worker_cancel)).await.map_err(|_|McpError::internal_error("command worker failed",None))?;
+                    }
                     // Filesystem/AST work must not block the timer or /abort on
                     // a Tokio runtime thread. Blocking I/O cancellation remains
                     // cooperative; commit's non-awaiting atomic section finishes
                     // consistently rather than being interrupted mid-rename.
                     tokio::task::spawn_blocking(move || runtime.block_on(async move {
-                        if is_shell {
-                            // Let the supervised process handle cancellation and
-                            // persist its final audit record even if HTTP drops.
-                            return dispatch_tool(core, request, worker_cancel).await;
-                        }
                         tokio::select! {
                             biased;
                             _ = worker_cancel.cancelled() => Ok(ToolOutput::failure("execution was cancelled", uses_json)),
@@ -640,14 +665,15 @@ impl ServerHandler for McpServer {
         _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         Ok(ListToolsResult::with_all_items(
-            tool_definitions_with_options(self.tool_options()),
+            self.definitions.as_ref().clone(),
         ))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        tool_definitions_with_options(self.tool_options())
-            .into_iter()
+        self.definitions
+            .iter()
             .find(|tool| tool.name == name)
+            .cloned()
     }
 
     async fn call_tool(

@@ -24,13 +24,24 @@ impl AgentTools {
             .task_bus
             .as_ref()
             .ok_or_else(|| problem("delegate task bus is not enabled"))?;
-        let Some(task) = bus.claim_pending_task(args.task_id.as_deref())? else {
+        let Some(response) = bus.claim_prepared(args.task_id.as_deref(), |task| {
+            self.task_payload(task, true)
+        })?
+        else {
             return Ok(serde_json::json!({
                 "has_task": false,
                 "message": "No pending delegated task."
             })
             .to_string());
         };
+        Ok(response)
+    }
+
+    pub fn task_payload(
+        &self,
+        task: &crate::task_bus::TaskRecord,
+        include_context: bool,
+    ) -> Result<String, crate::task_bus::TaskBusError> {
         let read_only = task.template.is_some_and(TaskTemplate::is_read_only);
         let mut template_instructions = task.template.map(|t| t.instructions().to_owned());
         if let (Some(instructions), Some(nonce)) = (&mut template_instructions, &task.nonce) {
@@ -49,7 +60,7 @@ impl AgentTools {
             protocol_parts.push(instr.clone());
         }
         let acceptance_gate_notice = if !read_only && !task.acceptance_commands.is_empty() {
-            let notice = "ACCEPTANCE GATE: When you call report_task_done(status=\"completed\"), the gateway will automatically execute acceptance_commands on the server. If any command fails, the task remains Running and will be returned to you with failure details to fix.".to_owned();
+            let notice = "ACCEPTANCE GATE: report_task_done(status=\"completed\") runs acceptance_commands once per acceptance_attempt (default 1). After fixing a failure, pass next_acceptance_attempt as acceptance_attempt. Repeating a round returns the recorded result. Exhausting the limit ends the task.".to_owned();
             protocol_parts.push(notice.clone());
             Some(notice)
         } else {
@@ -62,12 +73,15 @@ impl AgentTools {
             "template": task.template,
             "template_instructions": template_instructions,
             "prompt": task.prompt,
+            "prompt_truncated_bytes": task.prompt_truncated_bytes,
             "constraints": task.constraints,
             "acceptance_criteria": task.acceptance_criteria,
             "acceptance_commands": task.acceptance_commands,
             "acceptance_cwd": task.acceptance_cwd,
             "acceptance_timeout_sec": task.acceptance_timeout_sec,
             "max_acceptance_retries": task.max_acceptance_retries,
+            "acceptance_attempts": task.acceptance_attempts,
+            "acceptance_pending": task.acceptance_pending,
             "acceptance_gate_notice": acceptance_gate_notice,
             "context_files": task.context_files,
             "allowed_write_globs": task.allowed_write_globs,
@@ -77,8 +91,8 @@ impl AgentTools {
             "base_head": task.base_head,
             "protocol_reminder": protocol_parts.join("\n")
         });
-        if let Some(nonce) = task.nonce {
-            payload["nonce"] = serde_json::Value::String(nonce);
+        if let Some(nonce) = &task.nonce {
+            payload["nonce"] = serde_json::Value::String(nonce.clone());
         }
         let mut count = task.prompt_redactions;
         for field in [
@@ -102,31 +116,59 @@ impl AgentTools {
                 }
             }
         }
-        let mut inline = Vec::new();
-        let mut remaining = self.response_bytes.min(8 * 1024) / 2;
-        for file in task.context_files.iter().take(8) {
-            if remaining == 0 || file.len() > 512 {
-                break;
+        let mut response = json_with_count(payload.clone(), count);
+        if response.len() > self.response_bytes {
+            return Err(crate::task_bus::TaskBusError::InvalidInput(format!(
+                "task response exceeds the configured budget ({} bytes required, {} available); shorten the task or increase max_response_bytes",
+                response.len(),
+                self.response_bytes
+            )));
+        }
+        if !include_context {
+            return Ok(response);
+        }
+        let mut remaining = (self.response_bytes - response.len()).min(4096);
+        let mut context = Vec::new();
+        let mut omitted = Vec::new();
+        for (index, file) in task.context_files.iter().enumerate().take(8) {
+            let mut reason = "unreadable";
+            if file.len() > 512 {
+                reason = "path too long";
+            } else if remaining == 0 {
+                reason = "budget";
+            } else if let Ok(resolved) = self.resolve_read_path(file) {
+                if let Ok(text) = super::helpers::read_text(&resolved.path) {
+                    let (safe, hits) = self
+                        .redactor
+                        .redact_counted(crate::redact::text_kind_for_path(&resolved.path), &text);
+                    let preview =
+                        crate::guard::truncate_utf8(&safe, remaining, "\n[context truncated]");
+                    context.push(serde_json::json!({"path": self.redactor.redact(TextKind::Source,&resolved.display_path),"text":preview}));
+                    payload["context"] = serde_json::json!(context);
+                    let candidate = json_with_count(payload.clone(), count + hits);
+                    if candidate.len() <= self.response_bytes {
+                        count += hits;
+                        response = candidate;
+                        remaining = remaining.saturating_sub(preview.len());
+                        continue;
+                    }
+                    context.pop();
+                    payload["context"] = serde_json::json!(context);
+                    reason = "budget";
+                }
+            } else {
+                reason = "missing or unavailable";
             }
-            if let Ok(resolved) = self.resolve_read_path(file)
-                && let Ok(text) = super::helpers::read_text(&resolved.path)
-            {
-                let (safe, hits) = self
-                    .redactor
-                    .redact_counted(crate::redact::text_kind_for_path(&resolved.path), &text);
-                count += hits;
-                let safe = crate::guard::truncate_utf8(&safe, remaining, "\n[context truncated]");
-                remaining = remaining.saturating_sub(safe.len());
-                inline.push(serde_json::json!({
-                    "path": self.redactor.redact(TextKind::Source, &resolved.display_path),
-                    "text": safe,
-                }));
+            omitted.push(serde_json::json!({"index":index,"reason":reason}));
+        }
+        if !omitted.is_empty() {
+            payload["context_omitted"] = omitted.into();
+            let candidate = json_with_count(payload, count);
+            if candidate.len() <= self.response_bytes {
+                response = candidate;
             }
         }
-        if !inline.is_empty() {
-            payload["context"] = inline.into();
-        }
-        Ok(json_with_count(payload, count))
+        Ok(response)
     }
 
     pub async fn report_task_done(
@@ -163,8 +205,14 @@ impl AgentTools {
             "risk_points": args.risk_points,
         });
         redacted += self.redactor.redact_value(&mut sanitized);
+        if crate::budgets::encode_json(&sanitized, crate::budgets::TASK_INPUT_BYTES).is_err() {
+            return Err(problem(
+                "task report exceeds 1 MiB after encoding; shorten the report",
+            ));
+        }
         let args = ReportTaskDoneArgs {
             task_id: args.task_id,
+            acceptance_attempt: args.acceptance_attempt,
             status: args.status,
             summary: serde_json::from_value(sanitized["summary"].take())?,
             changed_files: serde_json::from_value(sanitized["changed_files"].take())?,
@@ -179,25 +227,29 @@ impl AgentTools {
             ));
         }
         if args.status == ReportStatus::Completed {
-            if task.status == TaskStatus::Completed {
-                return Ok(serde_json::json!({
-                    "recorded": true,
-                    "task_id": task.task_id,
-                    "status": task.status,
-                })
-                .to_string());
-            }
-            if task.status.is_terminal() {
-                return Err(problem(format!(
-                    "task {} is already finalized with status {:?}",
-                    task.task_id, task.status
-                )));
-            }
             if !task.acceptance_commands.is_empty() {
                 let _operation = tokio::select! {
                     _ = cancel.cancelled() => return Err(problem("execution was cancelled")),
                     operation = self.mutation.lock() => operation,
                 };
+                let task = bus.get_task(&args.task_id)?.task;
+                let attempt = args.acceptance_attempt.unwrap_or(1);
+                if let Some(previous) = task
+                    .acceptance_history
+                    .iter()
+                    .find(|a| a.attempt == attempt)
+                {
+                    if !previous.passed {
+                        return Ok(acceptance_failure(&task, previous, redacted));
+                    }
+                    return Ok(acceptance_success(&task, redacted));
+                }
+                if task.status.is_terminal() {
+                    return Err(problem(format!(
+                        "task {} is already finalized with status {:?}",
+                        task.task_id, task.status
+                    )));
+                }
                 self.check_mutation()?;
                 let cwd = if let Some(ref dir) = task.acceptance_cwd {
                     Some(crate::shell::resolve_cwd_with_sandbox(
@@ -211,6 +263,16 @@ impl AgentTools {
                     .acceptance_timeout_sec
                     .clamp(1, 600)
                     .saturating_mul(1000);
+                if task
+                    .acceptance_commands
+                    .iter()
+                    .any(|cmd| cmd.contains(PLACEHOLDER_PREFIX))
+                {
+                    return Err(problem(
+                        "acceptance command contains a redaction placeholder; submit a new task using environment references",
+                    ));
+                }
+                let _acceptance = bus.begin_acceptance(&task.task_id, attempt)?;
                 let gate_started = std::time::Instant::now();
                 let mut results = Vec::with_capacity(task.acceptance_commands.len());
                 for cmd in &task.acceptance_commands {
@@ -218,11 +280,6 @@ impl AgentTools {
                         return Err(problem("execution was cancelled"));
                     }
                     let cmd_started = std::time::Instant::now();
-                    if cmd.contains(PLACEHOLDER_PREFIX) {
-                        return Err(problem(
-                            "acceptance command contains a redaction placeholder; submit a new task using environment references",
-                        ));
-                    }
                     let kind = text_kind_for_command(cmd);
                     let mut res = if let Some(preset_spec) = cmd.strip_prefix("preset:") {
                         let mut parts = preset_spec.split_whitespace();
@@ -346,31 +403,9 @@ impl AgentTools {
                             symbol_summary: symbols,
                         },
                     )?;
-                    return Ok(json_with_count(
-                        serde_json::json!({
-                            "recorded": true,
-                            "task_id": record.task_id,
-                            "status": record.status,
-                            "acceptance_passed": true,
-                            "acceptance_attempts": record.acceptance_attempts,
-                            "isolation_branch": record.isolation_branch,
-                            "symbol_summary": record.report.as_ref().and_then(|report| report.symbol_summary.as_ref()),
-                        }),
-                        redacted,
-                    ));
+                    return Ok(acceptance_success(&record, redacted));
                 }
-                let failure_details = results
-                    .iter()
-                    .filter(|r| !r.passed)
-                    .map(|r| {
-                        format!(
-                            "- command: {}\n  exit_code: {:?}, timed_out: {}\n  output_tail:\n{}",
-                            r.command, r.exit_code, r.timed_out, r.output_tail
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let (record, exhausted, attempt_num) = bus.record_acceptance_failure(
+                let (record, _, _) = bus.record_acceptance_failure(
                     &args.task_id,
                     AcceptanceRecordInput {
                         total_duration_ms,
@@ -384,23 +419,14 @@ impl AgentTools {
                         symbol_summary: None,
                     },
                 )?;
-                let error = if exhausted {
-                    format!(
-                        "ACCEPTANCE GATE EXHAUSTED ({attempt_num}/{}):\n{failure_details}",
-                        record.max_acceptance_retries
-                    )
-                } else {
-                    format!(
-                        "ACCEPTANCE GATE FAILED (attempt {attempt_num}/{}). Task is NOT completed yet (status remains Running). Please fix the failures below and call report_task_done(status=\"completed\") again:\n{failure_details}",
-                        record.max_acceptance_retries
-                    )
-                };
-                return Ok(json_with_count(
-                    serde_json::json!({
-                        "recorded": false, "task_id": record.task_id, "status": record.status, "error": error
-                    }),
+                return Ok(acceptance_failure(
+                    &record,
+                    record.acceptance_history.last().expect("recorded attempt"),
                     redacted,
                 ));
+            }
+            if task.status == TaskStatus::Completed {
+                return Ok(serde_json::json!({"recorded":true,"task_id":task.task_id,"status":task.status}).to_string());
             }
         }
         let symbols = if args.status == ReportStatus::Completed {
@@ -591,4 +617,50 @@ fn json_with_count(mut value: serde_json::Value, count: usize) -> String {
         value["redacted_secrets"] = count.into();
     }
     value.to_string()
+}
+
+fn acceptance_success(task: &crate::task_bus::TaskRecord, redacted: usize) -> String {
+    json_with_count(
+        serde_json::json!({
+            "recorded":true,"task_id":task.task_id,"status":task.status,"acceptance_passed":true,
+            "acceptance_attempts":task.acceptance_attempts,"isolation_branch":task.isolation_branch,
+            "symbol_summary":task.report.as_ref().and_then(|r|r.symbol_summary.as_ref()),
+        }),
+        redacted,
+    )
+}
+fn acceptance_failure(
+    task: &crate::task_bus::TaskRecord,
+    attempt: &crate::task_bus::AcceptanceAttempt,
+    redacted: usize,
+) -> String {
+    let details = attempt
+        .results
+        .iter()
+        .filter(|r| !r.passed)
+        .map(|r| {
+            format!(
+                "- command: {}\n  exit_code: {:?}, timed_out: {}\n  output_tail:\n{}",
+                r.command, r.exit_code, r.timed_out, r.output_tail
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let number = attempt.attempt;
+    let limit = task.max_acceptance_retries;
+    let next = (!task.status.is_terminal()).then_some(task.acceptance_attempts + 1);
+    let message = if number >= limit {
+        format!("ACCEPTANCE GATE EXHAUSTED ({number}/{limit})")
+    } else {
+        format!("ACCEPTANCE GATE FAILED (attempt {number}/{limit})")
+    };
+    let retry = next
+        .map(|n| {
+            format!(" Fix the failures and call report_task_done with acceptance_attempt={n}.")
+        })
+        .unwrap_or_default();
+    json_with_count(
+        serde_json::json!({"recorded":false,"task_id":task.task_id,"status":task.status,"acceptance_attempt":number,"next_acceptance_attempt":next,"error":format!("{message}.{retry}\n{details}")}),
+        redacted,
+    )
 }

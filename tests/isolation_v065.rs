@@ -70,6 +70,7 @@ impl Fixture {
                 base: git(&root, &["rev-parse", "HEAD"]),
                 export_patch_only: patch_only,
                 cargo_target_dir: None,
+                private_cargo_target: false,
             }),
         };
         worktree::create(&lease, &runtime).await.unwrap();

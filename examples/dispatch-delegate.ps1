@@ -50,7 +50,10 @@ param(
 
     [string]$UiMode = $env:GEMLATCH_UI_MODE,
 
-    [string]$WebModel = $env:GEMLATCH_WEB_MODEL,
+    [string]$WebModel = '',
+
+    [ValidateSet('auto', 'everyday', 'deep')]
+    [string]$TaskReasoning,
 
     [string]$GemlatchBin = $env:GEMLATCH_BIN,
 
@@ -256,6 +259,7 @@ if ($CheckOnly) {
         template        = $Template
         ui_mode         = $UiMode
         web_model       = $WebModel
+        task_reasoning  = $TaskReasoning
     }
     Write-Output ($okPayload | ConvertTo-Json -Compress -Depth 4)
     exit 0
@@ -275,6 +279,9 @@ if ($isBatch) {
     }
     if (-not [string]::IsNullOrWhiteSpace($UiMode)) {
         $baseArgs += @('--ui-mode', $UiMode.Trim())
+    }
+    if ($TaskReasoning) {
+        $baseArgs += @('--task-reasoning', $TaskReasoning.ToLowerInvariant())
     }
     if (-not [string]::IsNullOrWhiteSpace($WebModel)) {
         $baseArgs += @('--web-model', $WebModel.Trim())
@@ -382,6 +389,9 @@ if ($isBatch) {
     }
     if (-not [string]::IsNullOrWhiteSpace($UiMode)) {
         $baseArgs += @('--ui-mode', $UiMode.Trim())
+    }
+    if ($TaskReasoning) {
+        $baseArgs += @('--task-reasoning', $TaskReasoning.ToLowerInvariant())
     }
     if (-not [string]::IsNullOrWhiteSpace($WebModel)) {
         $baseArgs += @('--web-model', $WebModel.Trim())
