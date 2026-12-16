@@ -254,6 +254,9 @@ pub(super) struct DelegateArgs {
     /// Run the complete delegation in a background worker and return its ID.
     #[arg(long)]
     pub(super) detach: bool,
+    /// Allow concurrent single-task delegation alongside other concurrent tasks (requires --isolate for write tasks; incompatible with --force, --continue, and --tab-url).
+    #[arg(long, conflicts_with_all = ["force", "continue_chat", "tab_url"])]
+    pub(super) concurrent: bool,
     /// Repeatable allowed workspace-relative safe_patch glob for this task.
     #[arg(long = "allow-write")]
     pub(super) allowed_write_globs: Vec<String>,
@@ -287,6 +290,9 @@ pub(super) struct DelegateArgs {
     /// Reuse the previous Gemini Web chat tab and skip @-mention.
     #[arg(long = "continue", conflicts_with = "new_chat")]
     pub(super) continue_chat: bool,
+    /// Attach to an already-open Gemini Web tab matching this gemini.google.com URL (implies --continue and skips @-mention).
+    #[arg(long = "tab-url", conflicts_with = "new_chat")]
+    pub(super) tab_url: Option<String>,
     /// Cancel any currently active task before submitting this one.
     #[arg(long)]
     pub(super) force: bool,
@@ -334,8 +340,23 @@ pub(super) struct DelegateArgs {
 #[derive(Args)]
 pub(super) struct DelegateBatchArgs {
     /// Path to JSON batch manifest file.
+    #[arg(long, required_unless_present = "resume", conflicts_with = "resume")]
+    pub(super) batch_file: Option<PathBuf>,
+    /// Resume an existing batch from its persisted gateway checkpoint.
+    #[arg(long, conflicts_with = "batch_file")]
+    pub(super) resume: Option<String>,
+    /// Maximum number of concurrent workers (1..=8, default 1).
     #[arg(long)]
-    pub(super) batch_file: PathBuf,
+    pub(super) max_parallel: Option<usize>,
+    /// Commit or reference from which to pin the shared base_head for isolated tasks.
+    #[arg(long)]
+    pub(super) base_ref: Option<String>,
+    /// Export isolated task changes as patches instead of committing them.
+    #[arg(long)]
+    pub(super) export_patch_only: bool,
+    /// Let isolated verification commands share the original Cargo target directory.
+    #[arg(long)]
+    pub(super) share_cargo_target: bool,
     /// Local gemlatch gateway port.
     #[arg(long, default_value_t = 3006)]
     pub(super) port: u16,
@@ -391,6 +412,23 @@ pub(super) enum TaskAction {
         #[arg(long, default_value_t = 3006)]
         port: u16,
         task_id: String,
+        #[arg(long)]
+        abort_inflight: bool,
+    },
+    /// Inspect status of a batch checkpoint (or list all batch checkpoints).
+    BatchStatus {
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        batch_id: Option<String>,
+        /// Show counts by status without prompts or individual task reports.
+        #[arg(long)]
+        summary: bool,
+    },
+    /// Cancel active tasks belonging to a batch and mark its checkpoint cancelled.
+    BatchCancel {
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        batch_id: String,
         #[arg(long)]
         abort_inflight: bool,
     },

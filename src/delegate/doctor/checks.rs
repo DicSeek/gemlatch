@@ -177,7 +177,7 @@ fn delegate_mode_check(
 
 fn cdp_launch_hint(cdp_port: u16) -> String {
     format!(
-        "On Windows, run .\\scripts\\start-chrome.ps1 -CdpPort {cdp_port}. Chrome 136+ requires a dedicated --user-data-dir. Manual PowerShell launch: \
+        "On Windows, run .\\scripts\\start-chrome.ps1 -CdpPort {cdp_port}. It auto-detects Chrome and falls back to Microsoft Edge (msedge.exe) on Windows. Chrome 136+ / Edge requires a dedicated --user-data-dir. Manual PowerShell launch: \
 $chrome = @(\"$env:ProgramFiles\\Google\\Chrome\\Application\\chrome.exe\", \"${{env:ProgramFiles(x86)}}\\Google\\Chrome\\Application\\chrome.exe\", \"$env:LOCALAPPDATA\\Google\\Chrome\\Application\\chrome.exe\") | Where-Object {{ Test-Path $_ }} | Select-Object -First 1; & $chrome --remote-debugging-port={cdp_port} --user-data-dir=\"$env:LOCALAPPDATA\\gemlatch-chrome-profile\" (macOS: open -na \"Google Chrome\" --args --remote-debugging-port={cdp_port} --user-data-dir=\"$HOME/.gemlatch-chrome-profile\"; Linux: google-chrome --remote-debugging-port={cdp_port} --user-data-dir=\"$HOME/.gemlatch-chrome-profile\")"
     )
 }
@@ -571,6 +571,8 @@ mod tests {
         assert_eq!(connection.status, Fail);
         let hint = connection.hint.as_deref().unwrap();
         assert!(hint.starts_with("On Windows, run .\\scripts\\start-chrome.ps1 -CdpPort 9222."));
+        assert!(hint.contains("Microsoft Edge"));
+        assert!(hint.contains("msedge.exe"));
         assert!(hint.contains("--remote-debugging-port=9222"));
         assert!(hint.contains("--user-data-dir"));
         assert!(hint.contains("open -na \"Google Chrome\""));

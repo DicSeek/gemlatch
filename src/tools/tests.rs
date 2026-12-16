@@ -758,4 +758,252 @@ mod mcp_tests {
             "SERVER_INSTRUCTIONS leaked raw host path: {instr}"
         );
     }
+
+    #[test]
+    fn tool_definitions_advertise_task_id_on_every_tool() {
+        let defs = crate::tools::tool_definitions_with_options(crate::tools::ToolOptions {
+            allow_shell_exec: true,
+            enable_delegate: true,
+            allow_read_image: true,
+        });
+        assert!(!defs.is_empty());
+        for tool in &defs {
+            let props = tool
+                .input_schema
+                .get("properties")
+                .and_then(|v| v.as_object())
+                .unwrap_or_else(|| panic!("tool {} missing properties object", tool.name));
+            assert!(
+                props.contains_key("task_id"),
+                "tool {} missing task_id in inputSchema.properties",
+                tool.name
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn swarm_routing_isolates_concurrent_worktrees_and_fails_closed() {
+        let dir = tempdir().unwrap();
+        let default_root = dir.path().join("default");
+        let wt_a = dir.path().join("wt_a");
+        let wt_b = dir.path().join("wt_b");
+        fs::create_dir_all(&default_root).unwrap();
+        fs::create_dir_all(&wt_a).unwrap();
+        fs::create_dir_all(&wt_b).unwrap();
+        fs::write(wt_a.join("file.txt"), "alpha-only\n").unwrap();
+        fs::write(wt_b.join("file.txt"), "beta-only\n").unwrap();
+        let allowlist = dir.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+
+        let bus = std::sync::Arc::new(TaskBus::load(&default_root).unwrap());
+        let default_tools = AgentTools::new(&default_root, &allowlist)
+            .unwrap()
+            .with_task_bus(bus.clone());
+        let req_a: SubmitTaskRequest = serde_json::from_value(serde_json::json!({
+            "prompt": "task A",
+            "allow_concurrent": true,
+            "require_task_id": true
+        }))
+        .unwrap();
+        let req_b: SubmitTaskRequest = serde_json::from_value(serde_json::json!({
+            "prompt": "task B",
+            "allow_concurrent": true,
+            "require_task_id": true
+        }))
+        .unwrap();
+        let rec_a = bus.submit_task(req_a).unwrap();
+        let rec_b = bus.submit_task(req_b).unwrap();
+
+        let tools_a = AgentTools::new(&wt_a, &allowlist)
+            .unwrap()
+            .with_task_bus(bus.clone())
+            .with_bound_task(rec_a.task_id.clone())
+            .with_write_confinement(true);
+        let tools_b = AgentTools::new(&wt_b, &allowlist)
+            .unwrap()
+            .with_task_bus(bus.clone())
+            .with_bound_task(rec_b.task_id.clone())
+            .with_write_confinement(true);
+
+        let registry: crate::tools::TaskToolsRegistry =
+            std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::from([
+                (rec_a.task_id.clone(), std::sync::Arc::new(tools_a)),
+                (rec_b.task_id.clone(), std::sync::Arc::new(tools_b)),
+            ])));
+        let server = McpServer::from_shared_with_registry(
+            std::sync::Arc::new(std::sync::RwLock::new(std::sync::Arc::new(default_tools))),
+            registry.clone(),
+            ExecutionGuard::new(),
+            crate::tools::ToolOptions {
+                allow_shell_exec: false,
+                enable_delegate: true,
+                allow_read_image: false,
+            },
+        );
+        let cancel = CancellationToken::new();
+
+        let call_read = |tid: Option<&str>| {
+            let mut args = serde_json::Map::new();
+            args.insert(
+                "items".into(),
+                serde_json::json!([{"path": "file.txt", "start_line": 1, "end_line": 5}]),
+            );
+            if let Some(id) = tid {
+                args.insert("task_id".into(), serde_json::Value::String(id.into()));
+            }
+            CallToolRequestParams::new("batch_read").with_arguments(args)
+        };
+
+        let resp_a = server
+            .guarded_call(call_read(Some(&rec_a.task_id)), cancel.clone())
+            .await
+            .unwrap();
+        let wire_a = serde_json::to_value(ServerResult::from(resp_a)).unwrap();
+        let text_a = wire_a["content"][0]["text"].as_str().unwrap();
+        assert_ne!(wire_a["isError"], true, "{text_a}");
+        assert!(text_a.contains("alpha-only") && !text_a.contains("beta-only"));
+
+        let resp_b = server
+            .guarded_call(call_read(Some(&rec_b.task_id)), cancel.clone())
+            .await
+            .unwrap();
+        let wire_b = serde_json::to_value(ServerResult::from(resp_b)).unwrap();
+        let text_b = wire_b["content"][0]["text"].as_str().unwrap();
+        assert_ne!(wire_b["isError"], true, "{text_b}");
+        assert!(text_b.contains("beta-only") && !text_b.contains("alpha-only"));
+
+        let mut patch_args = serde_json::Map::new();
+        patch_args.insert("task_id".into(), serde_json::json!(rec_a.task_id));
+        patch_args.insert(
+            "edits".into(),
+            serde_json::json!([{
+                "path": "file.txt",
+                "old_str": "alpha-only",
+                "new_str": "alpha-patched"
+            }]),
+        );
+        let patch_resp = server
+            .guarded_call(
+                CallToolRequestParams::new("safe_patch").with_arguments(patch_args),
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+        let patch_wire = serde_json::to_value(ServerResult::from(patch_resp)).unwrap();
+        assert_ne!(patch_wire["isError"], true, "{patch_wire}");
+        assert_eq!(
+            fs::read_to_string(wt_a.join("file.txt")).unwrap(),
+            "alpha-patched\n"
+        );
+        assert_eq!(
+            fs::read_to_string(wt_b.join("file.txt")).unwrap(),
+            "beta-only\n"
+        );
+
+        let missing = server
+            .guarded_call(call_read(None), cancel.clone())
+            .await
+            .unwrap();
+        let missing_wire = serde_json::to_value(ServerResult::from(missing)).unwrap();
+        assert_eq!(missing_wire["isError"], true);
+        assert!(
+            missing_wire["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("task_id is required")
+        );
+
+        let unknown = server
+            .guarded_call(call_read(Some("t_unknown")), cancel.clone())
+            .await
+            .unwrap();
+        let unknown_wire = serde_json::to_value(ServerResult::from(unknown)).unwrap();
+        assert_eq!(unknown_wire["isError"], true);
+        assert!(
+            unknown_wire["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("unknown task_id")
+        );
+
+        bus.cancel_task(&rec_b.task_id).unwrap();
+        registry.write().unwrap().remove(&rec_b.task_id);
+        let terminal = server
+            .guarded_call(call_read(Some(&rec_b.task_id)), cancel)
+            .await
+            .unwrap();
+        let terminal_wire = serde_json::to_value(ServerResult::from(terminal)).unwrap();
+        assert_eq!(terminal_wire["isError"], true);
+        assert!(
+            terminal_wire["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("already finalized")
+        );
+    }
+
+    #[tokio::test]
+    async fn isolated_unrestricted_agent_tools_rejects_external_write() {
+        let dir = tempdir().unwrap();
+        let wt = dir.path().join("wt");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&wt).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let external_existing = outside.join("secret.txt");
+        let external_new = outside.join("new.txt");
+        fs::write(&external_existing, "untouched").unwrap();
+        let allowlist = dir.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+
+        let tools = AgentTools::new_with_options(&wt, &allowlist, true, vec![allowlist.clone()])
+            .unwrap()
+            .with_isolation("iso-branch".into(), None);
+        assert!(tools.is_unrestricted());
+        assert!(tools.confines_writes_to_root());
+
+        let cancel = CancellationToken::new();
+        let edit_out = tools
+            .safe_patch(
+                crate::tools::SafePatchArgs {
+                    edits: vec![crate::tools::PatchEdit {
+                        path: external_existing.to_string_lossy().into_owned(),
+                        old_str: "untouched".into(),
+                        new_str: "pwned".into(),
+                        expect: None,
+                        expected_sha256: None,
+                        create: false,
+                    }],
+                    verify: None,
+                },
+                cancel.clone(),
+            )
+            .await;
+        assert!(
+            edit_out.contains("isolated workspace confines writes to the task worktree root"),
+            "{edit_out}"
+        );
+        assert_eq!(fs::read_to_string(&external_existing).unwrap(), "untouched");
+
+        let create_out = tools
+            .safe_patch(
+                crate::tools::SafePatchArgs {
+                    edits: vec![crate::tools::PatchEdit {
+                        path: external_new.to_string_lossy().into_owned(),
+                        old_str: String::new(),
+                        new_str: "pwned".into(),
+                        expect: None,
+                        expected_sha256: None,
+                        create: true,
+                    }],
+                    verify: None,
+                },
+                cancel,
+            )
+            .await;
+        assert!(
+            create_out.contains("isolated workspace confines writes to the task worktree root"),
+            "{create_out}"
+        );
+        assert!(!external_new.exists());
+    }
 }

@@ -46,6 +46,7 @@ pub(super) struct WorkspaceManager {
         std::collections::HashMap<PathBuf, gemlatch::runtime_state::WorkspaceLock>,
     >,
     pub(super) current: Arc<std::sync::RwLock<Arc<AgentTools>>>,
+    pub(super) task_tools: gemlatch::tools::TaskToolsRegistry,
     pub(super) switch_lock: tokio::sync::Mutex<()>,
     pub(super) allowlist_path: PathBuf,
     pub(super) key_file_path: PathBuf,
@@ -72,6 +73,29 @@ impl WorkspaceManager {
             let lock = gemlatch::runtime_state::WorkspaceLock::acquire(entry.key())?;
             entry.insert(lock);
         }
+        Ok(())
+    }
+
+    pub(super) fn sync_workspace_locks(&self) -> std::io::Result<()> {
+        let mut keep = std::collections::HashSet::new();
+        keep.insert(self.current_tools().root().to_path_buf());
+        if let Some(runtime) = &self.runtime {
+            for lease in runtime.all_leases()? {
+                if let Ok(orig) = std::fs::canonicalize(&lease.original_root) {
+                    keep.insert(orig);
+                }
+                if lease.active_root.is_dir()
+                    && let Ok(active) = std::fs::canonicalize(&lease.active_root)
+                {
+                    keep.insert(active);
+                }
+            }
+        }
+        let mut locks = self
+            .workspace_lock
+            .lock()
+            .map_err(|_| std::io::Error::other("workspace lock poisoned"))?;
+        locks.retain(|root, _| keep.contains(root));
         Ok(())
     }
 
@@ -114,7 +138,8 @@ impl WorkspaceManager {
         new_root: &Path,
     ) -> Result<Value, (StatusCode, Json<Value>)> {
         let _switch_guard = self.switch_lock.lock().await;
-        if let Some(lease) = self.managed_lease()? {
+        let leases = self.all_managed_leases()?;
+        if let Some(lease) = leases.first() {
             return Err(super::managed::workspace_conflict(format!(
                 "workspace is leased to task {}",
                 lease.task_id
@@ -122,12 +147,16 @@ impl WorkspaceManager {
         }
         let current = self.current_tools();
         if let Some(bus) = current.task_bus() {
-            if let Some(active_id) = bus.active_task_id() {
+            if bus.active_task_count() > 0 {
+                let active_id = bus.active_task_id();
                 return Err((
                     StatusCode::CONFLICT,
                     Json(json!({
                         "error": "workspace_busy",
-                        "message": format!("cannot switch workspace while task {active_id} is active"),
+                        "message": format!(
+                            "cannot switch workspace while task {} is active",
+                            active_id.as_deref().unwrap_or("unknown")
+                        ),
                         "active_task_id": active_id,
                     })),
                 ));
@@ -142,6 +171,11 @@ impl WorkspaceManager {
                     })),
                 ));
             }
+        }
+        if !self.task_tools.read().expect("task_tools lock").is_empty() {
+            return Err(super::managed::workspace_conflict(
+                "cannot switch workspace while concurrent tasks are registered",
+            ));
         }
         let Ok(_mutation_guard) = current.mutation_lock().try_lock() else {
             return Err((
@@ -195,10 +229,7 @@ impl WorkspaceManager {
         let next_tools = self.build_tools(new_root).map_err(|error| {
             // A failed switch must not reserve the candidate workspace. Keep
             // the current root protected while releasing the temporary claim.
-            self.workspace_lock
-                .lock()
-                .expect("workspace lock mutex")
-                .retain(|root, _| root == current.root());
+            let _ = self.sync_workspace_locks();
             (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "error": "workspace_init_failed", "message": error.to_string() })),
@@ -208,10 +239,7 @@ impl WorkspaceManager {
             .display()
             .to_string();
         self.replace_tools(next_tools);
-        self.workspace_lock
-            .lock()
-            .expect("workspace lock mutex")
-            .retain(|root, _| root == self.current_tools().root());
+        let _ = self.sync_workspace_locks();
         let fs_mode = if self.unrestricted_fs {
             "unrestricted"
         } else {
@@ -298,6 +326,38 @@ pub(super) fn app_with_max_mcp_body(
                 } else {
                     "sandbox"
                 };
+                let all_leases = state.manager.all_managed_leases();
+                let lease_error = all_leases.as_ref().err().map(|(_, body)| body.0.clone());
+                let leases_vec = all_leases.unwrap_or_default();
+                let active_leases: Vec<Value> = leases_vec
+                    .iter()
+                    .map(|lease| {
+                        json!({
+                            "task_id": lease.task_id,
+                            "branch": lease.isolation.as_ref().map(|iso| iso.branch.as_str()),
+                            "expires_at": lease.expires_at.to_rfc3339(),
+                        })
+                    })
+                    .collect();
+                let isolation_lease = leases_vec.into_iter().next().and_then(|lease| {
+                    lease.isolation.map(|isolation| {
+                        json!({
+                            "task_id": lease.task_id,
+                            "branch": isolation.branch,
+                            "expires_at": lease.expires_at.to_rfc3339(),
+                        })
+                    })
+                });
+                let legacy_lease_active = state
+                    .manager
+                    .runtime
+                    .as_ref()
+                    .is_some_and(|r| r.legacy_lease().ok().flatten().is_some());
+                let recovery_diagnostics = state
+                    .manager
+                    .runtime
+                    .as_ref()
+                    .map_or_else(Vec::new, |r| r.all_recovery_diagnostics().unwrap_or_default());
                 Json(json!({
                     "status": "ok",
                     "version": env!("CARGO_PKG_VERSION"),
@@ -310,15 +370,17 @@ pub(super) fn app_with_max_mcp_body(
                     "managed_recovery": state.manager.runtime.as_ref().map(|runtime| match runtime.recovery_diagnostic() {
                         Ok(value) => json!(value), Err(error) => json!({"status": "blocked", "reason": error.to_string()})
                     }),
-                    "lease_error": state.manager.managed_lease().err().map(|(_, body)| body.0),
-                    "isolation_lease": state.manager.managed_lease().ok().flatten().and_then(|lease| {
-                        lease.isolation.map(|isolation| json!({"task_id": lease.task_id, "branch": isolation.branch, "expires_at": lease.expires_at.to_rfc3339()}))
-                    }),
+                    "recovery_diagnostics": recovery_diagnostics,
+                    "lease_error": lease_error,
+                    "isolation_lease": isolation_lease,
+                    "active_leases": active_leases,
+                    "legacy_lease_active": legacy_lease_active,
                     "extra_read_roots_count": tools.read_roots().len(),
                     "root": root_display,
                     "fs_mode": fs_mode,
                     "unrestricted_fs": unrestricted_fs,
                     "active_task_id": bus.as_ref().and_then(|b| b.active_task_id()),
+                    "active_task_ids": bus.as_ref().map_or_else(Vec::new, |b| b.active_task_ids()),
                     "in_flight_calls": bus.as_ref().map_or(0, |b| b.in_flight_calls()),
                 }))
             }),
@@ -387,6 +449,7 @@ pub(super) fn app_with_max_mcp_body(
                 };
                 Ok(Json(json!({
                     "active_task_id": bus.active_task_id(),
+                    "active_task_ids": bus.active_task_ids(),
                     "in_flight_calls": bus.in_flight_calls(),
                     "latest": bus.latest_task().map(|snapshot| bus.public_snapshot(snapshot)),
                     "ledger_summary": srv.ledger_summary(),
@@ -431,12 +494,17 @@ pub(super) fn app_with_max_mcp_body(
                 let req = body.map(|Json(v)| v).unwrap_or_default();
                 let abort=req.abort_inflight;
                 match bus.cancel_with_transition(&id) {
-                    Ok((record,changed)) => Ok(Json(json!({
-                        "task_id": record.task_id,
-                        "status": record.status,
-                        "seq":record.seq,
-                        "aborted_inflight": if abort && changed {srv.execution_guard().cancel_task(&id)} else {0},
-                    }))),
+                    Ok((record,changed)) => {
+                        if record.status.is_terminal() && !record.managed {
+                            state.manager.task_tools.write().expect("task_tools lock").remove(&id);
+                        }
+                        Ok(Json(json!({
+                            "task_id": record.task_id,
+                            "status": record.status,
+                            "seq":record.seq,
+                            "aborted_inflight": if abort && changed {srv.execution_guard().cancel_task(&id)} else {0},
+                        })))
+                    }
                     Err(error) => Err((task_bus_status(&error), Json(json!({ "error": error.to_string() })))),
                 }
             }),
@@ -450,12 +518,17 @@ pub(super) fn app_with_max_mcp_body(
                 };
                 let abort=req.abort_inflight;
                 match bus.finalize_with_transition(&id, req) {
-                    Ok((record,changed)) => Ok(Json(json!({
-                        "task_id": record.task_id,
-                        "status": record.status,
-                        "seq":record.seq,
-                        "aborted_inflight": if abort && changed {srv.execution_guard().cancel_task(&id)} else {0},
-                    }))),
+                    Ok((record,changed)) => {
+                        if record.status.is_terminal() && !record.managed {
+                            state.manager.task_tools.write().expect("task_tools lock").remove(&id);
+                        }
+                        Ok(Json(json!({
+                            "task_id": record.task_id,
+                            "status": record.status,
+                            "seq":record.seq,
+                            "aborted_inflight": if abort && changed {srv.execution_guard().cancel_task(&id)} else {0},
+                        })))
+                    }
                     Err(error) => Err((task_bus_status(&error), Json(json!({ "error": error.to_string() })))),
                 }
             }),

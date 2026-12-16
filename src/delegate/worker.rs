@@ -21,13 +21,20 @@ use super::{
 
 const MAX_WORKER_PACKET: usize = 2 * 1024 * 1024;
 
+pub(super) async fn run_managed_foreground(
+    opts: DelegateOptions,
+) -> Result<DelegateReport, DelegateError> {
+    let prepared = Box::pin(prepare_delegate(opts)).await?;
+    Box::pin(finish(prepared)).await
+}
+
 pub(super) async fn run_managed(
     opts: DelegateOptions,
 ) -> Result<Option<DelegateReport>, DelegateError> {
-    let prepared = Box::pin(prepare_delegate(opts)).await?;
-    if !prepared.opts.detach {
-        return Box::pin(finish(prepared)).await.map(Some);
+    if !opts.detach {
+        return Box::pin(run_managed_foreground(opts)).await.map(Some);
     }
+    let prepared = Box::pin(prepare_delegate(opts)).await?;
     let id = &prepared.submitted.task_id;
     match spawn_worker(&prepared) {
         Ok(pid) => {
@@ -243,6 +250,7 @@ fn failure_report(id: &str, error: &DelegateError) -> DelegateReport {
         exit_reason: error.kind.reason().into(),
         summary: error.message.clone(),
         retry_after_sec: error.retry_after_sec,
+        send_phase: error.send_phase.clone(),
         ..Default::default()
     }
 }

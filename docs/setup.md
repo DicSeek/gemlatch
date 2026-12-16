@@ -7,7 +7,7 @@
 - **Rust Toolchain**: Rust `1.96+` (Edition `2024`; required only when building from source — prebuilt releases do not need Rust).
 - **Public HTTPS Tunnel CLI**: [ngrok](https://ngrok.com/) (**recommended** — includes a free static domain on signup and avoids Cloudflare rate limits during frequent tool calls) or [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) in `PATH` (or placed in the extraction/repo root on Windows).
 - **Gemini Web Account**: use a personal Google account, enable Gemini Apps Activity / History, and check for Developer Mode (`gemini.google.com/devmode`). See [Google's Custom Connected Apps documentation](https://support.google.com/gemini/answer/17209137).
-- **Subagent Delegation (optional)**: Chrome started with loopback `--remote-debugging-port=9222` and a dedicated `--user-data-dir=<path>` (since Chrome 136, the default profile silently ignores `--remote-debugging-port`; sign in once in that profile).
+- **Subagent Delegation (optional)**: Chrome (or Microsoft Edge as automatic fallback via `scripts/start-chrome.ps1` using a separate `gemlatch-edge-profile`) started with loopback `--remote-debugging-port=9222` and a dedicated `--user-data-dir=<path>` (since Chrome 136, the default profile silently ignores `--remote-debugging-port`; sign in once in that profile). `scripts/start-chrome.ps1` and `--new-chat` open `https://gemini.google.com/app?hl=en` to keep UI text English, though Google Account language **English (United States)** is still required for `</> Developer Mode`.
 
 (Availability reference: US region and age 18+ may affect access. Check whether Developer Mode is actually available for your account; the language setting alone does not guarantee access.)
 
@@ -53,7 +53,7 @@ Runtime artifacts (`.runtime/secret.key`, `.runtime/current-mcp-url.txt`, logs, 
 .\scripts\start.ps1 -Workspace "D:\path\to\your\project" -Tunnel ngrok           # Force ngrok (pass -NgrokDomain <domain> once to save to .runtime/ngrok-domain.txt)
 .\scripts\start.ps1 -Workspace "D:\path\to\your\project" -Tunnel cloudflared     # Force cloudflared Quick Tunnel
 .\scripts\start.ps1 -Workspace "D:\path\to\your\project" -EnableDelegate         # Subagent delegation (10 tools, -Tunnel auto; double-clicking start-delegate.bat also auto-launches debug Chrome 9222)
-.\scripts\start-chrome.ps1                                                       # Launch Chrome 136+ with CDP 9222 and dedicated profile
+.\scripts\start-chrome.ps1                                                       # Launch Chrome (or fallback to Edge with gemlatch-edge-profile) on CDP 9222 at https://gemini.google.com/app?hl=en
 .\gemlatch.exe install-rule --agent antigravity --mention <AppName>              # Install host-agent delegation rule (antigravity | claude | cursor)
 .\scripts\start.ps1 -Workspace "D:\path\to\your\project" -TunnelProtocol http2   # Use HTTP/2 for cloudflared if UDP 7844 (QUIC) is blocked
 .\scripts\stop.ps1                                                               # Stop gateway & tunnel (removes current-mcp-url.txt, keeps secret.key)

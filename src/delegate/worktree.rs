@@ -107,6 +107,18 @@ pub async fn prepare(root: &Path, id: &str, request: &ManagedTaskRequest) -> io:
     Ok(lease)
 }
 
+#[cfg(windows)]
+fn windows_cache_root(base: PathBuf) -> io::Result<PathBuf> {
+    let probe = tempfile::Builder::new()
+        .prefix("gemlatch-cache-")
+        .tempdir_in(&base)?;
+    let resolved = fs::canonicalize(probe.path())?;
+    let physical = resolved
+        .parent()
+        .ok_or_else(|| io::Error::other("invalid cache parent"))?;
+    Ok(physical.to_owned())
+}
+
 fn cache_dir() -> io::Result<PathBuf> {
     if let Some(path) = env::var_os("GEMLATCH_WORKTREE_CACHE") {
         let path = PathBuf::from(path);
@@ -130,6 +142,10 @@ fn cache_dir() -> io::Result<PathBuf> {
     let base = base
         .filter(|base| base.is_absolute())
         .ok_or_else(|| io::Error::other("could not resolve the local worktree cache"))?;
+    // Packaged Windows hosts can redirect new children of an existing LocalAppData
+    // directory into a different physical parent. Select the physical cache upfront.
+    #[cfg(windows)]
+    let base = windows_cache_root(base)?;
     Ok(base.join("gemlatch").join("worktrees"))
 }
 
@@ -352,7 +368,18 @@ async fn collect_preserved(
     let delivery = tree_diff(isolation, runtime, &deliverable_tree, &scopes, true).await?;
     let delivery_path = private.join("delivery.patch");
     private_write(&delivery_path, delivery.as_bytes())?;
-    let delivery_tree = replay_patch(isolation, runtime, &delivery_path).await?;
+    // Identical bytes applied to the same base already rebuilt full_tree above.
+    // Check the persisted delivery before reusing that verification.
+    let delivery_tree = if delivery == patch {
+        if crate::budgets::read_file(&delivery_path, MAX_PATCH_BYTES)? != patch.as_bytes() {
+            return Err(io::Error::other(
+                "saved delivery patch changed during verification",
+            ));
+        }
+        rebuilt
+    } else {
+        replay_patch(isolation, runtime, &delivery_path).await?
+    };
     result.delivery_tree = Some(delivery_tree.clone());
     result.delivery_patch_path = Some(delivery_path);
     let stat = checked(

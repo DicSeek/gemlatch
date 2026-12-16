@@ -64,6 +64,7 @@ jobs:
           node-version: '24'
       - run: node tests/gemini_probe_fixtures.js
       - run: node tests/gemini_mode_fixtures.js
+      - run: node tests/gemini_mention_fixtures.js
       - run: python3 tests/release_receipts_test.py
 
   msrv:

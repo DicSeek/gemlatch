@@ -1,5 +1,29 @@
 # Changelog / 更新说明
 
+## 0.7.0 (2026-12-16)
+
+- **Swarm Mode — 蜂群并发模式（最高 8 路并发）**：
+  - **单任务独立并发与增量唤醒（`gemlatch delegate --concurrent`）**：支持主 Agent（Antigravity / Claude Code / Cursor）并行拉起多个独立后台委派，任意一个任务完工即立刻返回并唤醒主 Agent 推进下一步，其余任务继续后台运行，消除批处理木桶效应（并发写任务强制 `--isolate`，与 `--force` / `--continue` / `--tab-url` 互斥）。
+  - **批量 DAG 蜂群编排（`gemlatch delegate-batch --max-parallel 1..=8`）**：默认保持串行 `1`，显式开启并发后支持 Manifest v2 声明式 `depends_on` DAG 依赖、`exclusive_group` 互斥组、`access` 读写分层与 `allow_write` 重叠预检；并发写任务自动固定同一共享 `base_head` SHA 并检出各自独立 `git worktree`，即便在 `--unrestricted-fs` 下仍强制锁定写入根围栏。
+  - **单一 MCP 端点多任务路由**：全量 MCP 工具 schema 新增可选 `task_id` 参数，蜂群/多活跃任务模式下强制按 `task_id` 精确绑定专属 `AgentTools` 与任务总线上下文，缺失或不匹配 fail-closed，彻底杜绝跨任务串线（**升级提示**：老用户在启用蜂群模式前需回 Gemini Web Developer Mode 刷新并重新保存一次 Custom App）。
+  - **跨进程 CDP 标签页原子租约与前台派发互斥锁（`cdp_lease`）**：自动复用空闲 `/app` 页或通过 CDP `/json/new` 自动开新页并加跨进程文件锁；仅把选模式/模型/`@mention`/发送短阶段串行化并错峰（`GEMLATCH_SWARM_STAGGER_MS`，默认 `2000ms`），发送后全部标签页真正并行生成与并行调用 MCP 工具；会话按任务隔离至 `.mcp-trash/delegate-sessions/<task_id>.json`。
+  - **检查点断点续跑与防重放安全**：批次断点落盘于 `.runtime/<port>/batches/<batch_id>.json`（≥64 KiB 清单外置 `<sha256>.manifest` 并校验哈希），新增 `--resume <batch-id>`、`gemlatch task batch-status [<batch-id>] [--summary]` 与 `gemlatch task batch-cancel <batch-id> [--abort-inflight]`；遇限流（`15`）、CAPTCHA、登录门或 Allow/Deny 卡（`4`）立即暂停新派发并保全已完成结果；发送结果不明记录 `send_state_unknown` 永不自动重发。
+- **Gemini Web `@mention` v2 与前端 DOM 适配加固**：拆分 `prepare_prompt` / `submit_prepared_prompt` 并增强 `@mention` 选项与 chip 识别、光标收拢及脱敏诊断；`selectors.toml` 支持 `mention_chip` / `mention_option` 覆盖，并新增离线回归固件 `tests/gemini_mention_fixtures.js`。
+- **Windows Edge 自动回退与英文界面默认入口**：`scripts/start-chrome.ps1` 默认打开 `https://gemini.google.com/app?hl=en`，未找到 Chrome 时自动回退到 Microsoft Edge（`msedge.exe`）并使用独立 `gemlatch-edge-profile`，同步更新 `gemlatch doctor` 提示。
+- **派单脚本全面同步**：`examples/dispatch-delegate.ps1` 与 `examples/dispatch-delegate.sh` 新增 `-Concurrent` / `--concurrent`、`-MaxParallel` / `--max-parallel`（`1..=8`）、`-Resume` / `--resume`、`-BaseRef`、`-ExportPatchOnly`、`-ShareCargoTarget` 与 `-TaskReasoning` 支持，且默认 `$WebModel` 为空以免覆盖按难度/任务项选择的模型策略。
+
+### English Summary (0.7.0)
+
+- **Swarm Mode (up to 8 concurrent workers, default `1`)**:
+  - **Standalone incremental concurrency (`gemlatch delegate --concurrent`)**: lets host agents launch multiple independent background delegations in parallel and proceed immediately as each task finishes while siblings keep running (`--isolate` required for concurrent writes; incompatible with `--force`, `--continue`, and `--tab-url`).
+  - **Declarative DAG batch swarm (`gemlatch delegate-batch --max-parallel 1..=8`)**: Manifest v2 adds `depends_on`, `exclusive_group`, `access: "read_only" | "write"`, overlap preflight checks, pinned shared `base_head`, isolated worktrees with forced write-root containment (even under `--unrestricted-fs`), and read-only enforcement.
+  - **Single `/mcp/<key>` multi-task routing**: all MCP tool schemas accept optional `task_id` (mandatory in concurrent mode) to bind every call fail-closed to its per-task `AgentTools` context. Existing users should refresh/re-save their Custom App once in Gemini Web Developer Mode before using concurrent mode.
+  - **Cross-process CDP tab leasing & UI dispatch lock (`cdp_lease`)**: atomic per-target leases, automatic `/json/new` tab creation, serialized short foreground dispatch with stagger (`GEMLATCH_SWARM_STAGGER_MS`, default `2000ms`), and per-task sessions under `.mcp-trash/delegate-sessions/<task_id>.json`.
+  - **Checkpoints, resume & non-replay safety**: durable batch checkpoints under `.runtime/<port>/batches/<batch_id>.json` (external `<sha256>.manifest` with hash verification for >=64 KiB manifests), `--resume`, `gemlatch task batch-status [--summary]`, `gemlatch task batch-cancel`, immediate pause on rate limits (`15`) / human blocks (`4`), and `send_state_unknown` non-replay protection.
+- **Gemini Web `@mention` v2 hardening**: split prompt preparation/submission, stronger mention option & chip verification, sanitized diagnostics, `mention_chip` selector override, and `tests/gemini_mention_fixtures.js`.
+- **Windows Edge fallback & English entry URL**: `scripts/start-chrome.ps1` defaults to `https://gemini.google.com/app?hl=en` and falls back to Microsoft Edge with `gemlatch-edge-profile` when Chrome is absent.
+- **Dispatch script parity**: `examples/dispatch-delegate.ps1` and `.sh` support `--concurrent`, `--max-parallel 1..=8`, `--resume`, isolation flags, and `--task-reasoning` with empty default web model.
+
 ## 0.6.8 (2026-12-15)
 
 - **Patch recovery / 补丁恢复** — Journal writes before replacement, preserve concurrent edits during recovery and report blocked or compensated operations as errors. / 逐文件记录写入进度，恢复时保留外部编辑，遇到冲突或已补偿时返回错误。

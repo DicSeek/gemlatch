@@ -73,6 +73,10 @@ pub struct FullDelegateReport {
     pub model_source: Option<String>,
     #[serde(default)]
     pub prompt_truncated_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_phase: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -127,6 +131,10 @@ pub struct DelegateReport {
     pub model_source: Option<String>,
     #[serde(default)]
     pub prompt_truncated_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_phase: Option<String>,
 }
 
 impl DelegateReport {
@@ -217,6 +225,8 @@ impl DelegateReport {
             &mut self.ui_mode,
             &mut self.web_model,
             &mut self.model_source,
+            &mut self.target_id,
+            &mut self.send_phase,
         ]
         .into_iter()
         .flatten()
@@ -387,6 +397,8 @@ pub(super) fn assemble_and_persist_reports(
     let chat_url = ctx.chat_url.as_deref().map(safe);
     let ui_mode = ctx.web_meta.ui_mode.as_deref().map(safe);
     let web_model = ctx.web_meta.web_model.as_deref().map(safe);
+    let target_id = ctx.web_meta.target_id.as_deref().map(safe);
+    let send_phase = ctx.web_meta.send_phase.as_deref().map(safe);
     let requested_models = ctx
         .requested_models
         .iter()
@@ -429,6 +441,8 @@ pub(super) fn assemble_and_persist_reports(
         retry_after_sec: None,
         model_source: ctx.web_meta.model_source.clone(),
         prompt_truncated_bytes: ctx.web_meta.prompt_truncated_bytes,
+        target_id: target_id.clone(),
+        send_phase: send_phase.clone(),
         ..Default::default()
     };
     let saved_to_requested_path = persist_with_recovery(
@@ -487,6 +501,8 @@ pub(super) fn assemble_and_persist_reports(
         retry_after_sec: None,
         model_source: ctx.web_meta.model_source.clone(),
         prompt_truncated_bytes: ctx.web_meta.prompt_truncated_bytes,
+        target_id,
+        send_phase,
         ..Default::default()
     };
     ReportPersistence {
@@ -529,6 +545,8 @@ pub fn update_managed_full_report(path: &Path, compact: &DelegateReport) -> io::
                 blockers: compact.blockers.clone(),
                 partial_output: compact.partial_output,
                 web_reply_excerpt: compact.web_reply_excerpt.clone(),
+                target_id: compact.target_id.clone(),
+                send_phase: compact.send_phase.clone(),
                 ..Default::default()
             },
             Err(error) => return Err(error),
@@ -540,6 +558,12 @@ pub fn update_managed_full_report(path: &Path, compact: &DelegateReport) -> io::
     full.report_copy_pending_since = compact.report_copy_pending_since;
     full.model_source.clone_from(&compact.model_source);
     full.prompt_truncated_bytes = compact.prompt_truncated_bytes;
+    if compact.target_id.is_some() {
+        full.target_id.clone_from(&compact.target_id);
+    }
+    if compact.send_phase.is_some() {
+        full.send_phase.clone_from(&compact.send_phase);
+    }
     if full.status != compact.status || full.summary.is_empty() {
         full.summary.clone_from(&compact.summary);
         full.changed_files.clone_from(&compact.changed_files);
