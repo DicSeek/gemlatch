@@ -130,6 +130,88 @@ fn task_reasoning_selects_task_mode_models_and_conflicts_with_web_model() {
     assert!(conflict.is_err());
 }
 
+#[test]
+fn delegate_concurrent_flag_parsing_and_conflicts() {
+    let ok_recon = Cli::try_parse_from([
+        "gemlatch",
+        "delegate",
+        "--prompt",
+        "scan module",
+        "--template",
+        "recon",
+        "--concurrent",
+    ])
+    .unwrap();
+    let Some(Commands::Delegate(args)) = ok_recon.command else {
+        panic!("expected delegate command");
+    };
+    assert!(args.concurrent);
+
+    for conflicting_flag in [
+        vec!["--force"],
+        vec!["--continue"],
+        vec!["--tab-url", "https://gemini.google.com/app/abc123"],
+    ] {
+        let mut argv = vec!["gemlatch", "delegate", "--prompt", "task", "--concurrent"];
+        argv.extend(conflicting_flag);
+        assert!(
+            Cli::try_parse_from(argv).is_err(),
+            "expected --concurrent conflict"
+        );
+    }
+}
+
+#[test]
+fn delegate_tab_url_cli_parsing_and_new_chat_conflict() {
+    let cli_with_continue = Cli::try_parse_from([
+        "gemlatch",
+        "delegate",
+        "--prompt",
+        "task",
+        "--continue",
+        "--tab-url",
+        "https://gemini.google.com/app/abc123",
+    ])
+    .unwrap();
+    let Some(Commands::Delegate(args)) = cli_with_continue.command else {
+        panic!("expected delegate command");
+    };
+    assert!(args.continue_chat);
+    assert_eq!(
+        args.tab_url.as_deref(),
+        Some("https://gemini.google.com/app/abc123")
+    );
+
+    let cli_tab_only = Cli::try_parse_from([
+        "gemlatch",
+        "delegate",
+        "--prompt",
+        "task",
+        "--tab-url",
+        "https://gemini.google.com/app/abc123",
+    ])
+    .unwrap();
+    let Some(Commands::Delegate(args)) = cli_tab_only.command else {
+        panic!("expected delegate command");
+    };
+    assert!(!args.continue_chat);
+    assert_eq!(
+        args.tab_url.as_deref(),
+        Some("https://gemini.google.com/app/abc123")
+    );
+
+    let conflict = Cli::try_parse_from([
+        "gemlatch",
+        "delegate",
+        "--prompt",
+        "task",
+        "--new-chat",
+        "--tab-url",
+        "https://gemini.google.com/app/abc123",
+    ]);
+    assert!(conflict.is_err());
+}
+
 async fn send_raw_http(addr: SocketAddr, request: &str) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -158,9 +240,11 @@ async fn http_auth_body_limit_and_local_isolation_enforce_policies() {
         .unwrap();
     let guard = ExecutionGuard::new();
     let shared = Arc::new(std::sync::RwLock::new(Arc::new(tools)));
+    let task_tools = Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
     let manager = Arc::new(WorkspaceManager {
         workspace_lock: std::sync::Mutex::new(std::collections::HashMap::new()),
         current: shared.clone(),
+        task_tools: task_tools.clone(),
         switch_lock: tokio::sync::Mutex::new(()),
         allowlist_path: allowlist,
         key_file_path: key_file,
@@ -175,7 +259,8 @@ async fn http_auth_body_limit_and_local_isolation_enforce_policies() {
         redaction_key: None,
         runtime: None,
     });
-    let server = McpServer::from_shared(shared, guard, ToolOptions::default());
+    let server =
+        McpServer::from_shared_with_registry(shared, task_tools, guard, ToolOptions::default());
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -360,6 +445,7 @@ async fn workspace_hot_switch_preserves_cli_read_roots_and_read_image_flags() {
     let manager = WorkspaceManager {
         workspace_lock: std::sync::Mutex::new(std::collections::HashMap::new()),
         current: shared,
+        task_tools: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
         switch_lock: tokio::sync::Mutex::new(()),
         allowlist_path: allowlist,
         key_file_path: key_file,

@@ -1,6 +1,7 @@
 //! Orchestration for `gemlatch delegate` and `gemlatch task` subcommands.
 pub mod attach;
 mod batch;
+pub mod cdp_lease;
 mod doctor;
 mod monitor;
 mod report;
@@ -15,14 +16,15 @@ mod tests;
 
 pub use batch::{
     BatchCliOptions, BatchDefaults, BatchDelegateReport, BatchItemCompact, BatchManifest,
-    BatchTaskItem, StringOrVec, aggregate_batch_exit_code, batch_exit_code_priority,
-    run_delegate_batch, serialize_bounded_batch_json,
+    BatchTaskItem, DEFAULT_MAX_PARALLEL, MAX_PARALLEL_LIMIT, StringOrVec, TaskAccess,
+    aggregate_batch_exit_code, batch_exit_code_priority, run_delegate_batch,
+    serialize_bounded_batch_json,
 };
 pub use doctor::{DoctorCheck, DoctorCheckStatus, DoctorFormat, DoctorOptions, run_doctor};
 pub use report::{DelegateReport, FullDelegateReport, serialize_bounded_json};
 pub use report::{save_report_copy_result, update_managed_full_report};
 pub use review::{CrossReviewSummary, parse_review_findings};
-pub use session::is_specific_gemini_chat_url;
+pub use session::{gemini_tab_urls_match, is_specific_gemini_chat_url};
 pub use worker::{run_delegate_worker, run_wait};
 
 use std::fs;
@@ -40,7 +42,7 @@ use crate::task_bus::{TaskStatus, TaskTemplate};
 use report::emit_report;
 use watchdog::execute_delegate_internal;
 
-pub(crate) const GEMINI_APP_URL: &str = "https://gemini.google.com/app";
+pub(crate) const GEMINI_APP_URL: &str = "https://gemini.google.com/app?hl=en";
 pub const MAX_COMPACT_REPORT_BYTES: usize = 3 * 1024;
 
 pub const EXIT_COMPLETED: i32 = 0;
@@ -98,6 +100,7 @@ pub struct DelegateError {
     pub kind: DelegateErrorKind,
     pub message: String,
     pub retry_after_sec: Option<u64>,
+    pub send_phase: Option<String>,
 }
 
 impl DelegateError {
@@ -106,7 +109,13 @@ impl DelegateError {
             kind,
             message: message.into(),
             retry_after_sec: None,
+            send_phase: None,
         }
+    }
+
+    pub fn with_send_phase(mut self, phase: impl Into<String>) -> Self {
+        self.send_phase = Some(phase.into());
+        self
     }
 }
 
@@ -279,6 +288,8 @@ pub struct DelegateOptions {
     pub task_reasoning: Option<TaskReasoning>,
     pub web_model_candidates: Vec<String>,
     pub continue_chat: bool,
+    #[serde(default)]
+    pub tab_url: Option<String>,
     pub force: bool,
     pub timeout_sec: u64,
     pub approval_timeout_sec: u64,
@@ -302,6 +313,18 @@ pub struct DelegateOptions {
     pub detach: bool,
     #[doc(hidden)]
     pub lease_owner: Option<String>,
+    #[serde(default)]
+    pub allow_concurrent: bool,
+    #[serde(default)]
+    pub require_task_id: bool,
+    #[serde(default)]
+    pub base_head: Option<String>,
+    #[serde(default)]
+    pub launch_stagger_ms: u64,
+    #[serde(skip)]
+    pub cancel_token: Option<tokio_util::sync::CancellationToken>,
+    #[serde(skip)]
+    pub dispatch_paused: Option<tokio_util::sync::CancellationToken>,
 }
 
 #[derive(Clone, Debug)]
@@ -464,6 +487,82 @@ pub async fn run_task_cancel(port: u16, task_id: &str, abort_inflight: bool) -> 
     }
 }
 
+pub async fn run_batch_status(port: u16, batch_id: Option<&str>, summary: bool) -> i32 {
+    let mut path = match batch_id {
+        Some(id) => {
+            if let Err(err) = crate::runtime_state::validate_batch_id(id) {
+                eprintln!("gemlatch task batch-status: {err}");
+                return 1;
+            }
+            format!("/local/batches/{id}")
+        }
+        None => "/local/batches".to_owned(),
+    };
+    if summary {
+        path.push_str("?summary=true");
+    }
+    match get_json::<Value>(port, &path, Duration::from_secs(5)).await {
+        Ok(mut val) if summary => {
+            // Older gateways ignore the query and send the entire checkpoint.
+            // Only print the summary fields, including on mixed-version installs.
+            let records = match &mut val {
+                Value::Array(records) => records.as_mut_slice(),
+                record => std::slice::from_mut(record),
+            };
+            for record in records {
+                use crate::runtime_state::{BatchCheckpoint, BatchSummary};
+                let summary = if record.get("items").is_some() {
+                    serde_json::from_value::<BatchCheckpoint>(record.take()).map(BatchSummary::from)
+                } else {
+                    serde_json::from_value::<BatchSummary>(record.take())
+                };
+                match summary.and_then(serde_json::to_value) {
+                    Ok(value) => *record = value,
+                    Err(err) => {
+                        eprintln!("gemlatch task batch-status: invalid summary: {err}");
+                        return 1;
+                    }
+                }
+            }
+            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            0
+        }
+        Ok(val) => {
+            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            0
+        }
+        Err(err) => {
+            eprintln!("gemlatch task batch-status: {err}");
+            1
+        }
+    }
+}
+
+pub async fn run_batch_cancel(port: u16, batch_id: &str, abort_inflight: bool) -> i32 {
+    if let Err(err) = crate::runtime_state::validate_batch_id(batch_id) {
+        eprintln!("gemlatch task batch-cancel: {err}");
+        return 1;
+    }
+    let path = format!("/local/batches/{batch_id}/cancel");
+    match post_json::<Value>(
+        port,
+        &path,
+        &json!({ "abort_inflight": abort_inflight }),
+        Duration::from_secs(5),
+    )
+    .await
+    {
+        Ok(val) => {
+            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            0
+        }
+        Err(err) => {
+            eprintln!("gemlatch task batch-cancel: {err}");
+            1
+        }
+    }
+}
+
 pub async fn run_task_submit(port: u16, opts: TaskSubmitOptions) -> i32 {
     if opts.template.is_some_and(TaskTemplate::is_read_only) && !opts.acceptance_commands.is_empty()
     {
@@ -560,6 +659,9 @@ pub fn emit_error_json(err: &DelegateError) -> String {
     });
     if let Some(retry) = err.retry_after_sec {
         value["retry_after_sec"] = retry.into();
+    }
+    if let Some(phase) = &err.send_phase {
+        value["send_phase"] = phase.clone().into();
     }
     value.to_string()
 }

@@ -57,6 +57,7 @@ pub struct DomSelectors {
     pub stop_button: Vec<String>,
     pub assistant_message: Vec<String>,
     pub mention_option: Vec<String>,
+    pub mention_chip: Vec<String>,
     pub approval_button: Vec<String>,
     pub mode_button: Vec<String>,
     pub model_picker: Vec<String>,
@@ -96,10 +97,26 @@ impl Default for DomSelectors {
                 "[data-test-id*=\"model-response\"]".into(),
             ],
             mention_option: vec![
+                ".at-mentions-v2-item".into(),
+                ".cdk-overlay-container [role=\"menuitem\"]".into(),
+                ".cdk-overlay-container [role=\"option\"]".into(),
                 "[role=\"option\"]".into(),
                 "[role=\"menuitem\"]".into(),
                 "mat-option".into(),
                 ".mention-item".into(),
+                "gem-menu-item".into(),
+            ],
+            mention_chip: vec![
+                "[data-at-mention-chip=\"true\"]".into(),
+                "[data-chip-raw-text]".into(),
+                ".inline-chip-pill".into(),
+                ".inline-chip".into(),
+                "[contenteditable=\"false\"][data-mention]".into(),
+                "[data-mention]".into(),
+                "[contenteditable=\"false\"]".into(),
+                "[class*=\"mention\"]".into(),
+                "[class*=\"chip\"]".into(),
+                "[aria-selected=\"true\"]".into(),
             ],
             approval_button: vec![
                 "button[aria-label*=\"Allow\"]".into(),
@@ -263,6 +280,13 @@ const VISIBILITY_HELPER: &str = r#"const isVis = (el) => {
 };"#;
 const PROBE_HELPERS: &str = include_str!("gemini_probe.js");
 
+fn mention_probe_helpers() -> &'static str {
+    PROBE_HELPERS
+        .split_once("// === MENTION_HELPERS_START ===")
+        .map(|(_, tail)| tail)
+        .unwrap_or(PROBE_HELPERS)
+}
+
 pub async fn probe_page(cdp: &CdpClient, selectors: &DomSelectors) -> Result<PageProbe, DomError> {
     Ok(probe_page_inner(cdp, selectors, false).await?.0)
 }
@@ -333,7 +357,7 @@ async fn probe_page_inner(
             const trimmedText = lastText.trim();
             const modeControls = findModeControls(sel.mode_button, input);
             const activeMode = modeControls.find(control => control.active
-                && (control.sameInputRegion || control.sameMain));
+                && (control.sameInputRegion || control.sameMain || control.fallbackPair));
             const uiMode = activeMode ? activeMode.mode : null;
             let webModel = null;
             const picker = firstVis(sel.model_picker);
@@ -437,6 +461,16 @@ async fn submit_once(
     mention: Option<&str>,
     text: &str,
 ) -> Result<(), DomError> {
+    let before = prepare_prompt(cdp, selectors, mention, text).await?;
+    submit_prepared_prompt(cdp, selectors, &before).await
+}
+
+pub(crate) async fn prepare_prompt(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    mention: Option<&str>,
+    text: &str,
+) -> Result<PageProbe, DomError> {
     probe_unblocked_page(cdp, selectors).await?;
     cdp.bring_to_front().await?;
     focus_input(cdp, selectors).await?;
@@ -444,33 +478,93 @@ async fn submit_once(
     if let Some(app_name) = mention.filter(|m| !m.trim().is_empty()) {
         let app_name = app_name.trim().trim_start_matches('@');
         if app_name.is_empty() {
-            return Err(DomError::MentionNotSelected(app_name.into()));
+            return Err(DomError::MentionNotSelected(format_mention_failure(
+                app_name,
+                "invalid_app_name",
+                &[],
+            )));
         }
+        if !input_is_empty(cdp, selectors).await? {
+            clear_input(cdp, selectors).await?;
+        }
+        collapse_caret_to_end(cdp, selectors).await?;
         cdp.insert_text("@").await?;
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        collapse_caret_to_end(cdp, selectors).await?;
         cdp.insert_text(app_name).await?;
 
         let mut clicked = false;
+        let mut menu_seen = false;
+        let mut last_candidates: Vec<String> = Vec::new();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline {
-            if click_mention_option(cdp, selectors, app_name).await? {
-                clicked = true;
-                break;
+            match find_mention_option(cdp, selectors, app_name, false).await? {
+                MentionOptionLookup::MockConfirmed => {
+                    clicked = true;
+                    break;
+                }
+                MentionOptionLookup::Found { point, candidates } => {
+                    menu_seen = true;
+                    if !candidates.is_empty() {
+                        last_candidates = candidates;
+                    }
+                    if let Some((x, y)) = point {
+                        cdp.mouse_click(x, y).await?;
+                    } else {
+                        let _ = find_mention_option(cdp, selectors, app_name, true).await?;
+                    }
+                    clicked = true;
+                    break;
+                }
+                MentionOptionLookup::NotFound {
+                    menu_visible,
+                    candidates,
+                } => {
+                    if menu_visible {
+                        menu_seen = true;
+                    }
+                    if !candidates.is_empty() {
+                        last_candidates = candidates;
+                    }
+                }
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
         if !clicked {
-            cdp.press_key("Escape", "Escape", 27).await?;
-            return Err(DomError::MentionNotSelected(app_name.into()));
+            let _ = cdp.press_key("Escape", "Escape", 27).await;
+            let _ = clear_input(cdp, selectors).await;
+            let stage = if menu_seen {
+                "option_not_clicked"
+            } else {
+                "menu_not_found"
+            };
+            return Err(DomError::MentionNotSelected(format_mention_failure(
+                app_name,
+                stage,
+                &last_candidates,
+            )));
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let confirm_start = tokio::time::Instant::now();
+        let deadline = confirm_start + Duration::from_millis(2500);
+        let mut tried_dom_fallback = false;
         while !mention_selected(cdp, selectors, app_name).await? {
             if tokio::time::Instant::now() >= deadline {
-                return Err(DomError::MentionNotSelected(app_name.into()));
+                let _ = cdp.press_key("Escape", "Escape", 27).await;
+                let _ = clear_input(cdp, selectors).await;
+                return Err(DomError::MentionNotSelected(format_mention_failure(
+                    app_name,
+                    "chip_not_confirmed",
+                    &last_candidates,
+                )));
+            }
+            if !tried_dom_fallback && confirm_start.elapsed() >= Duration::from_millis(700) {
+                tried_dom_fallback = true;
+                let _ = find_mention_option(cdp, selectors, app_name, true).await;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
+        collapse_caret_to_end(cdp, selectors).await?;
         cdp.insert_text(" ").await?;
     }
 
@@ -484,16 +578,25 @@ async fn submit_once(
         cdp.insert_text(&text[start..end]).await?;
         start = end;
     }
+    let probe = probe_unblocked_page(cdp, selectors).await?;
+    if probe.send_enabled && probe.input_ready && !probe.generating {
+        return Ok(probe);
+    }
     tokio::time::sleep(Duration::from_millis(200)).await;
+    probe_unblocked_page(cdp, selectors).await
+}
 
-    let before = probe_unblocked_page(cdp, selectors).await?;
+pub(crate) async fn submit_prepared_prompt(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    before: &PageProbe,
+) -> Result<(), DomError> {
     if !click_send_button(cdp, selectors).await? {
         cdp.press_key("Enter", "Enter", 13).await?;
     }
     // A slow acknowledgement cannot distinguish a lost submission from a delivered turn.
     let confirm_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     while tokio::time::Instant::now() < confirm_deadline {
-        tokio::time::sleep(Duration::from_millis(250)).await;
         let after = probe_unblocked_page(cdp, selectors).await?;
         if after.generating
             || after.reply_count > before.reply_count
@@ -501,6 +604,7 @@ async fn submit_once(
         {
             return Ok(());
         }
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
     Err(DomError::SendFailed)
 }
@@ -526,28 +630,182 @@ async fn focus_input(cdp: &CdpClient, selectors: &DomSelectors) -> Result<(), Do
     }
 }
 
-async fn click_mention_option(
-    cdp: &CdpClient,
-    selectors: &DomSelectors,
-    app_name: &str,
-) -> Result<bool, DomError> {
-    let sel_json = serde_json::to_string(&selectors.mention_option).unwrap_or_else(|_| "[]".into());
-    let target_json =
-        serde_json::to_string(&app_name.to_ascii_lowercase()).unwrap_or_else(|_| "\"\"".into());
+async fn clear_input(cdp: &CdpClient, selectors: &DomSelectors) -> Result<(), DomError> {
+    let sel_json = serde_json::to_string(&selectors.input).unwrap_or_else(|_| "[]".into());
     let script = format!(
         r#"(() => {{
             {VISIBILITY_HELPER}
-            const target = {target_json};
             for (const q of {sel_json}) {{
-                const items = Array.from(document.querySelectorAll(q)).filter(isVis);
-                const match = items.find(el => !el.disabled && el.getAttribute('aria-disabled') !== 'true' &&
-                    [el.innerText,el.getAttribute('aria-label')].some(text => (text || '').split(/\r?\n/).some(line => line.trim().replace(/^@/, '').toLowerCase() === target)));
-                if (match) {{ match.click(); return true; }}
+                for (const el of document.querySelectorAll(q)) {{
+                    if (isVis(el)) {{
+                        el.focus();
+                        el.click();
+                        if (typeof document.execCommand === 'function') {{
+                            document.execCommand('selectAll', false, null);
+                            document.execCommand('delete', false, null);
+                        }}
+                        return true;
+                    }}
+                }}
             }}
             return false;
         }})()"#
     );
-    Ok(cdp.eval_json(&script).await?.as_bool().unwrap_or(false))
+    let _ = cdp.eval_json(&script).await?;
+    if !input_is_empty(cdp, selectors).await? {
+        let select_all_modifiers = if cfg!(target_os = "macos") { 4 } else { 2 };
+        let ctrl_a_down = serde_json::json!({
+            "type": "rawKeyDown",
+            "modifiers": select_all_modifiers,
+            "key": "a",
+            "code": "KeyA",
+            "windowsVirtualKeyCode": 65,
+            "nativeVirtualKeyCode": 65,
+        });
+        let ctrl_a_up = serde_json::json!({
+            "type": "keyUp",
+            "modifiers": select_all_modifiers,
+            "key": "a",
+            "code": "KeyA",
+            "windowsVirtualKeyCode": 65,
+            "nativeVirtualKeyCode": 65,
+        });
+        let _ = cdp
+            .call(
+                "Input.dispatchKeyEvent",
+                ctrl_a_down,
+                Duration::from_secs(3),
+            )
+            .await;
+        let _ = cdp
+            .call("Input.dispatchKeyEvent", ctrl_a_up, Duration::from_secs(3))
+            .await;
+        let _ = cdp.press_key("Backspace", "Backspace", 8).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
+async fn collapse_caret_to_end(cdp: &CdpClient, selectors: &DomSelectors) -> Result<(), DomError> {
+    let sel_json = serde_json::to_string(&selectors.input).unwrap_or_else(|_| "[]".into());
+    let script = format!(
+        r#"(() => {{
+            {VISIBILITY_HELPER}
+            for (const q of {sel_json}) {{
+                for (const el of document.querySelectorAll(q)) {{
+                    if (isVis(el)) {{
+                        el.focus();
+                        const sel = window.getSelection && window.getSelection();
+                        if (sel && document.createRange) {{
+                            const range = document.createRange();
+                            range.selectNodeContents(el);
+                            range.collapse(false);
+                            sel.removeAllRanges();
+                            sel.addRange(range);
+                        }}
+                        return true;
+                    }}
+                }}
+            }}
+            return false;
+        }})()"#
+    );
+    let _ = cdp.eval_json(&script).await?;
+    Ok(())
+}
+
+enum MentionOptionLookup {
+    MockConfirmed,
+    Found {
+        point: Option<(f64, f64)>,
+        candidates: Vec<String>,
+    },
+    NotFound {
+        menu_visible: bool,
+        candidates: Vec<String>,
+    },
+}
+
+fn sanitize_candidate_label(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !matches!(c, '\u{200B}'..='\u{200D}' | '\u{FEFF}') && !c.is_control())
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(60).collect()
+}
+
+fn format_mention_failure(app_name: &str, stage: &str, candidates: &[String]) -> String {
+    let sanitized: Vec<String> = candidates
+        .iter()
+        .map(|c| sanitize_candidate_label(c))
+        .filter(|c| !c.is_empty())
+        .take(5)
+        .collect();
+    if sanitized.is_empty() {
+        format!("{app_name} (stage={stage})")
+    } else {
+        format!(
+            "{app_name} (stage={stage}, candidates=[{}])",
+            sanitized.join(", ")
+        )
+    }
+}
+
+async fn find_mention_option(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    app_name: &str,
+    dom_click: bool,
+) -> Result<MentionOptionLookup, DomError> {
+    let sel_json = serde_json::to_string(&selectors.mention_option).unwrap_or_else(|_| "[]".into());
+    let target_json =
+        serde_json::to_string(&app_name.to_ascii_lowercase()).unwrap_or_else(|_| "\"\"".into());
+    let click_flag = if dom_click { "true" } else { "false" };
+    let helpers = mention_probe_helpers();
+    let script = format!(
+        r#"(() => {{
+            {VISIBILITY_HELPER}
+            {helpers}
+            return findMentionOption({sel_json}, {target_json}, {click_flag});
+        }})()"#
+    );
+    let val = cdp.eval_json(&script).await?;
+    if let Some(flag) = val.as_bool() {
+        return Ok(if flag {
+            MentionOptionLookup::MockConfirmed
+        } else {
+            MentionOptionLookup::NotFound {
+                menu_visible: false,
+                candidates: Vec::new(),
+            }
+        });
+    }
+    let candidates: Vec<String> = val
+        .get("candidates")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(sanitize_candidate_label))
+                .filter(|s| !s.is_empty())
+                .take(5)
+                .collect()
+        })
+        .unwrap_or_default();
+    if val.get("found").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return Ok(MentionOptionLookup::Found {
+            point: extract_point(&val),
+            candidates,
+        });
+    }
+    let menu_visible = val
+        .get("menuVisible")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    Ok(MentionOptionLookup::NotFound {
+        menu_visible,
+        candidates,
+    })
 }
 
 async fn mention_selected(
@@ -555,22 +813,17 @@ async fn mention_selected(
     selectors: &DomSelectors,
     app_name: &str,
 ) -> Result<bool, DomError> {
-    let inputs = serde_json::json!(selectors.input);
-    let target = serde_json::json!(app_name.to_lowercase());
+    let inputs = serde_json::to_string(&selectors.input).unwrap_or_else(|_| "[]".into());
+    let chips = serde_json::to_string(&selectors.mention_chip).unwrap_or_else(|_| "[]".into());
+    let target = serde_json::to_string(&app_name.to_lowercase()).unwrap_or_else(|_| "\"\"".into());
+    let helpers = mention_probe_helpers();
     let script = format!(
         r#"(() => {{
-        {VISIBILITY_HELPER}
-        const target={target};
-        for(const selector of {inputs}) {{
-            for(const input of document.querySelectorAll(selector)) {{
-                if(!isVis(input)) continue;
-                const editor=input.closest('rich-textarea, [role="group"], form') || input.parentElement || input;
-                const chips=editor.querySelectorAll('[contenteditable="false"], [data-mention], [class*="mention"], [class*="chip"], [aria-selected="true"]');
-                if(Array.from(chips).some(chip => isVis(chip) && [chip.innerText,chip.getAttribute('aria-label'),chip.getAttribute('data-mention')].some(text=>(text || '').trim().replace(/^@/,'').toLowerCase()===target))) return true;
-            }}
-        }}
-        return false;
-    }})()"#
+            {VISIBILITY_HELPER}
+            {helpers}
+            const chips={chips};
+            return isMentionChipSelected({inputs}, chips, {target});
+        }})()"#
     );
     Ok(cdp.eval_json(&script).await?.as_bool().unwrap_or(false))
 }
@@ -662,7 +915,7 @@ async fn locate_mode_button_point(
             const target = {target_json};
             const input = document.querySelector('div[role="textbox"][contenteditable="true"],rich-textarea [contenteditable="true"],div.ql-editor[contenteditable="true"]');
             const candidate = findModeControls({sel_json}, input).find(control => control.mode === target
-                && (control.sameInputRegion || control.sameMain));
+                && (control.sameInputRegion || control.sameMain || control.fallbackPair));
             if (!candidate) return null;
             const b = candidate.el;
             if (typeof b.scrollIntoView === 'function') b.scrollIntoView({{ block: 'center', inline: 'center' }});
@@ -1532,6 +1785,98 @@ attachment_preview = [".my-preview"]
         assert_eq!(
             pick_selectable_candidates(&candidates, &options),
             vec!["Neon", "Hydrogen"]
+        );
+    }
+
+    #[test]
+    fn selectors_toml_supports_mention_chip_defaults_legacy_and_custom() {
+        let defaults = DomSelectors::default();
+        assert!(
+            defaults
+                .mention_option
+                .iter()
+                .any(|s| s == ".at-mentions-v2-item")
+        );
+        assert!(
+            defaults
+                .mention_option
+                .iter()
+                .any(|s| s == ".cdk-overlay-container [role=\"menuitem\"]")
+        );
+        assert!(
+            defaults
+                .mention_chip
+                .iter()
+                .any(|s| s == "[data-at-mention-chip=\"true\"]")
+        );
+        assert!(
+            defaults
+                .mention_chip
+                .iter()
+                .any(|s| s == "[data-chip-raw-text]")
+        );
+        assert!(
+            defaults
+                .mention_chip
+                .iter()
+                .any(|s| s == ".inline-chip-pill")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("legacy_mention.toml");
+        fs::write(&legacy, "mention_option = ['.legacy-opt']\n").unwrap();
+        let parsed_legacy = DomSelectors::load_optional(Some(&legacy)).unwrap();
+        assert_eq!(parsed_legacy.mention_option, vec![".legacy-opt"]);
+        assert_eq!(parsed_legacy.mention_chip, defaults.mention_chip);
+
+        let custom = dir.path().join("custom_mention.toml");
+        fs::write(
+            &custom,
+            "mention_chip = ['[data-custom-chip]', '.custom-pill']\n",
+        )
+        .unwrap();
+        let parsed_custom = DomSelectors::load_optional(Some(&custom)).unwrap();
+        assert_eq!(
+            parsed_custom.mention_chip,
+            vec!["[data-custom-chip]", ".custom-pill"]
+        );
+    }
+
+    #[test]
+    fn mention_failure_diagnostic_preserves_prefix_and_sanitizes_candidates() {
+        let long_label = format!("  \u{FEFF}Connector\t\n{}\u{0007}  ", "X".repeat(80));
+        let candidates = vec![
+            "MY".into(),
+            long_label,
+            "Drive".into(),
+            "Gmail".into(),
+            "Calendar".into(),
+            "IgnoredSixth".into(),
+        ];
+        let err = DomError::MentionNotSelected(format_mention_failure(
+            "Gemlatch",
+            "option_not_clicked",
+            &candidates,
+        ));
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with("Gemini Web could not confirm selection of @Gemlatch"),
+            "{msg}"
+        );
+        assert!(msg.contains("stage=option_not_clicked"), "{msg}");
+        assert!(msg.contains("MY"), "{msg}");
+        assert!(msg.contains("Calendar"), "{msg}");
+        assert!(!msg.contains("IgnoredSixth"), "{msg}");
+        assert!(!msg.contains('\u{FEFF}'), "{msg}");
+        assert!(!msg.contains('\u{0007}'), "{msg}");
+        let second = sanitize_candidate_label(&candidates[1]);
+        assert_eq!(second.chars().count(), 60);
+
+        let empty_err =
+            DomError::MentionNotSelected(format_mention_failure("MY", "menu_not_found", &[]));
+        assert_eq!(
+            empty_err.to_string(),
+            "Gemini Web could not confirm selection of @MY (stage=menu_not_found)"
         );
     }
 }

@@ -5,6 +5,7 @@ use std::io;
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
+#[cfg(test)]
 use serde_json::Value;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -56,18 +57,21 @@ pub async fn request_raw(
     let timeout_ms = timeout.as_millis() as u64;
     let fut = async move {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
-        let mut raw_req = format!(
+        let mut headers = format!(
             "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAccept: application/json\r\n"
         );
         if let Some(body) = body {
-            raw_req.push_str(&format!(
-                "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            headers.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
                 body.len()
             ));
         } else {
-            raw_req.push_str("\r\n");
+            headers.push_str("\r\n");
         }
-        stream.write_all(raw_req.as_bytes()).await?;
+        stream.write_all(headers.as_bytes()).await?;
+        if let Some(body) = body {
+            stream.write_all(body.as_bytes()).await?;
+        }
         stream.flush().await?;
 
         read_http_response(&mut stream).await
@@ -215,7 +219,7 @@ pub async fn get_json<T: DeserializeOwned>(
 pub async fn post_json<T: DeserializeOwned>(
     port: u16,
     path: &str,
-    payload: &Value,
+    payload: &impl serde::Serialize,
     timeout: Duration,
 ) -> Result<T, LocalHttpError> {
     let bytes = crate::budgets::encode_json(payload, crate::budgets::HTTP_BODY_BYTES)?;

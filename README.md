@@ -6,7 +6,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/DicSeek/gemlatch?sort=semver)](https://github.com/DicSeek/gemlatch/releases/latest)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-Let Claude Code, Cursor, or Antigravity delegate heavy repo work to Gemini Web while spending `0` host tokens waiting — or use Gemini Web directly as your local Coding Agent via official MCP Developer Mode.
+Let Claude Code, Cursor, or Antigravity delegate heavy repo work to **up to 8 concurrent Gemini Web subagents (Swarm Mode)** while spending `0` host tokens waiting — or use Gemini Web directly as your local Coding Agent via official MCP Developer Mode.
 
 <p align="center">
   <img src="docs/images/demo-2-subagent-split.gif" alt="GemLatch subagent delegation demo" width="820">
@@ -70,12 +70,42 @@ Chat with Gemini Web about your local repo over official Streamable HTTP MCP wit
 
 This mode adds `get_pending_task`, `report_task_done`, and loopback Chrome CDP for single-command delegation from Claude Code, Cursor, or Antigravity. `gemlatch delegate --attach <FILE>` sends local images, PDFs, or documents directly to Gemini Web. Tool calls use official MCP, and the host receives a JSON report of up to 3 KiB by default while spending `0` tokens waiting. The signed-in browser handles credentials. A sign-in block, CAPTCHA, or visible Allow/Deny card immediately returns `needs_human` (exit code `4`). The CLI accepts `--approval-timeout-sec` for compatibility. Run `gemlatch doctor` to check the gateway, delegation, Chrome CDP, and Gemini Web readiness. See [docs/delegate-guide.md](docs/delegate-guide.md).
 
+- **Task-mode reasoning selection (`--task-reasoning auto|everyday|deep`)** chooses between `Everyday help` (`Hydrogen`) and `Deeper analysis` (`Neon`) automatically from task text or explicitly per task / batch item, verifying the active Task mode and model before inserting the prompt (fail-closed exit code `13` on mismatch).
 - **Acceptance retries** run once per task and `acceptance_attempt` (default `1`). After a fix, send the returned `next_acceptance_attempt` as `acceptance_attempt`. Read-only `recon` and `review` tasks accept descriptive criteria only.
-
-- **Worktree isolation** in v0.6.0 uses `--isolate` to create a clean `git worktree` outside the repository from `HEAD` or `--base-ref`. Use `--export-patch-only` to export a patch or `--share-cargo-target` to reuse the original Cargo build directory. When the task commits changes, the report includes `isolation_branch`, `commit_sha`, and a `git cherry-pick` command. Failed-task patches are saved under `.runtime/<port>/reports/`.
+- **Worktree isolation** uses `--isolate` to create a clean `git worktree` outside the repository from `HEAD` or `--base-ref`. Use `--export-patch-only` to export a patch or `--share-cargo-target` to reuse the original Cargo build directory. When the task commits changes, the report includes `isolation_branch`, `commit_sha`, and a `git cherry-pick` command. Failed-task patches are saved under `.runtime/<port>/reports/`.
 - **Detached execution** with `--detach` returns a task ID and worker PID. `gemlatch wait <task_id>` reads the report over loopback with `0` host tokens spent waiting. The gateway recovers orphaned leases after a crash.
 - **Per-task write fences** from `--allow-write` and `--forbid-write` further constrain `safe_patch` alongside the gateway's write fences.
 - **Global model cooldowns** persist across workspaces. A rate-limited dispatch returns `rate_limited` (exit code `15`) with `retry_after_sec`.
+- **Hardened `@mention` v2 & Windows Edge fallback**: split prompt preparation/submission with `mention_chip` verification and `selectors.toml` overrides; `scripts/start-chrome.ps1` defaults to `https://gemini.google.com/app?hl=en` and falls back to Microsoft Edge (`gemlatch-edge-profile`) when Chrome is absent.
+
+### Swarm Mode (`v0.7.0` — Up to 8 Concurrent Workers)
+
+Scale a **single local GemLatch gateway and one `/mcp/<key>` endpoint** into a bounded multi-worker swarm without extra tunnels or cross-task interference (sequential `--max-parallel 1` remains default):
+
+- **Incremental standalone concurrency (`gemlatch delegate --concurrent`)**: launch multiple independent background delegations from Antigravity / Claude Code / Cursor in parallel and **react immediately as soon as any single task finishes** while remaining workers keep running (concurrent writes require `--isolate`; incompatible with `--force`, `--continue`, and `--tab-url`).
+- **Declarative DAG batch swarm (`gemlatch delegate-batch --max-parallel 1..=8`)**: Manifest v2 supports `depends_on` DAG scheduling, `exclusive_group` mutual exclusion, `access: "read_only" | "write"` separation, `allow_write` overlap preflight, and a pinned shared `base_head` SHA across isolated write worktrees.
+- **Zero-bleed isolation across every layer**:
+  - **Per-task MCP routing**: all MCP tool schemas accept optional `task_id` (required in concurrent mode) to bind every tool call, heartbeat, write fence, and cancellation fail-closed to its own `AgentTools` context.
+  - **Enforced worktree write-root containment**: isolated workers cannot write outside their assigned worktree even when the gateway runs with `--unrestricted-fs`.
+  - **Cross-process CDP tab leasing & UI dispatch lock (`cdp_lease`)**: automatically leases idle `/app` tabs or opens fresh tabs via `/json/new`; serializes only the brief foreground setup + stagger (`GEMLATCH_SWARM_STAGGER_MS`, default `2000ms`), then runs all tabs and MCP calls in true parallel with per-task sessions (`.mcp-trash/delegate-sessions/<task_id>.json`).
+  - **Checkpoints, `--resume`, and non-replay protection**: durable checkpoints under `.runtime/<port>/batches/<batch_id>.json` (v2 manifests `>=64 KiB` spill to hash-verified `<sha256>.manifest`), `send_state_unknown` non-replay safety, and instant batch pause on rate limit (`15`), CAPTCHA, login, or Allow/Deny card (`4`).
+
+```bash
+# Incremental parallel tasks (each exits and wakes the host agent as soon as it finishes)
+gemlatch delegate --task-file .gemlatch/recon-a.md --template recon --task-reasoning everyday --concurrent --format json
+gemlatch delegate --task-file .gemlatch/review-b.md --template review --task-reasoning deep --concurrent --format json
+
+# Declarative DAG batch swarm (up to 8 concurrent workers) with checkpoints & resume
+gemlatch delegate-batch --batch-file .gemlatch/batch.json --max-parallel 4 --format json
+gemlatch delegate-batch --resume <batch-id> --format json
+gemlatch task batch-status --summary
+gemlatch task batch-status <batch-id>
+gemlatch task batch-cancel <batch-id> --abort-inflight
+```
+
+> [!IMPORTANT]
+> - **Refresh Custom App once for Swarm Mode**: because all MCP tool schemas add optional `task_id`, existing Gemini Web Custom MCP App users must refresh and re-save their Custom App once in Developer Mode before using `--concurrent` or `--max-parallel > 1`.
+> - **Platform Concurrency & Risk Notice**: `1..=8` (default `1`) is GemLatch's local engineering cap (recommended `4–6` for read-only Hydrogen tasks, `2–4` for isolated writes, `2–3` for Neon). Google does not guarantee or permit any specific multi-tab concurrency number; platform limits vary dynamically, and any rate limit (`15`), CAPTCHA, login prompt, or Allow/Deny card (`4`) immediately pauses new batch dispatches for human handling.
 
 ## Documentation
 

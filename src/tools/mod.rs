@@ -60,13 +60,33 @@ pub fn tool_definitions(allow_shell_exec: bool) -> Vec<Tool> {
     })
 }
 
+pub type TaskToolsRegistry =
+    Arc<std::sync::RwLock<std::collections::HashMap<String, Arc<AgentTools>>>>;
+
+fn inject_task_id_property(schema: &mut serde_json::Value) {
+    if let Some(obj) = schema.as_object_mut() {
+        let props = obj
+            .entry("properties")
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if let Some(props_obj) = props.as_object_mut() {
+            props_obj.entry("task_id").or_insert_with(|| {
+                serde_json::json!({
+                    "type": ["string", "null"],
+                    "description": "Delegated task ID for concurrent/swarm routing. Required when multiple delegated tasks or swarm mode are active; optional in single-task or interactive mode."
+                })
+            });
+        }
+    }
+}
+
 pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
     fn definition<A: JsonSchema>(
         name: &'static str,
         description: &'static str,
         read_only: bool,
     ) -> Tool {
-        let schema = schemars::schema_for!(A).to_value();
+        let mut schema = schemars::schema_for!(A).to_value();
+        inject_task_id_property(&mut schema);
         Tool::new(
             name,
             description,
@@ -162,7 +182,8 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
     }
     if options.allow_read_image {
         static READ_IMAGE_DEFINITION: LazyLock<Tool> = LazyLock::new(|| {
-            let schema = schemars::schema_for!(ReadImageArgs).to_value();
+            let mut schema = schemars::schema_for!(ReadImageArgs).to_value();
+            inject_task_id_property(&mut schema);
             Tool::new(
                 "read_image",
                 "Read a local PNG, JPEG, WebP, or GIF image file (inside workspace root or configured @alias extra_read_roots) and return metadata plus image content. Bypasses max_response_bytes; capped by max_bytes (default 2 MiB, max 8 MiB).",
@@ -188,6 +209,7 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
 #[derive(Clone)]
 pub struct McpServer {
     workspace: Arc<std::sync::RwLock<Arc<AgentTools>>>,
+    task_tools: TaskToolsRegistry,
     guard: ExecutionGuard,
     next_call: Arc<AtomicU64>,
     definitions: Arc<Vec<Tool>>,
@@ -261,6 +283,7 @@ impl McpServer {
         let allow_read_image = core.allow_read_image();
         Self {
             workspace: Arc::new(std::sync::RwLock::new(Arc::new(core))),
+            task_tools: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
             guard,
             next_call: Arc::new(AtomicU64::new(1)),
             definitions: Arc::new(tool_definitions_with_options(ToolOptions {
@@ -279,8 +302,23 @@ impl McpServer {
         guard: ExecutionGuard,
         options: ToolOptions,
     ) -> Self {
+        Self::from_shared_with_registry(
+            workspace,
+            Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            guard,
+            options,
+        )
+    }
+
+    pub fn from_shared_with_registry(
+        workspace: Arc<std::sync::RwLock<Arc<AgentTools>>>,
+        task_tools: TaskToolsRegistry,
+        guard: ExecutionGuard,
+        options: ToolOptions,
+    ) -> Self {
         Self {
             workspace,
+            task_tools,
             guard,
             next_call: Arc::new(AtomicU64::new(1)),
             definitions: Arc::new(tool_definitions_with_options(options)),
@@ -288,6 +326,10 @@ impl McpServer {
             enable_delegate: options.enable_delegate,
             allow_read_image: options.allow_read_image,
         }
+    }
+
+    pub fn task_tools_registry(&self) -> TaskToolsRegistry {
+        self.task_tools.clone()
     }
 
     pub fn core(&self) -> Arc<AgentTools> {
@@ -338,7 +380,7 @@ impl McpServer {
 
     async fn guarded_call(
         &self,
-        request: CallToolRequestParams,
+        mut request: CallToolRequestParams,
         client_cancel: CancellationToken,
     ) -> Result<CallToolResponse, McpError> {
         if request.name == "shell_exec" && !self.allow_shell_exec {
@@ -377,15 +419,109 @@ impl McpServer {
                 None,
             ));
         }
-        let core = self.core();
-        let heartbeat = if let Some(bus) = core.task_bus() {
+        let is_delegate_tool = matches!(
+            request.name.as_ref(),
+            "get_pending_task" | "report_task_done"
+        );
+        let is_shell = request.name == "shell_exec";
+        let uses_json = matches!(
+            request.name.as_ref(),
+            "shell_exec" | "get_pending_task" | "report_task_done"
+        );
+        let requested_task_id = if let Some(args) = request.arguments.as_mut() {
+            match args.get("task_id") {
+                Some(serde_json::Value::Null) => {
+                    if !is_delegate_tool {
+                        args.remove("task_id");
+                    }
+                    None
+                }
+                Some(serde_json::Value::String(s)) => {
+                    if s.trim().is_empty() {
+                        return Err(McpError::invalid_params("task_id must not be empty", None));
+                    }
+                    let tid = s.clone();
+                    if !is_delegate_tool {
+                        args.remove("task_id");
+                    }
+                    Some(tid)
+                }
+                Some(_) => {
+                    return Err(McpError::invalid_params("task_id must be a string", None));
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        let default_core = self.core();
+        let bus = default_core.task_bus();
+        let registered_count = self.task_tools.read().expect("task_tools lock").len();
+        let explicit_required =
+            bus.as_ref().is_some_and(|b| b.requires_explicit_task_id()) || registered_count > 1;
+        let core = match requested_task_id.as_deref() {
+            Some(tid) => {
+                if let Some(bound) = self
+                    .task_tools
+                    .read()
+                    .expect("task_tools lock")
+                    .get(tid)
+                    .cloned()
+                {
+                    bound
+                } else if explicit_required {
+                    match bus.as_ref().and_then(|b| b.get_task(tid).ok()) {
+                        None => {
+                            let out =
+                                ToolOutput::failure(&format!("unknown task_id '{tid}'"), uses_json);
+                            return Ok(CallToolResult::error(out.content).into());
+                        }
+                        Some(snap) => {
+                            if snap.task.status.is_terminal() && request.name == "report_task_done"
+                            {
+                                default_core
+                            } else if snap.task.status.is_terminal() {
+                                let out = ToolOutput::failure(
+                                    &format!(
+                                        "task '{tid}' is already finalized with status {:?}",
+                                        snap.task.status
+                                    ),
+                                    uses_json,
+                                );
+                                return Ok(CallToolResult::error(out.content).into());
+                            } else if snap.task.isolation_branch.is_some() {
+                                let out = ToolOutput::failure(
+                                    &format!(
+                                        "isolated workspace for task '{tid}' is not registered or no longer active"
+                                    ),
+                                    uses_json,
+                                );
+                                return Ok(CallToolResult::error(out.content).into());
+                            } else {
+                                default_core
+                            }
+                        }
+                    }
+                } else {
+                    default_core
+                }
+            }
+            None => {
+                if explicit_required {
+                    let out = ToolOutput::failure(
+                        "task_id is required while swarm/concurrent tasks are active; pass task_id=\"<your task_id>\" on every tool call",
+                        uses_json,
+                    );
+                    return Ok(CallToolResult::error(out.content).into());
+                } else {
+                    default_core
+                }
+            }
+        };
+        let tool_bus = core.task_bus();
+        let heartbeat = if let Some(bus) = tool_bus.clone() {
             let name = request.name.to_string();
-            let requested = request
-                .arguments
-                .as_ref()
-                .and_then(|args| args.get("task_id"))
-                .and_then(|id| id.as_str())
-                .map(str::to_owned);
+            let requested = requested_task_id.clone();
             Some(
                 tokio::task::spawn_blocking(move || HeartbeatGuard::start(bus, name, requested))
                     .await
@@ -405,11 +541,7 @@ impl McpServer {
         };
         let worker_cancel = cancel.clone();
         let runtime = tokio::runtime::Handle::current();
-        let is_shell = request.name == "shell_exec";
-        let uses_json = matches!(
-            request.name.as_ref(),
-            "shell_exec" | "get_pending_task" | "report_task_done"
-        );
+        let is_report_done = request.name == "report_task_done";
         let timeout_ms = if is_shell {
             // The process deadline starts after acquiring the mutation lock.
             // Reserve cleanup time without extending other tools' 20s contract.
@@ -421,13 +553,13 @@ impl McpServer {
                 .unwrap_or(60_000)
                 .min(300_000)
                 .saturating_add(5_000)
-        } else if request.name == "report_task_done" {
+        } else if is_report_done {
             let parsed = request.arguments.clone().and_then(|a| {
                 serde_json::from_value::<ReportTaskDoneArgs>(serde_json::Value::Object(a)).ok()
             });
             if let Some(args) = parsed
                 && args.status == ReportStatus::Completed
-                && let Some(bus) = core.task_bus()
+                && let Some(bus) = &tool_bus
                 && let Ok(snap) = bus.get_task(&args.task_id)
                 && !snap.task.acceptance_commands.is_empty()
             {
@@ -473,6 +605,18 @@ impl McpServer {
         };
         if let Some(hb) = heartbeat {
             hb.finish(!tool_output.is_error);
+        }
+        if is_report_done
+            && let Some(tid) = requested_task_id.as_deref()
+            && let Some(bus) = &tool_bus
+            && let Ok(snap) = bus.get_task(tid)
+            && snap.task.status.is_terminal()
+            && !snap.task.managed
+        {
+            self.task_tools
+                .write()
+                .expect("task_tools lock")
+                .remove(tid);
         }
         let result = if tool_output.is_error {
             CallToolResult::error(tool_output.content)
@@ -704,6 +848,8 @@ pub struct AgentTools {
     fence: WriteFence,
     isolation_branch: Option<String>,
     cargo_target_dir: Option<PathBuf>,
+    bound_task_id: Option<String>,
+    confine_writes_to_root: bool,
     retired: std::sync::atomic::AtomicBool,
 }
 
@@ -781,6 +927,8 @@ impl AgentTools {
             fence,
             isolation_branch: None,
             cargo_target_dir: None,
+            bound_task_id: None,
+            confine_writes_to_root: false,
             retired: std::sync::atomic::AtomicBool::new(false),
         })
     }
@@ -822,8 +970,13 @@ impl AgentTools {
             ));
         }
         if let Some(bus) = &self.task_bus {
-            bus.check_mutation(self.isolation_branch.as_deref())
-                .map_err(helpers::problem)?;
+            match self.bound_task_id.as_deref() {
+                Some(task_id) => {
+                    bus.check_mutation_for_task(Some(task_id), self.isolation_branch.as_deref())
+                }
+                None => bus.check_mutation(self.isolation_branch.as_deref()),
+            }
+            .map_err(helpers::problem)?;
         }
         Ok(())
     }
@@ -848,7 +1001,26 @@ impl AgentTools {
         self.isolation_branch = Some(branch);
         self.executor.set_cargo_target_dir(cargo_target_dir.clone());
         self.cargo_target_dir = cargo_target_dir;
+        self.confine_writes_to_root = true;
         self
+    }
+
+    pub fn with_bound_task(mut self, task_id: String) -> Self {
+        self.bound_task_id = Some(task_id);
+        self
+    }
+
+    pub fn with_write_confinement(mut self, enabled: bool) -> Self {
+        self.confine_writes_to_root = enabled;
+        self
+    }
+
+    pub fn bound_task_id(&self) -> Option<&str> {
+        self.bound_task_id.as_deref()
+    }
+
+    pub fn confines_writes_to_root(&self) -> bool {
+        self.confine_writes_to_root
     }
 
     pub fn allow_shell_exec(&self) -> bool {

@@ -20,6 +20,11 @@ impl AgentTools {
     }
 
     pub(super) fn get_pending_task_inner(&self, args: GetPendingTaskArgs) -> ToolResult<String> {
+        if let Some(bound) = self.bound_task_id.as_deref()
+            && args.task_id.as_deref() != Some(bound)
+        {
+            return Err(problem(format!("tool context is bound to task '{bound}'")));
+        }
         let bus = self
             .task_bus
             .as_ref()
@@ -58,6 +63,12 @@ impl AgentTools {
         }];
         if let Some(instr) = &template_instructions {
             protocol_parts.push(instr.clone());
+        }
+        if task.require_task_id {
+            protocol_parts.push(format!(
+                "SWARM MODE: Pass task_id=\"{}\" in EVERY tool call (workspace_snapshot, code_outline, code_search, batch_read, git_diff, safe_patch, scoped_exec, shell_exec, rollback_last, read_image, report_task_done). Calls missing or mismatching task_id are rejected.",
+                task.task_id
+            ));
         }
         let acceptance_gate_notice = if !read_only && !task.acceptance_commands.is_empty() {
             let notice = "ACCEPTANCE GATE: report_task_done(status=\"completed\") runs acceptance_commands once per acceptance_attempt (default 1). After fixing a failure, pass next_acceptance_attempt as acceptance_attempt. Repeating a round returns the recorded result. Exhausting the limit ends the task.".to_owned();
@@ -190,6 +201,11 @@ impl AgentTools {
         args: ReportTaskDoneArgs,
         cancel: CancellationToken,
     ) -> ToolResult<String> {
+        if let Some(bound) = self.bound_task_id.as_deref()
+            && args.task_id != bound
+        {
+            return Err(problem(format!("tool context is bound to task '{bound}'")));
+        }
         let bus = self
             .task_bus
             .as_ref()
@@ -532,6 +548,15 @@ impl AgentTools {
             operation = self.mutation.lock() => operation,
         };
         self.check_mutation()?;
+        if self.confine_writes_to_root {
+            let cwd =
+                crate::shell::resolve_cwd_with_sandbox(&self.sandbox, args.subpath.as_deref())?;
+            if !cwd.starts_with(self.sandbox.root()) {
+                return Err(problem(
+                    "isolated workspace confines writes to the task worktree root",
+                ));
+            }
+        }
         let shell = args.shell.unwrap_or_else(Shell::platform_default);
         let shell_name = match shell {
             Shell::PowerShell => "powershell",

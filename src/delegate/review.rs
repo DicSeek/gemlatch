@@ -239,6 +239,7 @@ pub(super) async fn run_cross_review(
         task_reasoning: None,
         web_model_candidates: review_models,
         continue_chat: false,
+        tab_url: None,
         force: false,
         timeout_sec: primary_opts.review_timeout_sec.max(10),
         approval_timeout_sec: primary_opts.approval_timeout_sec,
@@ -264,6 +265,12 @@ pub(super) async fn run_cross_review(
             .managed
             .as_ref()
             .map(|_| primary_report.task_id.clone()),
+        allow_concurrent: primary_opts.allow_concurrent,
+        require_task_id: primary_opts.require_task_id,
+        base_head: None,
+        launch_stagger_ms: 0,
+        cancel_token: primary_opts.cancel_token.clone(),
+        dispatch_paused: primary_opts.dispatch_paused.clone(),
     };
 
     match Box::pin(execute_delegate_internal(review_opts)).await {

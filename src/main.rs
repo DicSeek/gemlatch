@@ -6,9 +6,9 @@ use clap::Parser;
 use gemlatch::delegate::{
     BatchCliOptions, DelegateError, DelegateErrorKind, DelegateOptions, DoctorFormat,
     DoctorOptions, OutputFormat, TaskSubmitOptions, emit_error_json, parse_web_model_candidates,
-    run_delegate, run_delegate_batch, run_delegate_worker, run_doctor, run_probe_cdp,
-    run_task_cancel, run_task_status, run_task_submit, run_wait, run_workspace_get,
-    run_workspace_set,
+    run_batch_cancel, run_batch_status, run_delegate, run_delegate_batch, run_delegate_worker,
+    run_doctor, run_probe_cdp, run_task_cancel, run_task_status, run_task_submit, run_wait,
+    run_workspace_get, run_workspace_set,
 };
 use gemlatch::guard::ExecutionGuard;
 use gemlatch::install_rule::{InstallRuleOptions, run_install_rule};
@@ -121,6 +121,7 @@ async fn run(cli: Cli) -> AppResult<()> {
     let shutdown = CancellationToken::new();
     let guard = ExecutionGuard::new();
     let shared_tools = Arc::new(std::sync::RwLock::new(Arc::new(tools)));
+    let task_tools = Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
     let workspace_lock = gemlatch::runtime_state::WorkspaceLock::acquire(
         shared_tools.read().expect("tools").root(),
     )?;
@@ -130,6 +131,7 @@ async fn run(cli: Cli) -> AppResult<()> {
             workspace_lock,
         )])),
         current: shared_tools.clone(),
+        task_tools: task_tools.clone(),
         switch_lock: tokio::sync::Mutex::new(()),
         allowlist_path: allowlist,
         key_file_path: key_file,
@@ -144,7 +146,8 @@ async fn run(cli: Cli) -> AppResult<()> {
         redaction_key: Some(key.as_str().to_owned()),
         runtime,
     });
-    let server = McpServer::from_shared(shared_tools, guard.clone(), tool_options);
+    let server =
+        McpServer::from_shared_with_registry(shared_tools, task_tools, guard.clone(), tool_options);
     manager.resume_managed_workspace().await?;
     manager.monitor_managed_tasks(guard.clone(), shutdown.clone());
     let router = app(server, manager, key, address.port(), shutdown.clone());
@@ -264,6 +267,14 @@ async fn main() {
                     worker_pid: (!args.detach).then(std::process::id),
                 }
             });
+            let launch_stagger_ms = if args.concurrent {
+                std::env::var("GEMLATCH_SWARM_STAGGER_MS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(2000)
+            } else {
+                0
+            };
             let code = Box::pin(run_delegate(DelegateOptions {
                 prompt,
                 constraints: args.constraints,
@@ -284,7 +295,8 @@ async fn main() {
                 model_source: None,
                 task_reasoning: args.task_reasoning,
                 web_model_candidates,
-                continue_chat: args.continue_chat,
+                continue_chat: args.continue_chat || args.tab_url.is_some(),
+                tab_url: args.tab_url,
                 force: args.force,
                 timeout_sec: args.timeout_sec,
                 approval_timeout_sec: args.approval_timeout_sec,
@@ -307,6 +319,12 @@ async fn main() {
                 allowed_write_globs: args.allowed_write_globs,
                 forbidden_paths: args.forbidden_paths,
                 lease_owner: None,
+                allow_concurrent: args.concurrent,
+                require_task_id: args.concurrent,
+                base_head: None,
+                launch_stagger_ms,
+                cancel_token: None,
+                dispatch_paused: None,
             }))
             .await;
             std::process::exit(code);
@@ -322,6 +340,11 @@ async fn main() {
             let web_model_candidates = parse_web_model_candidates(&args.web_models);
             let code = Box::pin(run_delegate_batch(BatchCliOptions {
                 batch_file: args.batch_file,
+                resume: args.resume,
+                max_parallel: args.max_parallel,
+                base_ref: args.base_ref,
+                export_patch_only: args.export_patch_only,
+                share_cargo_target: args.share_cargo_target,
                 port: args.port,
                 cdp_port: args.cdp_port,
                 mention,
@@ -389,6 +412,16 @@ async fn main() {
                     task_id,
                     abort_inflight,
                 } => run_task_cancel(port, &task_id, abort_inflight).await,
+                TaskAction::BatchStatus {
+                    port,
+                    batch_id,
+                    summary,
+                } => run_batch_status(port, batch_id.as_deref(), summary).await,
+                TaskAction::BatchCancel {
+                    port,
+                    batch_id,
+                    abort_inflight,
+                } => run_batch_cancel(port, &batch_id, abort_inflight).await,
                 TaskAction::Submit {
                     port,
                     task_file,

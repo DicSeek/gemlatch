@@ -40,7 +40,10 @@ impl AgentTools {
         let task_fence = self
             .task_bus
             .as_ref()
-            .map(|bus| bus.active_write_fence())
+            .map(|bus| match self.bound_task_id.as_deref() {
+                Some(id) => bus.write_fence_for_task(id),
+                None => bus.active_write_fence(),
+            })
             .transpose()?;
         let mut fences = vec![&self.fence];
         if let Some(fence) = &task_fence {
@@ -414,6 +417,11 @@ impl AgentTools {
     }
 
     fn check_write_fence(&self, path: &Path, fences: &[&WriteFence]) -> ToolResult<()> {
+        if self.confine_writes_to_root && path.strip_prefix(self.sandbox.root()).is_err() {
+            return Err(problem(
+                "isolated workspace confines writes to the task worktree root",
+            ));
+        }
         if fences.iter().all(|fence| fence.is_empty()) {
             return Ok(());
         }
