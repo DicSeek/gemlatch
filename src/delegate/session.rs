@@ -484,25 +484,28 @@ pub(super) async fn select_or_open_leased_tab(
         }
         drop(lease);
     }
-    let tab = {
-        let _ui_guard = CdpUiDispatchGuard::acquire(cdp_port, ui_lock_timeout)
+    let _ui_guard = CdpUiDispatchGuard::acquire(cdp_port, ui_lock_timeout)
+        .await
+        .map_err(|e| format!("failed to acquire CDP UI dispatch lock: {e}"))?;
+    for _ in 0..crate::task_bus::MAX_CONCURRENT_TASKS {
+        let tab = open_tab(cdp_port, GEMINI_APP_URL, Duration::from_secs(5))
             .await
-            .map_err(|e| format!("failed to acquire CDP UI dispatch lock: {e}"))?;
-        open_tab(cdp_port, GEMINI_APP_URL, Duration::from_secs(5))
-            .await
-            .map_err(|e| format!("failed to open Gemini tab via CDP: {e}"))?
-    };
-    match CdpTargetLease::try_acquire(cdp_port, &tab.id, task_id, batch_id, ttl_sec) {
-        Ok(Some(lease)) => Ok((tab, false, true, lease)),
-        Ok(None) => {
-            let _ = close_tab(cdp_port, &tab.id, Duration::from_secs(2)).await;
-            Err("newly opened Gemini tab could not be leased".into())
-        }
-        Err(err) => {
-            let _ = close_tab(cdp_port, &tab.id, Duration::from_secs(2)).await;
-            Err(format!("failed to lease newly opened Gemini tab: {err}"))
+            .map_err(|e| format!("failed to open Gemini tab via CDP: {e}"))?;
+        match CdpTargetLease::try_acquire(cdp_port, &tab.id, task_id, batch_id, ttl_sec) {
+            Ok(Some(lease)) => return Ok((tab, false, true, lease)),
+            Ok(None) => {
+                // Another concurrent worker observed and leased this fresh `/app` tab
+                // before our `open_tab` response returned; preserve that worker's tab
+                // and open a fresh one for this task.
+                continue;
+            }
+            Err(err) => {
+                let _ = close_tab(cdp_port, &tab.id, Duration::from_secs(2)).await;
+                return Err(format!("failed to lease newly opened Gemini tab: {err}"));
+            }
         }
     }
+    Err("newly opened Gemini tab could not be leased".into())
 }
 
 pub(super) async fn cancel_remote(
