@@ -442,7 +442,11 @@ async fn spawn_mock_chrome(
                                 if matches!(mode, MockMode::CrossReviewApprovalCard)
                                     && ws_id > 1
                                     && post_send_probes > 1
+                                    && nonce_replies.lock().unwrap().is_some()
                                 {
+                                    // Show the card only after the review worker claimed the task
+                                    // and the partial reply exists, as Gemini Web does. Otherwise a
+                                    // slow runner can observe an approval card with no reply text yet.
                                     approval_detected = true;
                                 }
                             }
@@ -529,6 +533,7 @@ async fn spawn_mock_chrome(
                                     "login_redirect": login_redirect,
                                     "captcha_or_rate_limit": false,
                                     "input_ready": !login_redirect,
+                                    "input_empty": true,
                                     "send_enabled": true,
                                     "generating": prompt_sent && matches!(mode, MockMode::TimeoutGenerating),
                                     "approval_card_visible": approval_detected,
