@@ -1930,7 +1930,9 @@ mod tests {
         .unwrap();
 
         let snap = waiter.await.unwrap().unwrap();
-        assert!(started.elapsed() < Duration::from_millis(200));
+        // The waiter must be woken by the report rather than by its 5s poll deadline. Keep the
+        // bound well below that deadline but leave room for loaded CI runners.
+        assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(snap.task.status, TaskStatus::Completed);
         assert_eq!(snap.task.report.unwrap().summary, "All done");
     }
