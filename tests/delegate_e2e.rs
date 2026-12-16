@@ -423,12 +423,21 @@ async fn spawn_mock_chrome(
                                     && post_send_probes > 1
                                     && !approval_detected
                                 {
-                                    let health: Value =
-                                        get_json(gw_port, "/health", Duration::from_secs(2))
-                                            .await
-                                            .unwrap();
-                                    approval_detected =
-                                        health["in_flight_calls"].as_u64().unwrap() > 0;
+                                    let tid = last_task_id.lock().unwrap().clone();
+                                    if let Some(tid) = tid {
+                                        let snap: Value = get_json(
+                                            gw_port,
+                                            &format!("/local/tasks/{tid}"),
+                                            Duration::from_secs(2),
+                                        )
+                                        .await
+                                        .unwrap();
+                                        approval_detected =
+                                            snap["mcp_heartbeat"]["acceptance_in_flight"]
+                                                .as_u64()
+                                                .unwrap_or(0)
+                                                > 0;
+                                    }
                                 }
                                 if matches!(mode, MockMode::CrossReviewApprovalCard)
                                     && ws_id > 1
