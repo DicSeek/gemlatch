@@ -147,7 +147,8 @@ async fn run(cli: Cli) -> AppResult<()> {
         runtime,
     });
     let server =
-        McpServer::from_shared_with_registry(shared_tools, task_tools, guard.clone(), tool_options);
+        McpServer::from_shared_with_registry(shared_tools, task_tools, guard.clone(), tool_options)
+            .with_local_port(address.port());
     manager.resume_managed_workspace().await?;
     manager.monitor_managed_tasks(guard.clone(), shutdown.clone());
     let router = app(server, manager, key, address.port(), shutdown.clone());
@@ -388,6 +389,7 @@ async fn main() {
                 mention: args.mention,
                 lang: args.lang,
                 scope: args.scope,
+                mode: args.mode,
                 project_dir: args.project_dir,
                 dispatch_script: args.dispatch_script,
                 ui_mode: args.ui_mode,

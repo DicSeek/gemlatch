@@ -19,6 +19,7 @@ use crate::task_bus::{ReportStatus, TaskBus};
 use crate::write_fence::WriteFence;
 
 mod args;
+mod batch_tools;
 mod exec_delegate;
 mod helpers;
 mod patch;
@@ -43,7 +44,7 @@ pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked too
 #[cfg(not(windows))]
 pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked tools for a local Rust/TypeScript workspace. Start with workspace_snapshot or code_outline, then code_search and batch_read. Follow BATCH_READ_TRUNCATION JSON remaining line ranges for continuation; read-only output defaults to 96 KiB (configurable). Use git_diff for full per-file working-tree/staged/base-ref patches. Combine edits into safe_patch with verify='cargo_check' for Rust; rollback_last only undoes snapshotted patches, NOT commands. scoped_exec remains a no-shell allowlist. shell_exec is unrestricted OS shell access (Linux/Unix: sh default, powershell via pwsh optional), not a sandbox: obtain approval, avoid secrets in commands (logged locally), and inspect exit_code/timed_out/cancelled and the retained output tail.";
 
-pub const DELEGATE_INSTRUCTIONS: &str = " Delegation mode is enabled: call get_pending_task to read the active delegated task and follow its completion instructions.";
+pub const DELEGATE_INSTRUCTIONS: &str = " Delegation mode is enabled: worker sessions call get_pending_task and report_task_done. Local host clients may orchestrate with batch_submit, batch_status, batch_wait, and batch_cancel; batch orchestration tools are hidden from Gemini Web origins.";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ToolOptions {
@@ -72,7 +73,7 @@ fn inject_task_id_property(schema: &mut serde_json::Value) {
             props_obj.entry("task_id").or_insert_with(|| {
                 serde_json::json!({
                     "type": ["string", "null"],
-                    "description": "Delegated task ID for concurrent/swarm routing. Required when multiple delegated tasks or swarm mode are active; optional in single-task or interactive mode."
+                    "description": "Delegated task ID for concurrent/swarm routing, for example task_id=\"task_20261215_000001_aabbcc\". Required on every worker tool call while swarm mode is active; omit only in a single non-swarm task when get_pending_task did not require it."
                 })
             });
         }
@@ -161,22 +162,74 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
     }
     if options.enable_delegate {
         static DELEGATE_DEFINITIONS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
+            fn delegated<A: JsonSchema>(
+                name: &'static str,
+                description: &'static str,
+                read_only: bool,
+            ) -> Tool {
+                let schema = schemars::schema_for!(A).to_value();
+                Tool::new(
+                    name,
+                    description,
+                    schema
+                        .as_object()
+                        .expect("argument schema is an object")
+                        .clone(),
+                )
+                .with_annotations(
+                    ToolAnnotations::new()
+                        .read_only(read_only)
+                        .destructive(!read_only),
+                )
+            }
             let get_schema = schemars::schema_for!(GetPendingTaskArgs).to_value();
             let get_tool = Tool::new(
                 "get_pending_task",
-                "Read the currently pending delegated task specification, constraints, acceptance criteria and context files. First delivery claims the task. Subsequent calls return the active task.",
+                "Read the currently pending delegated task specification, constraints, acceptance criteria and sanitized, bounded context previews. Pass task_id=\"task_20261215_000001_aabbcc\" in swarm mode. First delivery claims the task; later calls return the active task.",
                 get_schema.as_object().expect("argument schema is an object").clone(),
             )
-            .with_annotations(ToolAnnotations::new().read_only(false).destructive(false));
+            // The first delivery claims the task, but repeated calls return the same active
+            // task, so the call is idempotent from the client's perspective. Gemini Web shows
+            // an approval card for every tool that is neither read-only nor idempotent, and
+            // gemlatch delegate aborts with exit code 4 as soon as it sees a card.
+            .with_annotations(
+                ToolAnnotations::new()
+                    .read_only(false)
+                    .destructive(false)
+                    .idempotent(true),
+            );
 
             let report_schema = schemars::schema_for!(ReportTaskDoneArgs).to_value();
             let report_tool = Tool::new(
                 "report_task_done",
-                "Report completion, failure, or clarifying questions for build, test, or untemplated delegated tasks. Replays reuse acceptance_attempt (default 1). After fixing a failure, supply next_acceptance_attempt as acceptance_attempt.",
+                "Report completion, failure, or clarifying questions for delegated tasks. Pass the exact task_id (for example task_id=\"task_20261215_000001_aabbcc\") on every swarm call. Replays reuse acceptance_attempt (default 1); after fixing failure N, pass acceptance_attempt=N+1.",
                 report_schema.as_object().expect("argument schema is an object").clone(),
             )
             .with_annotations(ToolAnnotations::new().read_only(false).destructive(false).idempotent(true));
-            vec![get_tool, report_tool]
+            vec![
+                get_tool,
+                report_tool,
+                delegated::<BatchSubmitArgs>(
+                    "batch_submit",
+                    "Host-only swarm orchestration: validate and durably queue an inline batch manifest, then launch a detached background scheduler. Returns immediately with a batch_id and loopback receipt.",
+                    false,
+                ),
+                delegated::<BatchStatusArgs>(
+                    "batch_status",
+                    "Host-only swarm orchestration: read bounded batch summary, item states, failures and completed report previews without repeatedly downloading full reports.",
+                    true,
+                ),
+                delegated::<BatchWaitArgs>(
+                    "batch_wait",
+                    "Host-only swarm orchestration: long-poll for the next batch state change using next_token from a previous call, returning the updated summary and bounded completed results (timeout max 14s).",
+                    true,
+                ),
+                delegated::<BatchCancelArgs>(
+                    "batch_cancel",
+                    "Host-only swarm orchestration: durably cancel a batch and its active tasks; optionally abort their in-flight MCP tool calls.",
+                    false,
+                ),
+            ]
         });
         tools.extend(DELEGATE_DEFINITIONS.iter().cloned());
     }
@@ -216,6 +269,26 @@ pub struct McpServer {
     allow_shell_exec: bool,
     enable_delegate: bool,
     allow_read_image: bool,
+    local_port: Option<u16>,
+}
+
+fn is_batch_orchestration_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "batch_submit" | "batch_status" | "batch_wait" | "batch_cancel"
+    )
+}
+
+fn request_is_verified_local(context: &RequestContext<RoleServer>) -> bool {
+    context
+        .extensions
+        .get::<axum::http::request::Parts>()
+        .is_some_and(|parts| {
+            parts
+                .extensions
+                .get::<crate::local_request::VerifiedLocalRequest>()
+                .is_some()
+        })
 }
 
 struct HeartbeatGuard {
@@ -294,6 +367,7 @@ impl McpServer {
             allow_shell_exec,
             enable_delegate,
             allow_read_image,
+            local_port: None,
         }
     }
 
@@ -325,7 +399,13 @@ impl McpServer {
             allow_shell_exec: options.allow_shell_exec,
             enable_delegate: options.enable_delegate,
             allow_read_image: options.allow_read_image,
+            local_port: None,
         }
+    }
+
+    pub fn with_local_port(mut self, port: u16) -> Self {
+        self.local_port = Some(port);
+        self
     }
 
     pub fn task_tools_registry(&self) -> TaskToolsRegistry {
@@ -378,10 +458,21 @@ impl McpServer {
         self.core().root().to_path_buf()
     }
 
+    #[cfg(test)]
     async fn guarded_call(
+        &self,
+        request: CallToolRequestParams,
+        client_cancel: CancellationToken,
+    ) -> Result<CallToolResponse, McpError> {
+        self.guarded_call_with_origin(request, client_cancel, false)
+            .await
+    }
+
+    async fn guarded_call_with_origin(
         &self,
         mut request: CallToolRequestParams,
         client_cancel: CancellationToken,
+        allow_batch_orchestration: bool,
     ) -> Result<CallToolResponse, McpError> {
         if request.name == "shell_exec" && !self.allow_shell_exec {
             return Err(McpError::new(
@@ -392,7 +483,12 @@ impl McpServer {
         }
         if matches!(
             request.name.as_ref(),
-            "get_pending_task" | "report_task_done"
+            "get_pending_task"
+                | "report_task_done"
+                | "batch_submit"
+                | "batch_status"
+                | "batch_wait"
+                | "batch_cancel"
         ) && !self.enable_delegate
         {
             return Err(McpError::new(
@@ -418,6 +514,17 @@ impl McpServer {
                 "unknown tool",
                 None,
             ));
+        }
+        if is_batch_orchestration_tool(request.name.as_ref()) {
+            if !allow_batch_orchestration {
+                let output = ToolOutput::failure(
+                    "batch orchestration tools are host-only; only verified loopback host requests may use them",
+                    true,
+                );
+                return Ok(output.into_result().into());
+            }
+            let output = batch_tools::call(self.local_port, request, client_cancel).await;
+            return Ok(output.into_result().into());
         }
         let is_delegate_tool = matches!(
             request.name.as_ref(),
@@ -474,7 +581,7 @@ impl McpServer {
                         None => {
                             let out =
                                 ToolOutput::failure(&format!("unknown task_id '{tid}'"), uses_json);
-                            return Ok(CallToolResult::error(out.content).into());
+                            return Ok(out.into_result().into());
                         }
                         Some(snap) => {
                             if snap.task.status.is_terminal() && request.name == "report_task_done"
@@ -488,7 +595,7 @@ impl McpServer {
                                     ),
                                     uses_json,
                                 );
-                                return Ok(CallToolResult::error(out.content).into());
+                                return Ok(out.into_result().into());
                             } else if snap.task.isolation_branch.is_some() {
                                 let out = ToolOutput::failure(
                                     &format!(
@@ -496,7 +603,7 @@ impl McpServer {
                                     ),
                                     uses_json,
                                 );
-                                return Ok(CallToolResult::error(out.content).into());
+                                return Ok(out.into_result().into());
                             } else {
                                 default_core
                             }
@@ -509,10 +616,10 @@ impl McpServer {
             None => {
                 if explicit_required {
                     let out = ToolOutput::failure(
-                        "task_id is required while swarm/concurrent tasks are active; pass task_id=\"<your task_id>\" on every tool call",
+                        "task_id is required while swarm/concurrent tasks are active. Copy the exact ID from the trigger prompt on every call, for example task_id=\"task_20261215_000001_aabbcc\"; do not omit it or invent a new ID.",
                         uses_json,
                     );
-                    return Ok(CallToolResult::error(out.content).into());
+                    return Ok(out.into_result().into());
                 } else {
                     default_core
                 }
@@ -618,21 +725,27 @@ impl McpServer {
                 .expect("task_tools lock")
                 .remove(tid);
         }
-        let result = if tool_output.is_error {
-            CallToolResult::error(tool_output.content)
-        } else {
-            CallToolResult::success(tool_output.content)
-        };
-        Ok(result.into())
+        Ok(tool_output.into_result().into())
     }
 }
 
 struct ToolOutput {
     content: Vec<ContentBlock>,
     is_error: bool,
+    structured_content: Option<serde_json::Value>,
 }
 
 impl ToolOutput {
+    fn into_result(self) -> CallToolResult {
+        let mut result = if self.is_error {
+            CallToolResult::error(self.content)
+        } else {
+            CallToolResult::success(self.content)
+        };
+        result.structured_content = self.structured_content;
+        result
+    }
+
     fn failure(message: &str, json: bool) -> Self {
         if json {
             Self::json(serde_json::json!({ "error": message }).to_string())
@@ -643,12 +756,16 @@ impl ToolOutput {
 
     fn json(text: String) -> Self {
         let mut output = Self::text(text);
-        output.is_error |= output
+        let value = output
             .content
             .first()
             .and_then(|block| block.as_text())
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text.text).ok())
+            .filter(serde_json::Value::is_object);
+        output.is_error |= value
+            .as_ref()
             .is_some_and(|value| value["error"].is_string());
+        output.structured_content = value;
         output
     }
 
@@ -657,6 +774,7 @@ impl ToolOutput {
         Self {
             content: vec![ContentBlock::text(text)],
             is_error,
+            structured_content: None,
         }
     }
 
@@ -665,6 +783,7 @@ impl ToolOutput {
             Ok(content) => Self {
                 content,
                 is_error: false,
+                structured_content: None,
             },
             Err(error) => Self::text(format!("[ERROR] {error}")),
         }
@@ -695,7 +814,11 @@ fn text_output(output: ToolText) -> ToolOutput {
             output.redacted
         )));
     }
-    ToolOutput { content, is_error }
+    ToolOutput {
+        content,
+        is_error,
+        structured_content: None,
+    }
 }
 
 fn acceptance_guard_timeout_ms(acceptance_timeout_sec: u64, cmd_count: usize) -> u64 {
@@ -806,10 +929,15 @@ impl ServerHandler for McpServer {
     async fn list_tools(
         &self,
         _: Option<PaginatedRequestParams>,
-        _: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
+        let local_host = request_is_verified_local(&context);
         Ok(ListToolsResult::with_all_items(
-            self.definitions.as_ref().clone(),
+            self.definitions
+                .iter()
+                .filter(|tool| local_host || !is_batch_orchestration_tool(tool.name.as_ref()))
+                .cloned()
+                .collect(),
         ))
     }
 
@@ -825,7 +953,9 @@ impl ServerHandler for McpServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        self.guarded_call(request, context.ct).await
+        let local_host = request_is_verified_local(&context);
+        self.guarded_call_with_origin(request, context.ct, local_host)
+            .await
     }
 }
 
@@ -1034,6 +1164,13 @@ impl AgentTools {
 
     pub fn enable_delegate(&self) -> bool {
         self.enable_delegate
+    }
+
+    pub fn validate_batch_acceptance_command(&self, command: &str) -> Result<(), String> {
+        let (preset, args) = crate::delegate::parse_preset_acceptance_command(command)?;
+        self.executor
+            .validate(&preset, &args)
+            .map_err(|error| format!("invalid acceptance preset '{preset}': {error}"))
     }
 
     pub fn allow_read_image(&self) -> bool {

@@ -6,7 +6,10 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use gemlatch::delegate::{DelegateReport, EXIT_COMPLETED, EXIT_LOCAL_ERROR, worktree};
+use gemlatch::delegate::{
+    BatchManifest, DelegateReport, EXIT_COMPLETED, EXIT_LOCAL_ERROR, prepare_batch_submission,
+    worktree,
+};
 use gemlatch::guard::ExecutionGuard;
 use gemlatch::redact::TextKind;
 use gemlatch::runtime_state::{
@@ -1018,6 +1021,113 @@ struct BatchQuery {
     progress: bool,
 }
 
+#[derive(Deserialize)]
+struct BatchSubmitRequest {
+    manifest: BatchManifest,
+    #[serde(default)]
+    max_parallel: Option<usize>,
+    #[serde(default)]
+    base_ref: Option<String>,
+    #[serde(default)]
+    stop_on_error: Option<bool>,
+    #[serde(default)]
+    cdp_port: Option<u16>,
+}
+
+#[derive(Deserialize)]
+struct BatchWaitQuery {
+    #[serde(default)]
+    after_token: Option<String>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+fn spawn_batch_scheduler(
+    batch_id: &str,
+    gateway_port: u16,
+    cdp_port: u16,
+    log_path: &std::path::Path,
+) -> std::io::Result<std::process::Child> {
+    use std::process::{Command, Stdio};
+
+    let log_file = std::fs::File::create(log_path)?;
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .args([
+            "delegate-batch",
+            "--resume",
+            batch_id,
+            "--port",
+            &gateway_port.to_string(),
+            "--cdp-port",
+            &cdp_port.to_string(),
+            "--max-stdout-bytes",
+            "65536",
+            "--format",
+            "json",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log_file));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+    }
+    command.spawn()
+}
+
+pub(super) async fn monitor_batch_scheduler(
+    mut child: std::process::Child,
+    runtime: Arc<RuntimeState>,
+    batch_id: String,
+    log_path: std::path::PathBuf,
+) {
+    let wait_result = tokio::task::spawn_blocking(move || child.wait()).await;
+    let reason = match wait_result {
+        Ok(Ok(status)) if status.success() => {
+            "scheduler exited before completing the batch".to_owned()
+        }
+        Ok(Ok(status)) => format!("scheduler exited with {status}"),
+        Ok(Err(error)) => format!("failed to wait for scheduler: {error}"),
+        Err(error) => format!("scheduler wait task failed: {error}"),
+    };
+    let _update = runtime.batch_update.lock().await;
+    let Ok(Some(mut checkpoint)) = runtime.batch_progress(&batch_id) else {
+        return;
+    };
+    if !matches!(checkpoint.status.as_str(), "queued" | "running") {
+        return;
+    }
+    checkpoint.status = "failed".into();
+    checkpoint.paused_reason = Some(format!(
+        "{reason}; scheduler stderr: {}",
+        log_path.display()
+    ));
+    checkpoint.updated_at = gemlatch::clock::Utc::now().to_rfc3339();
+    checkpoint.revision = checkpoint.revision.saturating_add(1);
+    let _ = runtime.set_batch_checkpoint(&checkpoint);
+}
+
+fn valid_batch_token(token: &str) -> bool {
+    token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 pub(super) fn routes() -> Router<LocalAppState> {
     Router::new()
         .route(
@@ -1201,6 +1311,209 @@ pub(super) fn routes() -> Router<LocalAppState> {
                         .map_err(internal)?
                         .ok_or_else(|| workspace_conflict("task lease is no longer active"))?;
                     state.manager.finish(&lease, report).await.map(Json)
+                },
+            ),
+        )
+        .route(
+            "/local/batches:submit",
+            post(
+                |State(state): State<LocalAppState>,
+                 Json(request): Json<BatchSubmitRequest>| async move {
+                    let runtime = state.manager.runtime()?.clone();
+                    let root = state.manager.current_tools().root().to_path_buf();
+                    let prepared = tokio::task::spawn_blocking(move || {
+                        prepare_batch_submission(
+                            request.manifest,
+                            request.max_parallel,
+                            request.base_ref.as_deref(),
+                            request.stop_on_error.unwrap_or(false),
+                            &root,
+                        )
+                    })
+                    .await
+                    .map_err(internal)?
+                    .map_err(|message| {
+                        error(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_batch_manifest",
+                            message,
+                        )
+                    })?;
+                    let current_tools = state.manager.current_tools();
+                    for task in &prepared.manifest.tasks {
+                        for command in &task.acceptance {
+                            current_tools
+                                .validate_batch_acceptance_command(command)
+                                .map_err(|message| {
+                                    error(
+                                        StatusCode::BAD_REQUEST,
+                                        "invalid_batch_acceptance",
+                                        format!("task '{}': {message}", task.id.as_deref().unwrap_or("<unnamed>")),
+                                    )
+                                })?;
+                        }
+                    }
+                    let update = runtime.batch_update.lock().await;
+                    if runtime
+                        .batch_progress(&prepared.batch_id)
+                        .map_err(internal)?
+                        .is_some()
+                    {
+                        return Err(workspace_conflict(format!(
+                            "batch '{}' already exists",
+                            prepared.batch_id
+                        )));
+                    }
+                    let mut checkpoint = prepared.checkpoint;
+                    if let Some(manifest) = checkpoint.manifest_json.as_mut() {
+                        state.manager.current_tools().redactor().redact_value(manifest);
+                    }
+                    runtime
+                        .prepare_batch_manifest(&mut checkpoint)
+                        .map_err(internal)?;
+                    checkpoint.revision = 1;
+                    let checkpoint_path = runtime
+                        .set_batch_checkpoint(&checkpoint)
+                        .map_err(internal)?;
+                    drop(update);
+
+                    let batch_id = checkpoint.batch_id.clone();
+                    let cdp_port = request.cdp_port.unwrap_or(9222);
+                    let log_path = runtime
+                        .batch_scheduler_log_path(&batch_id)
+                        .map_err(internal)?;
+                    let child = match spawn_batch_scheduler(
+                        &batch_id,
+                        state.port,
+                        cdp_port,
+                        &log_path,
+                    ) {
+                        Ok(child) => child,
+                        Err(spawn_error) => {
+                            let mut failed = checkpoint.clone();
+                            failed.status = "failed".into();
+                            failed.paused_reason = Some("scheduler_spawn_failed".into());
+                            failed.updated_at = gemlatch::clock::Utc::now().to_rfc3339();
+                            failed.revision = failed.revision.saturating_add(1);
+                            let _ = runtime.set_batch_checkpoint(&failed);
+                            return Err(error(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "batch_scheduler_spawn_failed",
+                                spawn_error,
+                            ));
+                        }
+                    };
+                    let monitor_runtime = runtime.clone();
+                    let monitor_batch_id = batch_id.clone();
+                    tokio::spawn(async move {
+                        monitor_batch_scheduler(
+                            child,
+                            monitor_runtime,
+                            monitor_batch_id,
+                            log_path,
+                        )
+                        .await;
+                    });
+                    let token = RuntimeState::batch_state_token(&checkpoint);
+                    Ok::<_, HttpError>(Json(json!({
+                        "batch_id": batch_id,
+                        "status": "queued",
+                        "max_parallel": checkpoint.max_parallel,
+                        "revision": checkpoint.revision,
+                        "checkpoint_path": strip_verbatim_prefix(checkpoint_path),
+                        "token": token.clone(),
+                        "next_token": token,
+                    })))
+                },
+            )
+            .layer(DefaultBodyLimit::max(gemlatch::budgets::HTTP_BODY_BYTES)),
+        )
+        .route(
+            "/local/batches/{batch_id}/wait",
+            get(
+                |State(state): State<LocalAppState>,
+                 AxumPath(batch_id): AxumPath<String>,
+                 Query(query): Query<BatchWaitQuery>| async move {
+                    validate_batch_id(&batch_id)
+                        .map_err(|e| error(StatusCode::BAD_REQUEST, "invalid_batch_id", e))?;
+                    let after_token = query.after_token.filter(|token| !token.is_empty());
+                    if after_token
+                        .as_deref()
+                        .is_some_and(|token| !valid_batch_token(token))
+                    {
+                        return Err(error(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_wait_token",
+                            "after_token must be a 64-digit state token returned by batch_status or batch_wait",
+                        ));
+                    }
+                    let runtime = state.manager.runtime()?.clone();
+                    let checkpoint_path = runtime.batch_checkpoint_path(&batch_id).map_err(internal)?;
+                    let timeout =
+                        Duration::from_millis(query.timeout_ms.unwrap_or(10_000).min(15_000));
+                    let deadline = tokio::time::Instant::now() + timeout;
+                    let mut changes = runtime.subscribe_batch_changes();
+                    let mut baseline = after_token;
+                    loop {
+                        let Some(checkpoint) =
+                            runtime.batch_progress(&batch_id).map_err(internal)?
+                        else {
+                            return Err(error(
+                                StatusCode::NOT_FOUND,
+                                "batch_not_found",
+                                format!("batch checkpoint '{batch_id}' not found"),
+                            ));
+                        };
+                        let token = RuntimeState::batch_state_token(&checkpoint);
+                        let changed = baseline
+                            .as_deref()
+                            .is_some_and(|previous| previous != token);
+                        let attention = matches!(
+                            checkpoint.status.as_str(),
+                            "paused"
+                                | "completed"
+                                | "partial"
+                                | "failed"
+                                | "aborted"
+                                | "cancelled"
+                        );
+                        let terminal = matches!(
+                            checkpoint.status.as_str(),
+                            "completed" | "partial" | "failed" | "aborted" | "cancelled"
+                        );
+                        if changed || terminal || (baseline.is_none() && attention) {
+                            return Ok::<_, HttpError>(Json(json!({
+                                "checkpoint": checkpoint,
+                                "token": token,
+                                "timed_out": false,
+                                "checkpoint_path": strip_verbatim_prefix(&checkpoint_path),
+                            })));
+                        }
+                        if baseline.is_none() {
+                            baseline = Some(token.clone());
+                        }
+                        let remaining =
+                            deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if remaining.is_zero() {
+                            return Ok(Json(json!({
+                                "checkpoint": checkpoint,
+                                "token": token,
+                                "timed_out": true,
+                                "checkpoint_path": strip_verbatim_prefix(&checkpoint_path),
+                            })));
+                        }
+                        match tokio::time::timeout(remaining, changes.changed()).await {
+                            Ok(Ok(())) => continue,
+                            Ok(Err(_)) | Err(_) => {
+                                return Ok(Json(json!({
+                                    "checkpoint": checkpoint,
+                                    "token": token,
+                                    "timed_out": true,
+                                    "checkpoint_path": strip_verbatim_prefix(&checkpoint_path),
+                                })));
+                            }
+                        }
+                    }
                 },
             ),
         )
@@ -1482,10 +1795,11 @@ pub(super) fn routes() -> Router<LocalAppState> {
                     let _update = runtime.batch_update.lock().await;
                     let mut checkpoint = runtime.batch_progress(&batch_id).map_err(internal)?
                         .ok_or_else(|| error(StatusCode::NOT_FOUND, "batch_not_found", &batch_id))?;
-                    if matches!(checkpoint.status.as_str(), "running" | "paused") {
+                    if matches!(checkpoint.status.as_str(), "queued" | "running" | "paused") {
                         checkpoint.status = "cancelled".into();
                         checkpoint.paused_reason = None;
                         checkpoint.updated_at = gemlatch::clock::Utc::now().to_rfc3339();
+                        checkpoint.revision = checkpoint.revision.saturating_add(1);
                         runtime.set_batch_checkpoint(&checkpoint).map_err(internal)?;
                     }
                     let mut cancelled_task_ids = Vec::new();

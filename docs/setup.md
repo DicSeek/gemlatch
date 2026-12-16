@@ -52,9 +52,10 @@ Runtime artifacts (`.runtime/secret.key`, `.runtime/current-mcp-url.txt`, logs, 
 .\scripts\start.ps1 -Workspace "D:\path\to\your\project"                         # Default safe mode (8 tools, -Tunnel auto: prefers ngrok, else cloudflared)
 .\scripts\start.ps1 -Workspace "D:\path\to\your\project" -Tunnel ngrok           # Force ngrok (pass -NgrokDomain <domain> once to save to .runtime/ngrok-domain.txt)
 .\scripts\start.ps1 -Workspace "D:\path\to\your\project" -Tunnel cloudflared     # Force cloudflared Quick Tunnel
-.\scripts\start.ps1 -Workspace "D:\path\to\your\project" -EnableDelegate         # Subagent delegation (10 tools, -Tunnel auto; double-clicking start-delegate.bat also auto-launches debug Chrome 9222)
+.\scripts\start.ps1 -Workspace "D:\path\to\your\project" -EnableDelegate         # Subagent delegation (worker + host batch tools, -Tunnel auto; debug Chrome 9222)
 .\scripts\start-chrome.ps1                                                       # Launch Chrome (or fallback to Edge with gemlatch-edge-profile) on CDP 9222 at https://gemini.google.com/app?hl=en
 .\gemlatch.exe install-rule --agent antigravity --mention <AppName>              # Install host-agent delegation rule (antigravity | claude | cursor)
+.\gemlatch.exe install-rule --agent claude --mention <AppName> --mode skill     # On-demand SKILL.md instead of an always-on rule (no per-chat context cost)
 .\scripts\start.ps1 -Workspace "D:\path\to\your\project" -TunnelProtocol http2   # Use HTTP/2 for cloudflared if UDP 7844 (QUIC) is blocked
 .\scripts\stop.ps1                                                               # Stop gateway & tunnel (removes current-mcp-url.txt, keeps secret.key)
 .\scripts\rotate-key.ps1                                                         # Rotate 256-bit key (keeps previous tunnel provider/domain)

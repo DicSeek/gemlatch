@@ -259,6 +259,7 @@ impl WorkspaceManager {
 pub(super) struct LocalAppState {
     pub(super) server: McpServer,
     pub(super) manager: Arc<WorkspaceManager>,
+    pub(super) port: u16,
 }
 
 pub(super) fn app(
@@ -298,6 +299,7 @@ pub(super) fn app_with_max_mcp_body(
     let local_state = LocalAppState {
         server: server.clone(),
         manager,
+        port,
     };
     let service = StreamableHttpService::new(
         move || Ok(server.clone()),

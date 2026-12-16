@@ -194,17 +194,62 @@ fn cli_json(output: &std::process::Output, expected_code: i32) -> Value {
 }
 
 async fn mcp_post_raw(port: u16, key: &str, body: &str) -> String {
+    mcp_post_raw_with_origin(port, key, body, None).await
+}
+
+async fn mcp_post_raw_with_origin(
+    port: u16,
+    key: &str,
+    body: &str,
+    origin: Option<&str>,
+) -> String {
+    let host = format!("127.0.0.1:{port}");
+    match origin {
+        Some(origin) => {
+            let headers = [("Origin", origin)];
+            mcp_post_raw_with_headers(port, key, body, &host, &headers).await
+        }
+        None => mcp_post_raw_with_headers(port, key, body, &host, &[]).await,
+    }
+}
+
+async fn mcp_post_raw_with_headers(
+    port: u16,
+    key: &str,
+    body: &str,
+    host: &str,
+    headers: &[(&str, &str)],
+) -> String {
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .unwrap();
+    let mut extra_headers = String::new();
+    for (name, value) in headers {
+        extra_headers.push_str(name);
+        extra_headers.push_str(": ");
+        extra_headers.push_str(value);
+        extra_headers.push_str("\r\n");
+    }
     let req = format!(
-        "POST /mcp/{key} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-11-25\r\nContent-Length: {}\r\n\r\n{body}",
+        "POST /mcp/{key} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n{extra_headers}Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-11-25\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(req.as_bytes()).await.unwrap();
     let mut sink = Vec::new();
     stream.read_to_end(&mut sink).await.unwrap();
     String::from_utf8_lossy(&sink).into_owned()
+}
+
+fn mcp_raw_json(raw: &str) -> Value {
+    let (_, resp_body) = raw
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("malformed HTTP response: {raw}"));
+    let rpc_text = resp_body
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .unwrap_or(resp_body);
+    serde_json::from_str(rpc_text)
+        .unwrap_or_else(|err| panic!("malformed JSON-RPC response ({err}): {raw}"))
 }
 
 async fn mcp_call(port: u16, key: &str, id: u64, name: &str, arguments: Value) -> Value {
@@ -216,15 +261,7 @@ async fn mcp_call(port: u16, key: &str, id: u64, name: &str, arguments: Value) -
     })
     .to_string();
     let raw = mcp_post_raw(port, key, &body).await;
-    let (_, resp_body) = raw
-        .split_once("\r\n\r\n")
-        .unwrap_or_else(|| panic!("malformed HTTP response: {raw}"));
-    let rpc_text = resp_body
-        .lines()
-        .find_map(|line| line.strip_prefix("data: "))
-        .unwrap_or(resp_body);
-    serde_json::from_str(rpc_text)
-        .unwrap_or_else(|err| panic!("malformed JSON-RPC response ({err}): {raw}"))
+    mcp_raw_json(&raw)
 }
 
 fn mcp_result_text(rpc: &Value) -> &str {
@@ -266,6 +303,9 @@ enum SwarmScenario {
     LoseCheckpoint(PathBuf),
     SendStateUnknown,
     SlowForCancel,
+    Benchmark {
+        expect_context: bool,
+    },
     StandaloneConcurrentIncremental {
         slow_claimed: Arc<Notify>,
         release_slow: Arc<Notify>,
@@ -612,6 +652,107 @@ async fn drive_task(
             )
             .await;
             // Stay active until cancelled externally.
+        }
+        SwarmScenario::Benchmark { expect_context } => {
+            let claim = mcp_call(
+                gw_port,
+                gw_key,
+                1,
+                "get_pending_task",
+                json!({"task_id": task_id}),
+            )
+            .await;
+            let claimed: Value = serde_json::from_str(mcp_result_text(&claim)).unwrap();
+            if expect_context {
+                if claimed["context"].as_array().is_none_or(Vec::is_empty) {
+                    state
+                        .lock()
+                        .unwrap()
+                        .scenario_errors
+                        .push(format!("benchmark task omitted context preview: {claimed}"));
+                }
+            } else {
+                let read = mcp_call(
+                    gw_port,
+                    gw_key,
+                    10,
+                    "batch_read",
+                    json!({
+                        "task_id": task_id,
+                        "items": [{
+                            "path": "benchmark/context.txt",
+                            "start_line": 1,
+                            "end_line": 20
+                        }]
+                    }),
+                )
+                .await;
+                if read["result"]["isError"].as_bool() == Some(true) {
+                    state
+                        .lock()
+                        .unwrap()
+                        .scenario_errors
+                        .push(format!("benchmark baseline context read failed: {read}"));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            if claimed["acceptance_commands"]
+                .as_array()
+                .is_some_and(|commands| !commands.is_empty())
+            {
+                let prompt = claimed["prompt"].as_str().unwrap_or("");
+                let Some(number) =
+                    (1..=4).find(|number| prompt.contains(&format!("TASK_{number}")))
+                else {
+                    state
+                        .lock()
+                        .unwrap()
+                        .scenario_errors
+                        .push(format!("benchmark prompt lacked a task marker: {prompt}"));
+                    return;
+                };
+                let patched = mcp_call(
+                    gw_port,
+                    gw_key,
+                    2,
+                    "safe_patch",
+                    json!({
+                        "task_id": task_id,
+                        "edits": [{
+                            "path": format!("benchmark/result_{number}.txt"),
+                            "old_str": "TODO",
+                            "new_str": format!("TASK_{number}_OK")
+                        }]
+                    }),
+                )
+                .await;
+                if patched["result"]["isError"].as_bool() == Some(true) {
+                    state
+                        .lock()
+                        .unwrap()
+                        .scenario_errors
+                        .push(format!("benchmark patch failed: {patched}"));
+                }
+            }
+            let done = mcp_call(
+                gw_port,
+                gw_key,
+                3,
+                "report_task_done",
+                json!({
+                    "task_id": task_id,
+                    "status": "completed",
+                    "summary": "benchmark-complete"
+                }),
+            )
+            .await;
+            if done["result"]["isError"].as_bool() == Some(true) {
+                state
+                    .lock()
+                    .unwrap()
+                    .scenario_errors
+                    .push(format!("benchmark report failed: {done}"));
+            }
         }
         SwarmScenario::TwoWriteConfinement {
             barrier,
@@ -2441,4 +2582,770 @@ async fn standalone_delegate_concurrent_completes_incrementally_and_requires_iso
         !cdp.state.lock().unwrap().insert_overlap_detected,
         "concurrent standalone delegates must serialize foreground UI insertion"
     );
+}
+
+#[tokio::test]
+async fn mcp_batch_submit_wait_status_and_cancel_use_durable_background_runs() {
+    let gw = GatewayGuard::spawn(false).await;
+    fs::write(
+        gw.root().join("context.txt"),
+        "fixed benchmark context for both workers\n",
+    )
+    .unwrap();
+    let _base = init_git_repo(gw.root());
+    let context_path = gw.root().join("context.txt").to_string_lossy().into_owned();
+    let cdp = MockSwarmCdp::spawn(
+        gw.port,
+        gw.key.clone(),
+        SwarmScenario::Benchmark {
+            expect_context: true,
+        },
+    )
+    .await;
+
+    let submitted = mcp_call(
+        gw.port,
+        &gw.key,
+        1,
+        "batch_submit",
+        json!({
+            "manifest": {
+                "defaults": {
+                    "isolate": true,
+                    "context_files": [context_path]
+                },
+                "tasks": [
+                    {"id": "one", "prompt": "BENCHMARK_TASK_ONE", "access": "write"},
+                    {"id": "two", "prompt": "BENCHMARK_TASK_TWO", "access": "write"}
+                ]
+            },
+            "max_parallel": 2,
+            "cdp_port": cdp.cdp_port
+        }),
+    )
+    .await;
+    assert_ne!(submitted["result"]["isError"], true, "{submitted}");
+    let submitted = &submitted["result"]["structuredContent"];
+    let batch_id = submitted["batch_id"].as_str().unwrap().to_owned();
+    let initial_token = submitted["next_token"]
+        .as_str()
+        .expect("batch_submit must return an initial next_token")
+        .to_owned();
+    assert_eq!(
+        submitted["token"].as_str(),
+        Some(initial_token.as_str()),
+        "batch_submit should expose the same initial token under token/next_token"
+    );
+    assert!(submitted["checkpoint_path"].is_string(), "{submitted}");
+    let mut token = Some(initial_token);
+
+    let mut completed = None;
+    for call_id in 2..16 {
+        let mut arguments = json!({"batch_id": batch_id, "timeout_ms": 5_000});
+        if let Some(token) = &token {
+            arguments["after_token"] = token.clone().into();
+        }
+        let waited = mcp_call(gw.port, &gw.key, call_id, "batch_wait", arguments).await;
+        assert_ne!(waited["result"]["isError"], true, "{waited}");
+        let value = &waited["result"]["structuredContent"];
+        token = value["next_token"].as_str().map(str::to_owned);
+        if value["status"] == "completed" {
+            completed = Some(value.clone());
+            break;
+        }
+    }
+    let completed = completed.expect("MCP batch_wait should observe completion");
+    assert_eq!(completed["summary"]["succeeded"], 2);
+    assert!(completed["checkpoint_path"].is_string(), "{completed}");
+    assert!(
+        completed["metrics"]["mcp_tool_calls"]
+            .as_u64()
+            .is_some_and(|calls| calls > 0),
+        "{completed}"
+    );
+    assert_eq!(completed["results"].as_array().unwrap().len(), 2);
+    assert_eq!(completed["results"][0]["summary"], "benchmark-complete");
+    assert!(
+        completed["results"][0]["metrics"]["generation_ms"]
+            .as_u64()
+            .is_some()
+    );
+    let status = mcp_call(
+        gw.port,
+        &gw.key,
+        20,
+        "batch_status",
+        json!({"batch_id": batch_id}),
+    )
+    .await;
+    assert_eq!(status["result"]["structuredContent"]["status"], "completed");
+    assert!(
+        status["result"]["structuredContent"]["checkpoint_path"].is_string(),
+        "{status}"
+    );
+    assert_eq!(
+        status["result"]["structuredContent"]["next_token"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    let completed_token = status["result"]["structuredContent"]["next_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let wait_started = tokio::time::Instant::now();
+    let terminal_wait = mcp_call(
+        gw.port,
+        &gw.key,
+        21,
+        "batch_wait",
+        json!({
+            "batch_id": batch_id,
+            "after_token": completed_token,
+            "timeout_ms": 5000
+        }),
+    )
+    .await;
+    assert_eq!(
+        terminal_wait["result"]["structuredContent"]["timed_out"], false,
+        "{terminal_wait}"
+    );
+    assert!(
+        wait_started.elapsed() < Duration::from_secs(2),
+        "terminal batch_wait with an unchanged after_token must return immediately"
+    );
+    let checkpoint: BatchCheckpoint = get_json(
+        gw.port,
+        &format!("/local/batches/{batch_id}"),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let manifest = checkpoint.manifest_json.expect("saved manifest");
+    assert_eq!(manifest["tasks"][0]["context_files"][0], "context.txt");
+    assert_eq!(manifest["tasks"][1]["context_files"][0], "context.txt");
+    assert!(
+        cdp.state.lock().unwrap().scenario_errors.is_empty(),
+        "{:?}",
+        cdp.state.lock().unwrap().scenario_errors
+    );
+
+    let slow_cdp = MockSwarmCdp::spawn(gw.port, gw.key.clone(), SwarmScenario::SlowForCancel).await;
+    let submitted = mcp_call(
+        gw.port,
+        &gw.key,
+        30,
+        "batch_submit",
+        json!({
+            "manifest": {
+                "tasks": [{"id": "slow", "prompt": "BENCHMARK_CANCEL", "access": "write"}]
+            },
+            "max_parallel": 1,
+            "cdp_port": slow_cdp.cdp_port
+        }),
+    )
+    .await;
+    let cancel_id = submitted["result"]["structuredContent"]["batch_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let cancelled = mcp_call(
+        gw.port,
+        &gw.key,
+        31,
+        "batch_cancel",
+        json!({"batch_id": cancel_id, "abort_inflight": true}),
+    )
+    .await;
+    assert_ne!(cancelled["result"]["isError"], true, "{cancelled}");
+    assert_eq!(
+        cancelled["result"]["structuredContent"]["batch"]["status"],
+        "cancelled"
+    );
+}
+
+#[tokio::test]
+async fn queued_batch_cancel_immediately_marks_cancelled_without_dispatch() {
+    let gw = GatewayGuard::spawn(false).await;
+    let base = init_git_repo(gw.root());
+    let cdp = MockSwarmCdp::spawn(gw.port, gw.key.clone(), SwarmScenario::SlowForCancel).await;
+    let batch_id = "batch_20261215_queued_cancel";
+    let now = Utc::now().to_rfc3339();
+    let checkpoint = json!({
+        "schema_version": BATCH_CHECKPOINT_SCHEMA_VERSION,
+        "batch_id": batch_id,
+        "status": "queued",
+        "max_parallel": 1,
+        "workspace_root": gw.root().to_string_lossy(),
+        "revision": 0,
+        "manifest_json": {
+            "batch_id": batch_id,
+            "base_ref": base,
+            "tasks": [{
+                "id": "queued",
+                "prompt": "QUEUED_TASK_MUST_NOT_DISPATCH",
+                "access": "write",
+                "isolate": true
+            }]
+        },
+        "items": [{
+            "id": "queued",
+            "index": 0,
+            "status": "queued",
+            "send_phase": "not_sent",
+            "updated_at": now
+        }],
+        "created_at": now,
+        "updated_at": now
+    });
+    let saved: Value = post_json(
+        gw.port,
+        &format!("/local/batches/{batch_id}"),
+        &checkpoint,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved["status"], "queued");
+    assert_eq!(saved["revision"], 1);
+
+    // No delay: cancel while the checkpoint is still queued.
+    let cancelled = mcp_call(
+        gw.port,
+        &gw.key,
+        40,
+        "batch_cancel",
+        json!({"batch_id": batch_id}),
+    )
+    .await;
+    assert_ne!(cancelled["result"]["isError"], true, "{cancelled}");
+    let snapshot = &cancelled["result"]["structuredContent"]["batch"];
+    assert_eq!(snapshot["status"], "cancelled");
+    assert_eq!(snapshot["revision"], 2);
+
+    let resumed = run_cli(vec![
+        "delegate-batch".into(),
+        "--resume".into(),
+        batch_id.into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        cdp.cdp_port.to_string(),
+        "--format".into(),
+        "json".into(),
+    ])
+    .await;
+    let error = cli_json(&resumed, 1);
+    assert!(
+        error["detail"].as_str().unwrap_or("").contains("cancelled"),
+        "{error}"
+    );
+    assert_eq!(
+        cdp.state.lock().unwrap().total_sends,
+        0,
+        "a cancelled queued batch must not dispatch a scheduler or worker"
+    );
+}
+
+#[tokio::test]
+async fn mcp_batch_submit_rejects_preset_bypass_and_attach_any() {
+    let gw = GatewayGuard::spawn(false).await;
+    for (call_id, command) in [" preset:check && echo pwn", "preset:", "\tpreset:foo"]
+        .into_iter()
+        .enumerate()
+    {
+        let denied = mcp_call(
+            gw.port,
+            &gw.key,
+            50 + call_id as u64,
+            "batch_submit",
+            json!({
+                "manifest": {
+                    "tasks": [{
+                        "id": "preset",
+                        "prompt": "must not run",
+                        "access": "write",
+                        "acceptance": [command]
+                    }]
+                }
+            }),
+        )
+        .await;
+        assert_eq!(denied["result"]["isError"], true, "{denied}");
+        assert!(
+            mcp_result_text(&denied).contains("preset"),
+            "command={command:?}, response={denied}"
+        );
+    }
+    let unknown = mcp_call(
+        gw.port,
+        &gw.key,
+        59,
+        "batch_submit",
+        json!({
+            "manifest": {
+                "tasks": [{
+                    "id": "unknown_preset",
+                    "prompt": "must not run",
+                    "access": "write",
+                    "acceptance": ["preset:not_configured"]
+                }]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(unknown["result"]["isError"], true, "{unknown}");
+    assert!(
+        mcp_result_text(&unknown).contains("unknown preset"),
+        "{unknown}"
+    );
+
+    for manifest in [
+        json!({
+            "defaults": {"attach_any": true},
+            "tasks": [{"id": "defaults", "prompt": "must not run", "access": "write"}]
+        }),
+        json!({
+            "tasks": [{
+                "id": "item",
+                "prompt": "must not run",
+                "access": "write",
+                "attach_any": true
+            }]
+        }),
+    ] {
+        let denied = mcp_call(
+            gw.port,
+            &gw.key,
+            60,
+            "batch_submit",
+            json!({"manifest": manifest}),
+        )
+        .await;
+        assert_eq!(denied["result"]["isError"], true, "{denied}");
+        assert!(mcp_result_text(&denied).contains("attach_any"), "{denied}");
+    }
+}
+
+#[tokio::test]
+async fn gemini_web_origin_cannot_discover_or_call_batch_orchestration_tools() {
+    let gw = GatewayGuard::spawn(false).await;
+    let list_body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/list"
+    })
+    .to_string();
+    let raw = mcp_post_raw_with_origin(
+        gw.port,
+        &gw.key,
+        &list_body,
+        Some("https://gemini.google.com"),
+    )
+    .await;
+    let (_, response) = raw.split_once("\r\n\r\n").unwrap();
+    let rpc_text = response
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .unwrap_or(response);
+    let listed: Value = serde_json::from_str(rpc_text).unwrap();
+    let names = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect::<Vec<_>>();
+    assert!(names.contains(&"get_pending_task"));
+    assert!(!names.iter().any(|name| matches!(
+        *name,
+        "batch_submit" | "batch_status" | "batch_wait" | "batch_cancel"
+    )));
+
+    let call_body = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "batch_submit",
+            "arguments": {"manifest": {"tasks": [{"prompt": "must not run"}]}}
+        }
+    })
+    .to_string();
+    let raw = mcp_post_raw_with_origin(
+        gw.port,
+        &gw.key,
+        &call_body,
+        Some("https://gemini.google.com"),
+    )
+    .await;
+    let (_, response) = raw.split_once("\r\n\r\n").unwrap();
+    let rpc_text = response
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .unwrap_or(response);
+    let denied: Value = serde_json::from_str(rpc_text).unwrap();
+    assert_eq!(denied["result"]["isError"], true);
+    assert!(mcp_result_text(&denied).contains("host-only"), "{denied}");
+}
+
+#[tokio::test]
+async fn batch_tools_require_verified_loopback_without_proxy_metadata() {
+    let gw = GatewayGuard::spawn(false).await;
+    let local_host = format!("127.0.0.1:{}", gw.port);
+    let list_body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/list"
+    })
+    .to_string();
+    let call_body = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "batch_status",
+            "arguments": {"batch_id": "batch_20261215_missing"}
+        }
+    })
+    .to_string();
+
+    let raw = mcp_post_raw_with_headers(gw.port, &gw.key, &list_body, &local_host, &[]).await;
+    let listed = mcp_raw_json(&raw);
+    let names = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect::<Vec<_>>();
+    for tool in ["batch_submit", "batch_status", "batch_wait", "batch_cancel"] {
+        assert!(
+            names.contains(&tool),
+            "loopback tools/list omitted {tool}: {listed}"
+        );
+    }
+
+    let raw = mcp_post_raw_with_headers(gw.port, &gw.key, &call_body, &local_host, &[]).await;
+    let accepted = mcp_raw_json(&raw);
+    assert!(
+        !mcp_result_text(&accepted).contains("host-only"),
+        "loopback batch_status should reach the batch handler: {accepted}"
+    );
+
+    let cases: Vec<(String, Vec<(&str, &str)>)> = vec![
+        (
+            local_host.clone(),
+            vec![("X-Forwarded-For", "203.0.113.10")],
+        ),
+        (
+            local_host.clone(),
+            vec![
+                ("CF-Connecting-IP", "203.0.113.11"),
+                ("X-Forwarded-Proto", "https"),
+            ],
+        ),
+        ("benchmark.example.test".into(), Vec::new()),
+    ];
+    for (host, headers) in cases {
+        let raw = mcp_post_raw_with_headers(gw.port, &gw.key, &list_body, &host, &headers).await;
+        let listed = mcp_raw_json(&raw);
+        let names = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect::<Vec<_>>();
+        for tool in ["batch_submit", "batch_status", "batch_wait", "batch_cancel"] {
+            assert!(
+                !names.contains(&tool),
+                "non-local/forwarded request discovered {tool} (host={host}, headers={headers:?}): {listed}"
+            );
+        }
+
+        let raw = mcp_post_raw_with_headers(gw.port, &gw.key, &call_body, &host, &headers).await;
+        let denied = mcp_raw_json(&raw);
+        assert_eq!(denied["result"]["isError"], true, "{denied}");
+        assert!(
+            mcp_result_text(&denied).contains("host-only"),
+            "non-local/forwarded call was not rejected (host={host}, headers={headers:?}): {denied}"
+        );
+    }
+}
+
+fn benchmark_percentile(samples: &mut [u64], percentile: f64) -> u64 {
+    samples.sort_unstable();
+    let rank = ((percentile / 100.0) * samples.len() as f64).ceil() as usize;
+    samples[rank.saturating_sub(1).min(samples.len().saturating_sub(1))]
+}
+
+async fn run_mock_benchmark_case(
+    parallel: usize,
+    repetition: usize,
+    include_context: bool,
+) -> Value {
+    let gw = GatewayGuard::spawn(false).await;
+    fs::create_dir_all(gw.root().join("benchmark")).unwrap();
+    fs::write(
+        gw.root().join("benchmark/context.txt"),
+        "Fixed read-only context for the four benchmark tasks.\n",
+    )
+    .unwrap();
+    let mut tasks = Vec::new();
+    for number in 1..=4 {
+        fs::write(
+            gw.root().join(format!("benchmark/result_{number}.txt")),
+            "TODO\n",
+        )
+        .unwrap();
+        tasks.push(json!({
+            "id": format!("benchmark_{number}"),
+            "prompt": format!(
+                "BENCHMARK TASK_{number}: replace TODO in benchmark/result_{number}.txt with TASK_{number}_OK, run acceptance, then report completion."
+            ),
+            "access": "write",
+            "template": "build",
+            "acceptance": [format!(
+                "git grep -q \"TASK_{number}_OK\" -- benchmark/result_{number}.txt"
+            )]
+        }));
+    }
+    let base = init_git_repo(gw.root());
+    let manifest_path = gw.root().join(format!(
+        "benchmark-{parallel}-{repetition}-{}.json",
+        if include_context {
+            "context"
+        } else {
+            "baseline"
+        }
+    ));
+    let mut defaults = json!({
+        "isolate": true,
+        "acceptance_timeout_sec": 30,
+        "max_acceptance_retries": 1
+    });
+    if include_context {
+        defaults["context_files"] = json!(["benchmark/context.txt"]);
+    }
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&json!({
+            "base_ref": base,
+            "defaults": defaults,
+            "tasks": tasks
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cdp = MockSwarmCdp::spawn(
+        gw.port,
+        gw.key.clone(),
+        SwarmScenario::Benchmark {
+            expect_context: include_context,
+        },
+    )
+    .await;
+    let port = gw.port.to_string();
+    let cdp_port = cdp.cdp_port.to_string();
+    let manifest = manifest_path.to_string_lossy().into_owned();
+    let max_parallel = parallel.to_string();
+    let output = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_gemlatch"))
+            .args([
+                "delegate-batch",
+                "--batch-file",
+                &manifest,
+                "--port",
+                &port,
+                "--cdp-port",
+                &cdp_port,
+                "--max-parallel",
+                &max_parallel,
+                "--max-stdout-bytes",
+                "262144",
+                "--format",
+                "json",
+            ])
+            .env("GEMLATCH_NO_NOTIFY", "1")
+            .env("GEMLATCH_SWARM_STAGGER_MS", "200")
+            .env_remove("GEMLATCH_MENTION")
+            .env_remove("GEMLATCH_UI_MODE")
+            .env_remove("GEMLATCH_WEB_MODEL")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let report = cli_json(&output, 0);
+    assert_eq!(report["succeeded"], 4, "{report}");
+    assert!(
+        cdp.state.lock().unwrap().scenario_errors.is_empty(),
+        "{:?}",
+        cdp.state.lock().unwrap().scenario_errors
+    );
+    report
+}
+
+fn benchmark_successful_calls(report: &Value) -> u64 {
+    report["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["exit_code"] == 0 && item["status"] != "skipped")
+        .filter_map(|item| item["metrics"]["mcp_tool_calls"].as_u64())
+        .sum()
+}
+
+fn benchmark_gate_mismatches(report: &Value) -> u64 {
+    report["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["exit_code"] == 13)
+        .count() as u64
+}
+
+fn benchmark_manual_interventions(report: &Value) -> u64 {
+    let mut hits = report["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            matches!(item["exit_code"].as_i64(), Some(3 | 4))
+                || item["send_phase"] == "send_state_unknown"
+                || item["status"] == "paused"
+        })
+        .count() as u64;
+    if hits == 0
+        && (report["status"] == "paused"
+            || report["paused_reason"]
+                .as_str()
+                .is_some_and(|reason| !reason.is_empty()))
+    {
+        hits = 1;
+    }
+    hits
+}
+
+#[test]
+fn benchmark_manual_interventions_count_exit_code_four_not_gate_mismatch() {
+    let report = json!({
+        "status": "completed",
+        "items": [
+            {"exit_code": 4, "status": "needs_human"},
+            {"exit_code": 3, "status": "needs_input"},
+            {"exit_code": 13, "status": "failed"},
+            {"exit_code": 0, "send_phase": "send_state_unknown"},
+            {"exit_code": 1, "status": "paused"}
+        ]
+    });
+    assert_eq!(benchmark_manual_interventions(&report), 4);
+    assert_eq!(benchmark_gate_mismatches(&report), 1);
+
+    let batch_pause = json!({
+        "status": "paused",
+        "paused_reason": "approval",
+        "items": [{"exit_code": null, "status": "queued"}]
+    });
+    assert_eq!(benchmark_manual_interventions(&batch_pause), 1);
+}
+
+#[tokio::test]
+#[ignore = "repeatable mock-provider benchmark; run explicitly with --ignored --nocapture"]
+async fn swarm_benchmark_mock_provider_pipeline_reports_median_p95_and_calls() {
+    let repetitions = std::env::var("GEMLATCH_BENCHMARK_REPETITIONS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(3);
+    let parallel_levels = [1usize, 2, 4];
+    let source_commit = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    let source_dirty = !Command::new("git")
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap()
+        .stdout
+        .is_empty();
+    let mut rows = Vec::new();
+    for parallel in parallel_levels {
+        let mut samples = Vec::new();
+        let mut succeeded = 0u64;
+        let mut total = 0u64;
+        let mut interventions = 0u64;
+        let mut calls = 0u64;
+        let mut mismatches = 0u64;
+        let mut stage_samples = Vec::new();
+        for repetition in 0..repetitions {
+            eprintln!(
+                "benchmark mock max_parallel={parallel} repetition={} starting",
+                repetition + 1
+            );
+            let report = run_mock_benchmark_case(parallel, repetition, true).await;
+            eprintln!(
+                "benchmark mock max_parallel={parallel} repetition={} duration_ms={}",
+                repetition + 1,
+                report["duration_ms"]
+            );
+            samples.push(report["duration_ms"].as_u64().unwrap());
+            succeeded += report["succeeded"].as_u64().unwrap();
+            total += report["total"].as_u64().unwrap();
+            calls += benchmark_successful_calls(&report);
+            interventions += benchmark_manual_interventions(&report);
+            mismatches += benchmark_gate_mismatches(&report);
+            stage_samples.push(report["metrics"].clone());
+        }
+        let median = benchmark_percentile(&mut samples.clone(), 50.0);
+        let p95 = benchmark_percentile(&mut samples, 95.0);
+        rows.push(json!({
+            "max_parallel": parallel,
+            "runs": repetitions,
+            "wall_duration_ms": {"median": median, "p95": p95},
+            "success_rate": succeeded as f64 / total.max(1) as f64,
+            "manual_interventions": interventions,
+            "gate_mismatches": mismatches,
+            "mcp_tool_calls_per_success": calls as f64 / succeeded.max(1) as f64,
+            "stage_samples": stage_samples
+        }));
+    }
+    let without_context = run_mock_benchmark_case(1, 999, false).await;
+    let without_calls = benchmark_successful_calls(&without_context) as f64
+        / without_context["succeeded"].as_u64().unwrap_or(1) as f64;
+    let with_calls = rows[0]["mcp_tool_calls_per_success"].as_f64().unwrap();
+    let result = json!({
+        "schema_version": 1,
+        "measured_at": gemlatch::clock::Utc::now().to_rfc3339(),
+        "provider": "mock-cdp",
+        "source_revision": {"commit": source_commit, "dirty": source_dirty},
+        "configuration": {
+            "tasks": 4,
+            "acceptance": "git grep fixed task content",
+            "dispatch_stagger_ms": 200,
+            "repetitions": repetitions,
+            "parallel_levels": parallel_levels
+        },
+        "results": rows,
+        "context_preview_comparison": {
+            "parallel_levels": [1],
+            "with_context_mcp_tool_calls_per_success": with_calls,
+            "without_context_mcp_tool_calls_per_success": without_calls,
+            "calls_avoided_per_success": without_calls - with_calls,
+            "note": "The baseline mock worker explicitly performs one extra batch_read to reconstruct the omitted context."
+        },
+        "note": "Mock-provider results validate the measurement pipeline only and are not evidence of real Gemini Web concurrency or speedup."
+    });
+    let serialized = serde_json::to_string_pretty(&result).unwrap();
+    if let Ok(path) = std::env::var("GEMLATCH_BENCHMARK_OUTPUT")
+        && !path.trim().is_empty()
+    {
+        fs::write(path, format!("{serialized}\n")).unwrap();
+    }
+    println!("GEMLATCH_BENCHMARK_JSON={serialized}");
 }

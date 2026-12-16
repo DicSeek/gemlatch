@@ -39,11 +39,11 @@ google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.gemlatch-chro
 gemlatch --root D:\path\to\your\project --allowlist .\allowlist.toml --key-file .\secret.key --enable-delegate
 ```
 
-默认不加 `--enable-delegate` 时仍保持 **8 工具（安全模式）/ 9 工具（`--enable-shell-exec`）**；开启后增加 `get_pending_task`（纯只读）与 `report_task_done`（变为 10 / 11 工具）。也可在 `allowlist.toml` 中设置 `enable_delegate = true`。
+默认不加 `--enable-delegate` 时仍保持 **8 工具（安全模式）/ 9 工具（`--enable-shell-exec`）**；开启后增加 worker 工具 `get_pending_task`、`report_task_done`，以及仅本机宿主可见的 `batch_submit`、`batch_status`、`batch_wait`、`batch_cancel`（共 14 工具；shell 与 `read_image` 分别额外增加）。也可在 `allowlist.toml` 中设置 `enable_delegate = true`。JSON 对象结果会同时保留原有文本块并设置 MCP `structuredContent`，方便宿主直接读取状态、失败原因与产物字段。
 
 > **重要提示**：
-> - **首次从模式一（8 工具）切到模式二（10 工具）时，务必回 Gemini 网页端 Developer Mode 刷新 / 重新保存一次 MCP App，确认工具数变为 10 个后再派单**（Gemini 网页端会缓存旧工具列表）。
-> - **Swarm Mode 工具 schema 刷新**：由于所有 MCP 工具 schema 现已新增可选 `task_id` 参数用于并发路由，已有 Gemini Web Custom MCP App 用户在使用 `delegate-batch --max-parallel > 1` 前，也请在 Gemini Web Developer Mode 中刷新并重新保存一次 Custom App。
+> - **首次切换委派模式时刷新 MCP App**：Gemini Web Developer Mode 会缓存旧工具列表，请刷新并重新保存一次 Custom App。Gemini Web 来源只看到 worker 工具，4 个批次编排工具会在列表与调用两层同时拒绝。
+> - **Swarm Mode 工具 schema 刷新**：worker 工具 schema 增加可选 `task_id`（并发时必须每次传入任务提示中的精确值，例如 `task_20261215_000001_aabbcc`）；宿主批次工具刻意不带该字段。已有 Custom App 用户在使用 `delegate-batch --max-parallel > 1` 前请刷新工具列表。
 
 ### 1.3 `gemlatch install-rule` 一键安装主 Agent 全局规则
 
@@ -229,8 +229,11 @@ gemlatch delegate --task-file .gemlatch/task.md --mention gemlatch --ui-mode tas
 - **终端与文件报告**　`--max-stdout-bytes` 默认 `3072`，按 UTF-8 字节计算并包含末尾换行，最低 `40`，`--detach` 最低 `112`。小预算会省略部分字段。通过 `report_path` 读取持久化报告。普通单任务用 `--report-path` 指定主报告路径。托管任务用它指定额外副本，`report_copy_error` 记录复制失败原因。
 - **第二会话交叉审查（`--cross-review` / `--review-model` / `--review-timeout-sec` / `--fail-on-review-blocker`）**：任务完成后另开独立只读会话审查 `git diff`，不污染主任务会话；若发现 `BLOCKER` 或 `CHANGES_REQUESTED` 且开启 `--fail-on-review-blocker`，返回退出码 `14`。
 - **批量队列与 Swarm Mode（并发编排）**：`gemlatch delegate-batch --batch-file ... --max-parallel <1..=8>`（默认 `1`）先校验整份清单，再按依赖与并发上限派单；也可用单任务 `gemlatch delegate --concurrent` 并行起多个独立后台委派，实现任意一个任务完成即唤醒主 Agent 推进下一步（并发写任务须配合 `--isolate`，且不可与 `--force`、`--continue` 或 `--tab-url` 同用）。每条提示最多 `1 MiB`，清单与引用的任务文件合计最多 `16 MiB`。超过存储预算的提示会在 `prompt_truncated_bytes` 中记录省略的字节数。支持 `--resume <batch-id>`、`--base-ref <ref>`、`--export-patch-only`、`--share-cargo-target` 与 `--stop-on-error`。可用 `gemlatch task batch-status [<batch-id>]` 查看断点进度，用 `gemlatch task batch-cancel <batch-id> [--abort-inflight]` 取消批次。遇到模型限流（`15`）、登录拦截、CAPTCHA 或 Allow/Deny 确认卡片（`4`）时，新任务派发会立即暂停以等待人工处理。批报告写入指定路径失败时会尝试默认目录，`report_error` 保留原因，`report_path` 指向成功保存的文件。
+- **批次上下文与分阶段指标**：`defaults.context_files` 为整批提供路径列表，单项 `context_files` 可覆盖（显式空数组可禁用默认值）。路径按任务实际工作区做遍历、规范路径和符号链接越界检查，再复用单任务的脱敏预览与字节预算。报告和 checkpoint 记录 `queue_wait_ms`、`cdp_dispatch_wait_ms`、`generation_ms`、`mcp_tool_calls`、`mcp_tool_time_ms`、`acceptance_ms`、`total_ms`；批报告另含汇总与墙钟时间。
+- **宿主 MCP 编排**：本机宿主可用 `batch_submit` 持久化清单并启动后台调度器，然后用 `batch_wait` 以 `next_token` 长轮询状态变化，一次读取摘要、逐项状态和预算内的已完成结果；`batch_status` 用于即时读取，`batch_cancel` 复用持久取消路径。该入口固定在 loopback，不支持由 Gemini Web 来源发现或调用；为保持 safe-by-default，走 MCP 提交的验收命令只允许 `preset:<name>`，任意 shell 验收仍须由操作者通过 CLI 清单配置。
 
 - **批次摘要与归档**　`gemlatch task batch-status [<batch-id>] --summary` 输出状态、任务总数、各状态数量和暂停原因。完整历史超过 16 MiB 时，可先看摘要，再按批次查看详情。脱敏并编码后达到 64 KiB 的 v2 清单存放在 `.runtime/<port>/batches/<sha256>.manifest`。归档时保留整个目录，恢复时网关与调度器会校验清单哈希。
+- **可复现效率基准**　真实 Gemini Web 使用 `python scripts/swarm_benchmark.py --gemlatch <bin> --provider real-gemini --gateway-port 3006 --mention <AppName> --parallel 1 2 4 --repetitions 3`：脚本挂载已登录并接通隧道的运行中网关，临时通过 `/local/workspace` 切到固定基准仓库，结束后在 `finally` 恢复原工作区，并把 `--mention` 透传给 `delegate-batch`；`real-gemini` 必须显式提供 `--gateway-port` 与 `--mention`。只有 `--provider mock-cdp` 才可自启临时隔离网关，仅用于验证测量管线；输出 4 项固定任务、最近秩中位数/P95、成功率、人工介入（退出码 `3`/`4`、`send_state_unknown`、批次或单项暂停）与仅统计成功任务的每成功任务 MCP 调用数。Mock 结果不能证明真实 Gemini 的并发收益。
 
 #### Swarm Mode 清单 v2 字段与隔离保障
 

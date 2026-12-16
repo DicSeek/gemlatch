@@ -144,6 +144,8 @@ pub struct BatchCheckpointItem {
     pub error: Option<String>,
     pub retry_after_sec: Option<u64>,
     pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "crate::metrics::TaskMetrics::is_zero")]
+    pub metrics: crate::metrics::TaskMetrics,
     pub updated_at: String,
 }
 
@@ -242,6 +244,7 @@ pub struct RuntimeState {
     batch_summaries: Mutex<BTreeMap<PathBuf, CachedSummary>>,
     /// Serialize progress read/modify/write without waiting for unrelated Git operations.
     pub batch_update: tokio::sync::Mutex<()>,
+    batch_changed: tokio::sync::watch::Sender<u64>,
     cooldown_lock: Mutex<()>,
 }
 
@@ -270,6 +273,7 @@ impl RuntimeState {
             batches,
             batch_summaries: Mutex::new(BTreeMap::new()),
             batch_update: tokio::sync::Mutex::new(()),
+            batch_changed: tokio::sync::watch::channel(0).0,
             cooldown_lock: Mutex::new(()),
         })
     }
@@ -543,6 +547,13 @@ impl RuntimeState {
         Ok(self.batches.join(format!("{batch_id}.json")))
     }
 
+    pub fn batch_scheduler_log_path(&self, batch_id: &str) -> io::Result<PathBuf> {
+        validate_batch_id(batch_id)?;
+        Ok(self
+            .batches
+            .join(format!("{batch_id}.scheduler.stderr.log")))
+    }
+
     fn manifest_path(&self, hash: &str) -> io::Result<PathBuf> {
         if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(io::Error::other("invalid checkpoint manifest hash"));
@@ -603,11 +614,22 @@ impl RuntimeState {
         let path = self.batch_checkpoint_path(&checkpoint.batch_id)?;
         let bytes = crate::budgets::encode_json(checkpoint, crate::budgets::REPORT_BYTES)?;
         write_atomic(&path, &bytes)?;
+        let next = self.batch_changed.borrow().wrapping_add(1);
+        self.batch_changed.send_replace(next);
         self.batch_summaries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&path);
         Ok(path)
+    }
+
+    pub fn subscribe_batch_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.batch_changed.subscribe()
+    }
+
+    pub fn batch_state_token(checkpoint: &BatchCheckpoint) -> String {
+        let bytes = serde_json::to_vec(checkpoint).unwrap_or_default();
+        crate::read_output::sha256_hex(&bytes)
     }
 
     fn batch_paths(&self) -> io::Result<BTreeMap<PathBuf, fs::DirEntry>> {

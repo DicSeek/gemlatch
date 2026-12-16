@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::guard::truncate_utf8;
+use crate::metrics::TaskMetrics;
 use crate::redact::TextKind;
 use crate::sandbox::strip_verbatim_prefix;
 use crate::task_bus::{AcceptanceAttempt, TaskRecord, TaskStatus, TaskTemplate};
@@ -77,6 +78,8 @@ pub struct FullDelegateReport {
     pub target_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_phase: Option<String>,
+    #[serde(default)]
+    pub metrics: TaskMetrics,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -135,6 +138,8 @@ pub struct DelegateReport {
     pub target_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_phase: Option<String>,
+    #[serde(default)]
+    pub metrics: TaskMetrics,
 }
 
 impl DelegateReport {
@@ -177,6 +182,10 @@ impl DelegateReport {
         self.partial_output |= has_partial_output(task.status);
         self.prompt_truncated_bytes = task.prompt_truncated_bytes;
         self.acceptance_attempts = task.acceptance_attempts;
+        self.metrics.mcp_tool_calls = self.mcp_tool_calls;
+        self.metrics.acceptance_ms = task.acceptance_history.iter().fold(0u64, |sum, attempt| {
+            sum.saturating_add(attempt.total_duration_ms)
+        });
         self.acceptance_summary = format_acceptance_summary(&task.acceptance_history);
         if let Some(saved) = &task.report {
             if changed || self.summary.is_empty() {
@@ -364,6 +373,9 @@ pub(super) fn assemble_and_persist_reports(
     let mcp_tool_calls = ctx
         .envelope
         .map_or(0, |e| e.mcp_heartbeat.total_calls_for_task);
+    let mcp_tool_time_ms = ctx
+        .envelope
+        .map_or(0, |e| e.mcp_heartbeat.total_tool_duration_ms);
     let ledger_summary = ctx
         .envelope
         .and_then(|e| e.ledger_summary.as_deref())
@@ -393,6 +405,16 @@ pub(super) fn assemble_and_persist_reports(
             .or_else(|| acceptance_history.last().map(|a| a.passed))
     };
     let acceptance_summary = format_acceptance_summary(&acceptance_history);
+    let acceptance_ms = acceptance_history.iter().fold(0u64, |sum, attempt| {
+        sum.saturating_add(attempt.total_duration_ms)
+    });
+    let metrics = TaskMetrics {
+        mcp_tool_calls,
+        mcp_tool_time_ms,
+        acceptance_ms,
+        total_ms: duration_ms,
+        ..Default::default()
+    };
     let safe = |text: &str| ctx.redactor.redact(TextKind::Source, text);
     let chat_url = ctx.chat_url.as_deref().map(safe);
     let ui_mode = ctx.web_meta.ui_mode.as_deref().map(safe);
@@ -443,6 +465,7 @@ pub(super) fn assemble_and_persist_reports(
         prompt_truncated_bytes: ctx.web_meta.prompt_truncated_bytes,
         target_id: target_id.clone(),
         send_phase: send_phase.clone(),
+        metrics: metrics.clone(),
         ..Default::default()
     };
     let saved_to_requested_path = persist_with_recovery(
@@ -503,6 +526,7 @@ pub(super) fn assemble_and_persist_reports(
         prompt_truncated_bytes: ctx.web_meta.prompt_truncated_bytes,
         target_id,
         send_phase,
+        metrics,
         ..Default::default()
     };
     ReportPersistence {
@@ -556,6 +580,7 @@ pub fn update_managed_full_report(path: &Path, compact: &DelegateReport) -> io::
     full.report_copy_error
         .clone_from(&compact.report_copy_error);
     full.report_copy_pending_since = compact.report_copy_pending_since;
+    full.metrics = compact.metrics.clone();
     full.model_source.clone_from(&compact.model_source);
     full.prompt_truncated_bytes = compact.prompt_truncated_bytes;
     if compact.target_id.is_some() {

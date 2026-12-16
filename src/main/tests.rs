@@ -65,6 +65,7 @@ fn local_ops_reject_even_empty_forwarding_headers_and_public_host() {
         "CF-Connecting-IP",
         "X-Forwarded-For",
         "X-Forwarded-Host",
+        "X-Forwarded-Proto",
         "X-Real-IP",
         "True-Client-IP",
         "Via",
@@ -80,6 +81,60 @@ fn local_ops_reject_even_empty_forwarding_headers_and_public_host() {
     }
     headers.insert(HOST, "tunnel.example".parse().unwrap());
     assert!(!local_headers(&headers));
+}
+
+#[tokio::test]
+async fn batch_scheduler_exit_marks_unfinished_checkpoint_failed() {
+    use gemlatch::runtime_state::{BatchCheckpoint, RuntimeState};
+    use std::process::Command;
+    use std::sync::Arc;
+
+    let directory = tempdir().unwrap();
+    let runtime = Arc::new(RuntimeState::open(directory.path(), 41001).unwrap());
+    let batch_id = "batch_monitor_exit";
+    let now = gemlatch::clock::Utc::now().to_rfc3339();
+    let checkpoint = BatchCheckpoint {
+        schema_version: 1,
+        batch_id: batch_id.into(),
+        status: "queued".into(),
+        revision: 1,
+        created_at: now.clone(),
+        updated_at: now,
+        ..Default::default()
+    };
+    runtime.set_batch_checkpoint(&checkpoint).unwrap();
+
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = Command::new("cmd");
+        command.args(["/C", "exit", "7"]);
+        command
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exit 7"]);
+        command
+    };
+    let child = command.spawn().unwrap();
+    managed::monitor_batch_scheduler(
+        child,
+        runtime.clone(),
+        batch_id.into(),
+        directory.path().join("scheduler.stderr.log"),
+    )
+    .await;
+
+    let after = runtime.batch_progress(batch_id).unwrap().unwrap();
+    assert_eq!(after.status, "failed");
+    assert_eq!(after.revision, 2);
+    assert!(
+        after
+            .paused_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("exit")),
+        "{after:?}"
+    );
 }
 
 #[test]
