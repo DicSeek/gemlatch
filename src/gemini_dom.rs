@@ -196,6 +196,10 @@ pub struct PageProbe {
     pub rate_limited: bool,
     pub retry_after_sec: Option<u64>,
     pub input_ready: bool,
+    /// Whether the visible input box currently holds no text. Used to clear leftover drafts
+    /// before dispatch without spending an extra CDP round trip.
+    #[serde(default)]
+    pub input_empty: bool,
     pub send_enabled: bool,
     pub generating: bool,
     pub approval_card_visible: bool,
@@ -365,11 +369,17 @@ async fn probe_page_inner(
             // `textContent` so read-only nonce tasks still settle in background windows.
             let replies = allVis(sel.assistant_message);
             let hiddenReplies = replies.length > 0 ? [] : all(sel.assistant_message);
-            const lastNode = replies.length > 0 ? replies[replies.length - 1]
-                : (hiddenReplies.length > 0 ? hiddenReplies[hiddenReplies.length - 1] : null);
-            const lastText = lastNode ? (lastNode.innerText || lastNode.textContent || '') : '';
+            const isElement = (node) => !!node && typeof node === 'object' && node.nodeType === 1;
+            const pickLast = (list) => (list.length > 0 ? list[list.length - 1] : null);
+            const visibleLast = pickLast(replies);
+            const hiddenLast = isElement(visibleLast) ? null : pickLast(hiddenReplies);
+            const lastNode = isElement(visibleLast) ? visibleLast : hiddenLast;
+            const lastText = isElement(lastNode) ? (lastNode.innerText || lastNode.textContent || '') : '';
             const trimmedText = lastText.trim();
-            const replyCount = Math.max(replies.length, hiddenReplies.length);
+            const replyCount = Math.max(
+                replies.filter(isElement).length,
+                hiddenReplies.filter(isElement).length,
+            );
             const modeControls = findModeControls(sel.mode_button, input);
             const activeMode = modeControls.find(control => control.active
                 && (control.sameInputRegion || control.sameMain || control.fallbackPair));
@@ -396,6 +406,7 @@ async fn probe_page_inner(
                 rate_limited: rateLimited,
                 retry_after_sec: rateLimited && retryAfter > 0 ? Math.min(86400, retryAfter) : null,
                 input_ready: !!input,
+                input_empty: !input || (input.innerText || '').trim().length === 0,
                 send_enabled: sendEnabled,
                 generating: !!stopBtn,
                 approval_card_visible: approvalVisible,
@@ -486,13 +497,14 @@ pub(crate) async fn prepare_prompt(
     mention: Option<&str>,
     text: &str,
 ) -> Result<PageProbe, DomError> {
-    probe_unblocked_page(cdp, selectors).await?;
+    let before = probe_unblocked_page(cdp, selectors).await?;
     cdp.bring_to_front().await?;
     focus_input(cdp, selectors).await?;
     // Gemini Web restores unsent input as a draft in new chats, so a leftover mention or prompt
     // from an earlier aborted attempt would be sent in front of the new trigger. Clear the
-    // editor before every dispatch, with or without a mention.
-    if !input_is_empty(cdp, selectors).await? {
+    // editor before every dispatch, with or without a mention. `input_empty` comes from the
+    // probe above, so the common case costs no extra CDP round trip.
+    if !before.input_empty {
         clear_input(cdp, selectors).await?;
     }
 
