@@ -329,6 +329,9 @@ pub async fn run_wait(port: u16, id: &str, timeout: u64, format: OutputFormat) -
                 }
                 let mut report = DelegateReport::from_task(&env.task);
                 report.mcp_tool_calls = env.mcp_heartbeat.total_calls_for_task;
+                report.metrics.mcp_tool_calls = report.mcp_tool_calls;
+                report.metrics.mcp_tool_time_ms = env.mcp_heartbeat.total_tool_duration_ms;
+                report.metrics.total_ms = report.duration_ms;
                 return Ok(report);
             }
         }

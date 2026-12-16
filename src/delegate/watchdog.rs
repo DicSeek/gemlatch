@@ -811,6 +811,7 @@ pub(super) async fn execute_prepared(
     } else {
         Duration::from_secs(30)
     };
+    let dispatch_wait_started = Instant::now();
     let (target, skip_mention, opened_new_tab, _target_lease) = match select_or_open_leased_tab(
         opts.cdp_port,
         &targets,
@@ -884,13 +885,18 @@ pub(super) async fn execute_prepared(
                 report_path_override: opts.report_path.as_deref(),
                 redactor: &redactor,
             };
-            return Ok(build_final_report(
+            let report = build_final_report(
                 &ctx,
                 TaskStatus::Cancelled,
                 None,
                 Some("Cancelled by cancellation token".into()),
             )
-            .await);
+            .await;
+            return Ok(finalize_early_report(
+                report,
+                started,
+                dispatch_wait_started,
+            ));
         }
         Some(Ok(guard)) => guard,
         Some(Err(err)) => {
@@ -949,7 +955,7 @@ pub(super) async fn execute_prepared(
     } else {
         Some(Box::pin(page.prepare_and_send(session.as_ref(), skip_mention)).await)
     };
-    let baseline_replies = match prepare_outcome {
+    let baseline = match prepare_outcome {
         None => {
             drop(ui_guard);
             let before_send = page.web_meta.send_phase.is_none();
@@ -972,19 +978,24 @@ pub(super) async fn execute_prepared(
                 .await;
             }
             let _ = cancel_remote(opts.port, &task_id, true).await;
-            return Ok(build_final_report(
+            let report = build_final_report(
                 &page.report_context(None),
                 TaskStatus::Cancelled,
                 None,
                 Some("Cancelled by cancellation token".into()),
             )
-            .await);
+            .await;
+            return Ok(finalize_early_report(
+                report,
+                started,
+                dispatch_wait_started,
+            ));
         }
-        Some(Ok(baseline_replies)) => {
+        Some(Ok(baseline)) => {
             page.web_meta.send_phase = Some("sent".into());
             page.web_meta.target_id = Some(target.id.clone());
             ui_guard.release_after_send(opts.launch_stagger_ms).await;
-            baseline_replies
+            baseline
         }
         Some(Err(StartError::NeedsHuman {
             block,
@@ -1013,7 +1024,11 @@ pub(super) async fn execute_prepared(
                     None => save_session(root, &sess),
                 };
             }
-            return Ok(report);
+            return Ok(finalize_early_report(
+                report,
+                started,
+                dispatch_wait_started,
+            ));
         }
         Some(Err(StartError::Delegate(err))) => {
             if super::batch::is_blocking_batch_exit(err.kind.exit_code())
@@ -1029,6 +1044,7 @@ pub(super) async fn execute_prepared(
             return Err(err);
         }
     };
+    let cdp_dispatch_wait_ms = dispatch_wait_started.elapsed().as_millis() as u64;
     let mut session_state = page.session(target.id);
     let mut last_saved_url = if is_specific_gemini_chat_url(&session_state.chat_url) {
         session_state.chat_url.clone()
@@ -1044,14 +1060,21 @@ pub(super) async fn execute_prepared(
         };
     }
 
+    let generation_started = Instant::now();
     let mut report = Box::pin(watchdog_loop(
         page,
-        baseline_replies,
+        baseline,
         submitted.seq,
         &mut session_state,
         &mut last_saved_url,
     ))
     .await?;
+    let generation_elapsed_ms = generation_started.elapsed().as_millis() as u64;
+    report.metrics.cdp_dispatch_wait_ms = cdp_dispatch_wait_ms;
+    report.metrics.generation_ms =
+        generation_elapsed_ms.saturating_sub(report.metrics.acceptance_ms);
+    report.metrics.total_ms = started.elapsed().as_millis() as u64;
+    update_persisted_full_report(&mut report);
 
     if opts.cross_review && report.status == TaskStatus::Completed {
         let review = Box::pin(run_cross_review(&opts, &report, workspace_root.as_deref())).await;
@@ -1066,10 +1089,22 @@ pub(super) async fn execute_prepared(
             report.exit_reason = "review_rejected".to_owned();
         }
         report.review = Some(review);
+        report.metrics.total_ms = started.elapsed().as_millis() as u64;
         update_persisted_full_report(&mut report);
     }
 
     Ok(report)
+}
+
+fn finalize_early_report(
+    mut report: DelegateReport,
+    started: Instant,
+    dispatch_wait_started: Instant,
+) -> DelegateReport {
+    report.metrics.cdp_dispatch_wait_ms = dispatch_wait_started.elapsed().as_millis() as u64;
+    report.metrics.total_ms = started.elapsed().as_millis() as u64;
+    update_persisted_full_report(&mut report);
+    report
 }
 
 impl DelegatePage<'_> {
@@ -1088,7 +1123,7 @@ impl DelegatePage<'_> {
         &mut self,
         session: Option<&DelegateSession>,
         skip_mention: bool,
-    ) -> Result<usize, StartError> {
+    ) -> Result<ReplyBaseline, StartError> {
         let Self {
             opts,
             cdp,
@@ -1104,7 +1139,7 @@ impl DelegatePage<'_> {
         let has_gates = opts.ui_mode.is_some() || !opts.web_model_candidates.is_empty();
         let mut interactive_ready_streak: u8 = 0;
         let mut complete_without_gates_since: Option<Instant> = None;
-        let mut baseline_replies = loop {
+        let mut baseline = loop {
             if opts
                 .dispatch_paused
                 .as_ref()
@@ -1138,15 +1173,17 @@ impl DelegatePage<'_> {
             if probe.input_ready && fresh_chat_ok {
                 if page_complete {
                     if gates_mounted {
+                        let baseline = ReplyBaseline::from(&probe);
                         web_meta.ui_mode = probe.ui_mode;
                         web_meta.web_model = probe.web_model;
-                        break probe.reply_count;
+                        break baseline;
                     }
                     let first_seen = *complete_without_gates_since.get_or_insert_with(Instant::now);
                     if first_seen.elapsed() >= Duration::from_secs(5) {
+                        let baseline = ReplyBaseline::from(&probe);
                         web_meta.ui_mode = probe.ui_mode;
                         web_meta.web_model = probe.web_model;
-                        break probe.reply_count;
+                        break baseline;
                     }
                 } else if page_interactive {
                     // Heavy promo assets on Gemini landing pages can keep readyState="interactive"
@@ -1157,9 +1194,10 @@ impl DelegatePage<'_> {
                     let interactive_ok =
                         interactive_ready_streak >= 2 && (!has_gates || gates_mounted);
                     if interactive_ok {
+                        let baseline = ReplyBaseline::from(&probe);
                         web_meta.ui_mode = probe.ui_mode;
                         web_meta.web_model = probe.web_model;
-                        break probe.reply_count;
+                        break baseline;
                     }
                 }
             } else {
@@ -1248,7 +1286,11 @@ impl DelegatePage<'_> {
             if verify.web_model.is_some() {
                 web_meta.web_model = verify.web_model;
             }
-            baseline_replies = verify.reply_count;
+            baseline = ReplyBaseline {
+                replies: verify.reply_count,
+                fingerprint: verify.last_reply_fingerprint,
+                last_len: verify.last_reply_len,
+            };
         }
 
         if let Some(model) = web_meta.web_model.as_deref() {
@@ -1370,7 +1412,24 @@ impl DelegatePage<'_> {
                 error.with_send_phase("send_state_unknown"),
             ));
         }
-        Ok(baseline_replies)
+        Ok(baseline)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ReplyBaseline {
+    replies: usize,
+    fingerprint: u32,
+    last_len: usize,
+}
+
+impl From<&PageProbe> for ReplyBaseline {
+    fn from(probe: &PageProbe) -> Self {
+        Self {
+            replies: probe.reply_count,
+            fingerprint: probe.last_reply_fingerprint,
+            last_len: probe.last_reply_len,
+        }
     }
 }
 
@@ -1584,7 +1643,7 @@ impl AcceptanceDeadline {
 
 async fn watchdog_loop(
     mut page: DelegatePage<'_>,
-    mut baseline_replies: usize,
+    mut baseline: ReplyBaseline,
     mut last_seq: u64,
     session: &mut DelegateSession,
     last_saved_url: &mut String,
@@ -1593,6 +1652,9 @@ async fn watchdog_loop(
     let mut deadline =
         AcceptanceDeadline::new(Instant::now(), crate::runtime_state::unix_now(), timeout);
     let read_only = page.opts.template.is_some_and(TaskTemplate::is_read_only);
+    let mut baseline_replies = baseline.replies;
+    let mut baseline_fingerprint = baseline.fingerprint;
+    let mut baseline_last_len = baseline.last_len;
     let mut stability = ReplyStability::default();
     let mut saved_partial_reply: Option<String> = None;
     let mut nudge_deadline: Option<Instant> = None;
@@ -1764,8 +1826,15 @@ async fn watchdog_loop(
             env.mcp_heartbeat.in_flight_calls > 0
                 || (!read_only && recent_activity(&env.mcp_heartbeat, Duration::from_secs(15)))
         });
-        let has_new_reply =
-            probe.reply_count > baseline_replies && (read_only || probe.last_reply_len > 0);
+        // Gemini Web virtualizes the conversation and keeps at most ~10 rendered replies, so a
+        // long `--continue` chat can hold `reply_count == baseline_replies` after a new reply
+        // replaced the oldest one. Treat a changed last-reply fingerprint or length as a new
+        // reply as well.
+        let has_new_reply = (probe.reply_count > baseline_replies
+            || (probe.reply_count > 0
+                && (probe.last_reply_fingerprint != baseline_fingerprint
+                    || probe.last_reply_len != baseline_last_len)))
+            && (read_only || probe.last_reply_len > 0);
         let stable = stability.observe(&probe, has_new_reply, heartbeat_active);
         let nonce = envelope.and_then(|env| env.task.nonce.as_deref());
         let marked =
@@ -1815,7 +1884,10 @@ async fn watchdog_loop(
                 let fallback = available_reply(&reply, saved_partial_reply.as_deref());
                 return Ok(page.finish_human(envelope, block, fallback).await);
             }
-            let still_new = latest.reply_count > baseline_replies;
+            let still_new = latest.reply_count > baseline_replies
+                || (latest.reply_count > 0
+                    && (latest.last_reply_fingerprint != baseline_fingerprint
+                        || latest.last_reply_len != baseline_last_len));
             let stable = stability.observe(&latest, still_new, false);
             let result = extract_nonce_result(&reply, nonce);
             let confirmed = marked
@@ -1884,7 +1956,10 @@ async fn watchdog_loop(
             match follow_up_res {
                 Ok(()) => {
                     saved_partial_reply = Some(reply);
-                    baseline_replies = latest.reply_count;
+                    baseline = ReplyBaseline::from(&latest);
+                    baseline_replies = baseline.replies;
+                    baseline_fingerprint = baseline.fingerprint;
+                    baseline_last_len = baseline.last_len;
                     stability.reset_idle();
                 }
                 Err(DomError::ApprovalRequired {

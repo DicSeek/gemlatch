@@ -442,8 +442,10 @@ fn parses_candidate_models_review_findings_and_batch_priority() {
                 send_phase: None,
                 artifact_status: None,
                 retained_worktree: None,
+                metrics: Default::default(),
             })
             .collect(),
+        metrics: Default::default(),
     };
     for cap in [39, 119, 241, 512] {
         let small = serialize_bounded_batch_json(&huge_batch, cap);
@@ -480,6 +482,240 @@ fn sample_task(id: &str) -> BatchTaskItem {
         prompt: Some(format!("Do work for {id}")),
         ..Default::default()
     }
+}
+
+#[test]
+fn batch_context_files_merge_defaults_override_per_item_and_reject_escapes() {
+    use std::fs;
+
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/default.rs"), "pub const DEFAULT: u8 = 1;\n").unwrap();
+    fs::write(root.join("src/item.rs"), "pub const ITEM: u8 = 2;\n").unwrap();
+
+    let mut one = sample_task("one");
+    one.template = Some(TaskTemplate::Recon);
+    let mut two = sample_task("two");
+    two.template = Some(TaskTemplate::Recon);
+    two.context_files = Some(vec![
+        root.join("src/item.rs").to_string_lossy().into_owned(),
+    ]);
+    let mut three = sample_task("three");
+    three.template = Some(TaskTemplate::Recon);
+    three.context_files = Some(Vec::new());
+    let prepared = prepare_batch_submission(
+        BatchManifest {
+            defaults: BatchDefaults {
+                context_files: vec!["src/default.rs".into()],
+                ..Default::default()
+            },
+            tasks: vec![one, two, three],
+            ..Default::default()
+        },
+        Some(1),
+        None,
+        false,
+        &root,
+    )
+    .unwrap();
+    let tasks = &prepared.manifest.tasks;
+    assert_eq!(
+        tasks[0].workspace.as_deref(),
+        Some(std::fs::canonicalize(&root).unwrap().as_path())
+    );
+    assert_eq!(
+        tasks[0].context_files.as_deref(),
+        Some(&["src/default.rs".to_owned()][..])
+    );
+    assert_eq!(
+        tasks[1].context_files.as_deref(),
+        Some(&["src/item.rs".to_owned()][..])
+    );
+    assert_eq!(tasks[2].context_files.as_deref(), Some(&[][..]));
+
+    let mut escaped = sample_task("escaped");
+    escaped.template = Some(TaskTemplate::Recon);
+    escaped.context_files = Some(vec!["../outside.rs".into()]);
+    let error = prepare_batch_submission(
+        BatchManifest {
+            tasks: vec![escaped],
+            ..Default::default()
+        },
+        Some(1),
+        None,
+        false,
+        &root,
+    )
+    .unwrap_err();
+    assert!(error.contains("unsafe component"), "{error}");
+
+    let mut raw_acceptance = sample_task("command");
+    raw_acceptance.acceptance = vec!["echo arbitrary shell".into()];
+    let error = prepare_batch_submission(
+        BatchManifest {
+            tasks: vec![raw_acceptance],
+            ..Default::default()
+        },
+        Some(1),
+        None,
+        false,
+        &root,
+    )
+    .unwrap_err();
+    assert!(error.contains("operator-configured preset"), "{error}");
+}
+
+#[test]
+fn batch_submit_rejects_preset_bypasses_and_attach_any() {
+    use std::fs;
+
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    for command in [" preset:check && echo pwn", "preset:", "\tpreset:foo"] {
+        let mut task = sample_task("preset");
+        task.template = Some(TaskTemplate::Recon);
+        task.acceptance = vec![command.into()];
+        let error = prepare_batch_submission(
+            BatchManifest {
+                tasks: vec![task],
+                ..Default::default()
+            },
+            Some(1),
+            None,
+            false,
+            &root,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("preset"),
+            "command={command:?}, error={error}"
+        );
+    }
+
+    let mut defaults_attach = sample_task("defaults_attach");
+    defaults_attach.template = Some(TaskTemplate::Recon);
+    let error = prepare_batch_submission(
+        BatchManifest {
+            defaults: BatchDefaults {
+                attach_any: Some(true),
+                ..Default::default()
+            },
+            tasks: vec![defaults_attach],
+            ..Default::default()
+        },
+        Some(1),
+        None,
+        false,
+        &root,
+    )
+    .unwrap_err();
+    assert!(error.contains("attach_any"), "{error}");
+
+    let mut item_attach = sample_task("item_attach");
+    item_attach.template = Some(TaskTemplate::Recon);
+    item_attach.attach_any = Some(true);
+    let error = prepare_batch_submission(
+        BatchManifest {
+            tasks: vec![item_attach],
+            ..Default::default()
+        },
+        Some(1),
+        None,
+        false,
+        &root,
+    )
+    .unwrap_err();
+    assert!(error.contains("attach_any"), "{error}");
+}
+
+#[test]
+fn batch_context_planning_rejects_directory_and_outside_absolute_path() {
+    use std::fs;
+
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    fs::create_dir_all(root.join("dir")).unwrap();
+    let outside = temp.path().join("outside.txt");
+    fs::write(&outside, "secret").unwrap();
+
+    let mut directory = sample_task("directory");
+    directory.template = Some(TaskTemplate::Recon);
+    directory.context_files = Some(vec!["dir".into()]);
+    let error = prepare_batch_submission(
+        BatchManifest {
+            tasks: vec![directory],
+            ..Default::default()
+        },
+        Some(1),
+        None,
+        false,
+        &root,
+    )
+    .unwrap_err();
+    assert!(error.contains("not a regular file"), "{error}");
+
+    let mut escaped = sample_task("outside");
+    escaped.template = Some(TaskTemplate::Recon);
+    escaped.context_files = Some(vec![outside.to_string_lossy().into_owned()]);
+    let error = prepare_batch_submission(
+        BatchManifest {
+            tasks: vec![escaped],
+            ..Default::default()
+        },
+        Some(1),
+        None,
+        false,
+        &root,
+    )
+    .unwrap_err();
+    assert!(error.contains("outside or unavailable"), "{error}");
+}
+
+#[test]
+fn resume_fallback_copies_mcp_heartbeat_metrics() {
+    let mut report = DelegateReport::default();
+    super::batch::copy_heartbeat_metrics(
+        &mut report,
+        &crate::task_bus::McpHeartbeat {
+            total_calls_for_task: 7,
+            total_tool_duration_ms: 1234,
+            ..Default::default()
+        },
+    );
+    assert_eq!(report.mcp_tool_calls, 7);
+    assert_eq!(report.metrics.mcp_tool_calls, 7);
+    assert_eq!(report.metrics.mcp_tool_time_ms, 1234);
+}
+
+#[cfg(unix)]
+#[test]
+fn batch_context_planning_rejects_symlink_escape() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    let outside = temp.path().join("outside.txt");
+    fs::write(&outside, "secret outside context").unwrap();
+    symlink(&outside, root.join("escape.txt")).unwrap();
+    let mut task = sample_task("escape");
+    task.template = Some(TaskTemplate::Recon);
+    task.context_files = Some(vec!["escape.txt".into()]);
+    let error = prepare_batch_submission(
+        BatchManifest {
+            tasks: vec![task],
+            ..Default::default()
+        },
+        Some(1),
+        None,
+        false,
+        &root,
+    )
+    .unwrap_err();
+    assert!(error.contains("outside or unavailable"), "{error}");
 }
 
 #[test]
@@ -662,6 +898,7 @@ fn bounded_batch_json_preserves_critical_items_ahead_of_completed() {
             send_phase: Some("sent".into()),
             artifact_status: None,
             retained_worktree: None,
+            metrics: Default::default(),
         })
         .collect();
     items.push(BatchItemCompact {
@@ -683,6 +920,7 @@ fn bounded_batch_json_preserves_critical_items_ahead_of_completed() {
         send_phase: Some("send_state_unknown".into()),
         artifact_status: None,
         retained_worktree: None,
+        metrics: Default::default(),
     });
     items.push(BatchItemCompact {
         id: "retained_wt".into(),
@@ -703,6 +941,7 @@ fn bounded_batch_json_preserves_critical_items_ahead_of_completed() {
         send_phase: Some("sent".into()),
         artifact_status: Some("preserved".into()),
         retained_worktree: Some("/tmp/wt/task_wt".into()),
+        metrics: Default::default(),
     });
 
     let report = BatchDelegateReport {
@@ -723,6 +962,7 @@ fn bounded_batch_json_preserves_critical_items_ahead_of_completed() {
         items,
         retry_after_sec: Some(60),
         report_error: None,
+        metrics: Default::default(),
     };
 
     // Tight cap that forces dropping ordinary completed items while retaining both critical items.

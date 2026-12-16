@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use gemlatch::delegate::MAX_COMPACT_REPORT_BYTES;
 use gemlatch::delegate::TaskReasoning;
-use gemlatch::install_rule::{RuleAgent, RuleLanguage, RuleScope};
+use gemlatch::install_rule::{RuleAgent, RuleLanguage, RuleMode, RuleScope};
 use gemlatch::task_bus::{
     DEFAULT_ACCEPTANCE_TIMEOUT_SEC, DEFAULT_MAX_ACCEPTANCE_RETRIES, TaskTemplate,
 };
@@ -133,6 +133,10 @@ pub(super) struct InstallRuleArgs {
     /// Defaults to global for Antigravity and Claude Code, project for Cursor.
     #[arg(long, value_enum)]
     pub(super) scope: Option<RuleScope>,
+    /// `always_on` loads the rule in every conversation (default). `skill` installs an on-demand
+    /// SKILL.md that is only loaded when the user explicitly asks for GemLatch delegation.
+    #[arg(long, value_enum, default_value_t = RuleMode::AlwaysOn)]
+    pub(super) mode: RuleMode,
     /// Project directory for project scope (defaults to the working directory).
     #[arg(long)]
     pub(super) project_dir: Option<PathBuf>,

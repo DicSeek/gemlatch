@@ -356,6 +356,8 @@ pub struct McpHeartbeat {
     #[serde(default)]
     pub completed_calls: u64,
     #[serde(default)]
+    pub total_tool_duration_ms: u64,
+    #[serde(default)]
     pub acceptance_in_flight: usize,
     #[serde(default)]
     pub acceptance_started_unix: u64,
@@ -1511,7 +1513,9 @@ impl TaskBus {
         };
         let timestamp = now();
         heartbeat.in_flight_calls = heartbeat.in_flight_calls.saturating_sub(1);
-        heartbeat.completed_calls += 1;
+        heartbeat.completed_calls = heartbeat.completed_calls.saturating_add(1);
+        heartbeat.total_tool_duration_ms =
+            heartbeat.total_tool_duration_ms.saturating_add(duration_ms);
         heartbeat.last_tool_name = Some(tool_name.to_owned());
         heartbeat.last_activity_at = Some(timestamp.clone());
         heartbeat.recent_tools.push(ToolTrace {
@@ -1977,6 +1981,12 @@ mod tests {
         let snap = bus.get_task(&task.task_id).unwrap();
         assert_eq!(snap.mcp_heartbeat.recent_tools.len(), 1);
         assert_eq!(snap.mcp_heartbeat.recent_tools[0].tool, "code_search");
+        assert_eq!(snap.mcp_heartbeat.total_tool_duration_ms, 42);
+        bus.on_tool_start("safe_patch");
+        bus.on_tool_finish("safe_patch", false, 8);
+        let snap = bus.get_task(&task.task_id).unwrap();
+        assert_eq!(snap.mcp_heartbeat.completed_calls, 2);
+        assert_eq!(snap.mcp_heartbeat.total_tool_duration_ms, 50);
     }
 
     #[test]

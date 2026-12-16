@@ -13,12 +13,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::guard::truncate_utf8;
 use crate::local_http::{LocalHttpError, get_json, post_json};
+use crate::metrics::{BatchMetrics, TaskMetrics};
 use crate::runtime_state::{
     BATCH_CHECKPOINT_SCHEMA_VERSION, BatchCheckpoint, BatchCheckpointItem, ManagedTaskRequest,
     WorkspaceLock, new_managed_id, process_identity, unix_now, validate_batch_id,
 };
-use crate::sandbox::strip_verbatim_prefix;
-use crate::task_bus::TaskTemplate;
+use crate::sandbox::{SandboxPath, strip_verbatim_prefix};
+use crate::task_bus::{McpHeartbeat, TaskTemplate};
 use crate::write_fence::WriteFence;
 
 use super::TaskReasoning;
@@ -145,6 +146,8 @@ pub struct BatchDefaults {
     pub export_patch_only: Option<bool>,
     #[serde(default)]
     pub share_cargo_target: Option<bool>,
+    #[serde(default)]
+    pub context_files: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -193,6 +196,8 @@ pub struct BatchTaskItem {
     pub depends_on: Vec<String>,
     #[serde(default)]
     pub exclusive_group: Option<String>,
+    #[serde(default)]
+    pub context_files: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -206,6 +211,171 @@ pub struct BatchManifest {
     #[serde(default)]
     pub defaults: BatchDefaults,
     pub tasks: Vec<BatchTaskItem>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PreparedBatchSubmission {
+    pub batch_id: String,
+    pub manifest: BatchManifest,
+    pub checkpoint: BatchCheckpoint,
+}
+
+/// Parse the canonical `preset:<name> [args...]` syntax accepted by MCP batch
+/// submission. Leading/trailing whitespace and an empty preset name are
+/// rejected so a malformed value can never fall through to raw shell execution.
+pub fn parse_preset_acceptance_command(command: &str) -> Result<(String, Vec<String>), String> {
+    if command.trim() != command {
+        return Err(
+            "preset acceptance commands must not have leading or trailing whitespace".into(),
+        );
+    }
+    let spec = command
+        .strip_prefix("preset:")
+        .ok_or_else(|| "acceptance commands must start with preset:".to_owned())?;
+    if spec.is_empty() || spec.chars().next().is_some_and(char::is_whitespace) {
+        return Err(
+            "preset acceptance commands require a non-empty preset name immediately after preset:"
+                .into(),
+        );
+    }
+    let mut parts = spec.split_whitespace();
+    let name = parts.next().unwrap_or_default();
+    if name.is_empty() {
+        return Err("preset acceptance commands require a non-empty preset name".into());
+    }
+    Ok((name.to_owned(), parts.map(str::to_owned).collect()))
+}
+
+fn canonical_preset_command(name: &str, args: &[String]) -> String {
+    let mut canonical = format!("preset:{name}");
+    for arg in args {
+        canonical.push(' ');
+        canonical.push_str(arg);
+    }
+    canonical
+}
+
+/// Validate an inline batch submitted through the local MCP orchestration surface.
+/// File-backed task prompts and relative attachments are intentionally excluded so
+/// a remote worker cannot turn batch submission into an arbitrary local file read.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_batch_submission(
+    mut manifest: BatchManifest,
+    max_parallel: Option<usize>,
+    base_ref: Option<&str>,
+    stop_on_error: bool,
+    workspace_root: &Path,
+) -> Result<PreparedBatchSubmission, String> {
+    if manifest.defaults.attach_any == Some(true) {
+        return Err(
+            "defaults.attach_any=true is not accepted by batch_submit; explicit sensitive-file bypass is host-only"
+                .into(),
+        );
+    }
+    for task in &mut manifest.tasks {
+        let label = task.id.as_deref().unwrap_or("<unnamed>");
+        if task.task_file.is_some() {
+            return Err(format!(
+                "task '{label}': task_file is not accepted by batch_submit; inline the prompt"
+            ));
+        }
+        if task
+            .attach
+            .iter()
+            .any(|attachment| !attachment.starts_with('@'))
+        {
+            return Err(format!(
+                "task '{label}': batch_submit only accepts @name attachment references"
+            ));
+        }
+        if task.attach_any == Some(true) {
+            return Err(format!(
+                "task '{label}': attach_any=true is not accepted by batch_submit; explicit sensitive-file bypass is host-only"
+            ));
+        }
+        let mut acceptance = Vec::with_capacity(task.acceptance.len());
+        for command in &task.acceptance {
+            let (name, args) = parse_preset_acceptance_command(command).map_err(|error| {
+                format!(
+                    "task '{label}': batch_submit acceptance commands must use a canonical operator-configured preset: entry, got '{command}': {error}"
+                )
+            })?;
+            acceptance.push(canonical_preset_command(&name, &args));
+        }
+        task.acceptance = acceptance;
+    }
+    let root = fs::canonicalize(workspace_root)
+        .map_err(|error| format!("cannot resolve batch workspace: {error}"))?;
+    let mut plan = validate_and_plan_manifest(
+        manifest,
+        max_parallel,
+        base_ref,
+        false,
+        false,
+        stop_on_error,
+        &root,
+        0,
+    )?;
+    for task in &plan.tasks {
+        if let Some(workspace) = task
+            .item
+            .workspace
+            .as_deref()
+            .or(plan.defaults.workspace.as_deref())
+        {
+            let candidate = if workspace.is_absolute() {
+                workspace.to_path_buf()
+            } else {
+                root.join(workspace)
+            };
+            let candidate = fs::canonicalize(&candidate).map_err(|error| {
+                format!(
+                    "task '{}': cannot resolve workspace {}: {error}",
+                    task.id,
+                    candidate.display()
+                )
+            })?;
+            if candidate != root {
+                return Err(format!(
+                    "task '{}': batch_submit workspace must match the gateway workspace",
+                    task.id
+                ));
+            }
+        }
+    }
+    validate_batch_context_files(&mut plan, &root, Some(&root))?;
+    let now = Utc::now().to_rfc3339();
+    let checkpoint = BatchCheckpoint {
+        schema_version: BATCH_CHECKPOINT_SCHEMA_VERSION,
+        batch_id: plan.batch_id.clone(),
+        status: "queued".into(),
+        max_parallel: plan.max_parallel,
+        workspace_root: Some(root),
+        manifest_json: Some(
+            serde_json::to_value(&plan.inlined_manifest)
+                .map_err(|error| format!("cannot encode batch manifest: {error}"))?,
+        ),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        items: plan
+            .tasks
+            .iter()
+            .map(|task| BatchCheckpointItem {
+                id: task.id.clone(),
+                index: task.index,
+                status: "queued".into(),
+                send_phase: "not_sent".into(),
+                updated_at: now.clone(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    Ok(PreparedBatchSubmission {
+        batch_id: plan.batch_id,
+        manifest: plan.inlined_manifest,
+        checkpoint,
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -261,6 +431,8 @@ pub struct BatchItemCompact {
     pub artifact_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_worktree: Option<String>,
+    #[serde(default, skip_serializing_if = "TaskMetrics::is_zero")]
+    pub metrics: TaskMetrics,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -289,6 +461,8 @@ pub struct BatchDelegateReport {
     pub retry_after_sec: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_error: Option<String>,
+    #[serde(default, skip_serializing_if = "BatchMetrics::is_zero")]
+    pub metrics: BatchMetrics,
 }
 
 fn generate_batch_id() -> String {
@@ -875,6 +1049,27 @@ pub(super) fn validate_and_plan_manifest(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let context_files = item
+            .context_files
+            .clone()
+            .unwrap_or_else(|| manifest.defaults.context_files.clone());
+        for context in &context_files {
+            if context.is_empty() || context.len() > 512 {
+                return Err(format!(
+                    "task '{label}': context_files entries must be 1..=512 bytes"
+                ));
+            }
+            if context.contains('\0')
+                || Path::new(context)
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir))
+            {
+                return Err(format!(
+                    "task '{label}': context path '{context}' contains an unsafe component"
+                ));
+            }
+        }
+        item.context_files = Some(context_files);
 
         let mut inlined_item = item.clone();
         inlined_item.id = Some(label.clone());
@@ -1110,14 +1305,129 @@ async fn resolve_pinned_base_head(workspace_root: &Path, base_ref: &str) -> Resu
     }
 }
 
+fn validate_batch_context_files(
+    plan: &mut BatchPlan,
+    manifest_dir: &Path,
+    fallback_workspace: Option<&Path>,
+) -> Result<(), String> {
+    for index in 0..plan.tasks.len() {
+        let task_id = plan.tasks[index].id.clone();
+        let configured = plan.tasks[index]
+            .item
+            .workspace
+            .clone()
+            .or_else(|| plan.defaults.workspace.clone());
+        let context_files = plan.tasks[index]
+            .item
+            .context_files
+            .clone()
+            .unwrap_or_default();
+        if context_files.is_empty() && configured.is_none() && fallback_workspace.is_none() {
+            continue;
+        }
+        let workspace = match configured.as_deref() {
+            Some(path) if path.is_absolute() => path.to_path_buf(),
+            Some(path) => {
+                let beside_manifest = manifest_dir.join(path);
+                if beside_manifest.exists() {
+                    beside_manifest
+                } else {
+                    path.to_path_buf()
+                }
+            }
+            None => fallback_workspace
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| manifest_dir.to_path_buf()),
+        };
+        let workspace = fs::canonicalize(&workspace).map_err(|error| {
+            format!(
+                "task '{}': cannot resolve context workspace {}: {error}",
+                task_id,
+                workspace.display()
+            )
+        })?;
+        if configured.is_some() || !context_files.is_empty() {
+            plan.tasks[index].item.workspace = Some(workspace.clone());
+            if let Some(task) = plan.inlined_manifest.tasks.get_mut(index) {
+                task.workspace = Some(workspace.clone());
+            }
+        }
+        if context_files.is_empty() {
+            continue;
+        }
+        let sandbox = SandboxPath::new(&workspace)
+            .map_err(|error| format!("task '{task_id}': invalid context workspace: {error}"))?;
+        let mut normalized = Vec::with_capacity(context_files.len());
+        for context in &context_files {
+            let resolved = sandbox.resolve_existing_readable(context).map_err(|error| {
+                format!(
+                    "task '{}': context_files entry '{context}' is outside or unavailable from workspace {}: {error}",
+                    task_id,
+                    workspace.display()
+                )
+            })?;
+            if !resolved.path.is_file() {
+                return Err(format!(
+                    "task '{}': context_files entry '{context}' is not a regular file",
+                    task_id
+                ));
+            }
+            if resolved.in_extra_read_root || !resolved.path.starts_with(&workspace) {
+                return Err(format!(
+                    "task '{}': context_files entry '{context}' must resolve inside task workspace {}",
+                    task_id,
+                    workspace.display()
+                ));
+            }
+            let relative = resolved
+                .path
+                .strip_prefix(&workspace)
+                .map_err(|_| {
+                    format!(
+                        "task '{}': context_files entry '{context}' must resolve inside task workspace {}",
+                        task_id,
+                        workspace.display()
+                    )
+                })?
+                .to_string_lossy()
+                .replace('\\', "/");
+            normalized.push(relative);
+        }
+        plan.tasks[index].item.context_files = Some(normalized.clone());
+        if let Some(task) = plan.inlined_manifest.tasks.get_mut(index) {
+            task.context_files = Some(normalized);
+        }
+    }
+    Ok(())
+}
+
 async fn persist_checkpoint(
     port: u16,
     checkpoint: &mut BatchCheckpoint,
 ) -> Result<Option<String>, LocalHttpError> {
     checkpoint.updated_at = Utc::now().to_rfc3339();
     let path = format!("/local/batches/{}", checkpoint.batch_id);
-    let resp =
-        post_json::<serde_json::Value>(port, &path, checkpoint, Duration::from_secs(5)).await?;
+    let resp = match post_json::<serde_json::Value>(port, &path, checkpoint, Duration::from_secs(5))
+        .await
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            if matches!(&err, LocalHttpError::HttpStatus { status: 409, .. })
+                && let Ok(current) =
+                    get_json::<BatchCheckpoint>(port, &path, Duration::from_secs(5)).await
+                && current.status == "cancelled"
+            {
+                // Cancellation increments the gateway revision. A scheduler
+                // holding the previous revision must observe that durable
+                // stop instead of treating the conflict as a gateway outage.
+                checkpoint.status = "cancelled".into();
+                checkpoint.paused_reason = None;
+                checkpoint.revision = current.revision;
+                return Ok(None);
+            }
+            return Err(err);
+        }
+    };
     // Older gateways do not acknowledge manifest reuse and need full snapshots.
     if let Some(hash) = resp["manifest_hash"].as_str().filter(|s| !s.is_empty()) {
         checkpoint.manifest_hash = hash.to_owned();
@@ -1170,6 +1480,7 @@ fn item_from_report(
             .as_ref()
             .and_then(|i| i.retained_worktree.as_ref())
             .map(|p| strip_verbatim_prefix(p).display().to_string()),
+        metrics: rep.metrics.clone(),
     }
 }
 
@@ -1202,6 +1513,10 @@ fn item_from_error(
         send_phase: err.send_phase.clone(),
         artifact_status: None,
         retained_worktree: None,
+        metrics: TaskMetrics {
+            total_ms: duration_ms,
+            ..Default::default()
+        },
     }
 }
 
@@ -1225,6 +1540,7 @@ fn skipped_item(id: String, index: usize, reason: String) -> BatchItemCompact {
         send_phase: None,
         artifact_status: None,
         retained_worktree: None,
+        metrics: TaskMetrics::default(),
     }
 }
 
@@ -1262,6 +1578,7 @@ fn compact_from_checkpoint_item(cp: &BatchCheckpointItem) -> BatchItemCompact {
             .retained_worktree
             .as_ref()
             .map(|p| strip_verbatim_prefix(p).display().to_string()),
+        metrics: cp.metrics.clone(),
     }
 }
 
@@ -1290,6 +1607,7 @@ fn update_checkpoint_item_from_compact(
     cp.summary = compact.summary.clone();
     cp.retry_after_sec = compact.retry_after_sec;
     cp.duration_ms = compact.duration_ms;
+    cp.metrics = compact.metrics.clone();
     cp.updated_at = Utc::now().to_rfc3339();
 }
 
@@ -1428,7 +1746,7 @@ fn build_item_delegate_options(
             .or(plan.defaults.max_acceptance_retries)
             .unwrap_or(3),
         template,
-        context_files: vec![],
+        context_files: task.item.context_files.clone().unwrap_or_default(),
         attachments,
         attach_any,
         review_feedback: None,
@@ -1568,9 +1886,7 @@ async fn reconcile_resume_checkpoint(
                             };
                             continue;
                         }
-                        let rep = env
-                            .delegate_report
-                            .unwrap_or_else(|| DelegateReport::from_task(&env.task));
+                        let rep = report_from_envelope(&env);
                         let compact =
                             item_from_report(task.id.clone(), task.index, &rep, 0, String::new());
                         update_checkpoint_item_from_compact(
@@ -1644,6 +1960,21 @@ async fn reconcile_resume_checkpoint(
         }
     }
     precompleted_map
+}
+
+pub(super) fn report_from_envelope(env: &TaskEnvelope) -> DelegateReport {
+    if let Some(report) = env.delegate_report.as_ref() {
+        return report.clone();
+    }
+    let mut report = DelegateReport::from_task(&env.task);
+    copy_heartbeat_metrics(&mut report, &env.mcp_heartbeat);
+    report
+}
+
+pub(super) fn copy_heartbeat_metrics(report: &mut DelegateReport, heartbeat: &McpHeartbeat) {
+    report.mcp_tool_calls = heartbeat.total_calls_for_task;
+    report.metrics.mcp_tool_calls = heartbeat.total_calls_for_task;
+    report.metrics.mcp_tool_time_ms = heartbeat.total_tool_duration_ms;
 }
 
 pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
@@ -1950,6 +2281,11 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
         }
     }
     let health_root = health_res.ok().and_then(|h| h.root).map(PathBuf::from);
+    if let Err(message) =
+        validate_batch_context_files(&mut plan, &manifest_dir, health_root.as_deref())
+    {
+        return invalid(message);
+    }
     let mut report_workspace_root = checkpoint
         .workspace_root
         .clone()
@@ -2052,6 +2388,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
             idx: usize,
             outcome: Result<DelegateReport, DelegateError>,
             elapsed_ms: u64,
+            queue_wait_ms: u64,
             prompt_truncated_bytes: usize,
             model_source: String,
         }
@@ -2185,6 +2522,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                         );
                     item_opts.dispatch_paused = Some(dispatch_paused.clone());
                     let is_managed = item_opts.managed.is_some();
+                    let queue_wait_ms = started.elapsed().as_millis() as u64;
                     join_set.spawn(async move {
                         let item_started = Instant::now();
                         let outcome = if is_managed {
@@ -2196,6 +2534,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                             idx,
                             outcome,
                             elapsed_ms: item_started.elapsed().as_millis() as u64,
+                            queue_wait_ms,
                             prompt_truncated_bytes,
                             model_source,
                         }
@@ -2223,6 +2562,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                 idx,
                 outcome,
                 elapsed_ms,
+                queue_wait_ms,
                 prompt_truncated_bytes,
                 model_source,
             }) = joined
@@ -2234,11 +2574,13 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                 active_groups.remove(group);
             }
             let (compact, retained_path) = match outcome {
-                Ok(rep) => {
+                Ok(mut rep) => {
                     let retained = rep
                         .isolation
                         .as_ref()
                         .and_then(|i| i.retained_worktree.clone());
+                    rep.metrics.queue_wait_ms = queue_wait_ms;
+                    rep.metrics.total_ms = rep.metrics.total_ms.saturating_add(queue_wait_ms);
                     (
                         item_from_report(
                             task.id.clone(),
@@ -2250,17 +2592,19 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                         retained,
                     )
                 }
-                Err(err) => (
-                    item_from_error(
+                Err(err) => {
+                    let mut item = item_from_error(
                         task.id.clone(),
                         idx,
                         &err,
                         elapsed_ms,
                         prompt_truncated_bytes,
                         model_source,
-                    ),
-                    None,
-                ),
+                    );
+                    item.metrics.queue_wait_ms = queue_wait_ms;
+                    item.metrics.total_ms = item.metrics.total_ms.saturating_add(queue_wait_ms);
+                    (item, None)
+                }
             };
             if dispatch_paused.is_cancelled()
                 && compact.send_phase.as_deref() == Some("not_sent")
@@ -2417,6 +2761,12 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
     let batch_status = checkpoint.status.clone();
     let paused_reason = checkpoint.paused_reason.clone();
     let batch_exit_reason = exit_reason_for_code(batch_exit_code).to_owned();
+    let mut metrics = BatchMetrics::default();
+    for item in &items_out {
+        metrics.add(&item.metrics);
+    }
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    metrics.wall_total_ms = elapsed_ms;
     let mut report = BatchDelegateReport {
         batch_id: plan.batch_id,
         status: batch_status,
@@ -2426,7 +2776,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
         succeeded,
         failed,
         skipped,
-        duration_ms: started.elapsed().as_millis() as u64,
+        duration_ms: elapsed_ms,
         max_parallel: plan.max_parallel,
         base_head: pinned_base_head,
         paused_reason,
@@ -2435,6 +2785,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
         retry_after_sec,
         items: items_out,
         report_error: None,
+        metrics,
     };
     write_batch_report(
         &mut report,

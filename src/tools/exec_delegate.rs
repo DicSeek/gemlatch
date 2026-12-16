@@ -297,51 +297,50 @@ impl AgentTools {
                     }
                     let cmd_started = std::time::Instant::now();
                     let kind = text_kind_for_command(cmd);
-                    let mut res = if let Some(preset_spec) = cmd.strip_prefix("preset:") {
-                        let mut parts = preset_spec.split_whitespace();
-                        let preset_name = parts.next().unwrap_or("");
-                        let preset_args: Vec<String> = parts.map(str::to_owned).collect();
-                        if preset_name.is_empty() {
-                            AcceptanceCommandResult {
+                    let mut res = if cmd.trim_start().starts_with("preset:") {
+                        match crate::delegate::parse_preset_acceptance_command(cmd) {
+                            Ok((preset_name, preset_args)) => {
+                                match self
+                                    .executor
+                                    .execute_with_override(
+                                        &preset_name,
+                                        &preset_args,
+                                        cwd.as_deref(),
+                                        timeout_ms,
+                                        cancel.clone(),
+                                    )
+                                    .await
+                                {
+                                    Ok(exec_res) => AcceptanceCommandResult {
+                                        command: cmd.clone(),
+                                        passed: exec_res.passed(),
+                                        exit_code: exec_res.exit_code,
+                                        timed_out: exec_res.status
+                                            == crate::exec::ExecStatus::TimedOut,
+                                        duration_ms: exec_res.elapsed_ms as u64,
+                                        output_tail: {
+                                            redacted += exec_res.redacted;
+                                            exec_res.output
+                                        },
+                                    },
+                                    Err(err) => AcceptanceCommandResult {
+                                        command: cmd.clone(),
+                                        passed: false,
+                                        exit_code: None,
+                                        timed_out: false,
+                                        duration_ms: cmd_started.elapsed().as_millis() as u64,
+                                        output_tail: err.to_string(),
+                                    },
+                                }
+                            }
+                            Err(error) => AcceptanceCommandResult {
                                 command: cmd.clone(),
                                 passed: false,
                                 exit_code: None,
                                 timed_out: false,
                                 duration_ms: cmd_started.elapsed().as_millis() as u64,
-                                output_tail: "empty preset name".to_owned(),
-                            }
-                        } else {
-                            match self
-                                .executor
-                                .execute_with_override(
-                                    preset_name,
-                                    &preset_args,
-                                    cwd.as_deref(),
-                                    timeout_ms,
-                                    cancel.clone(),
-                                )
-                                .await
-                            {
-                                Ok(exec_res) => AcceptanceCommandResult {
-                                    command: cmd.clone(),
-                                    passed: exec_res.passed(),
-                                    exit_code: exec_res.exit_code,
-                                    timed_out: exec_res.status == crate::exec::ExecStatus::TimedOut,
-                                    duration_ms: exec_res.elapsed_ms as u64,
-                                    output_tail: {
-                                        redacted += exec_res.redacted;
-                                        exec_res.output
-                                    },
-                                },
-                                Err(err) => AcceptanceCommandResult {
-                                    command: cmd.clone(),
-                                    passed: false,
-                                    exit_code: None,
-                                    timed_out: false,
-                                    duration_ms: cmd_started.elapsed().as_millis() as u64,
-                                    output_tail: err.to_string(),
-                                },
-                            }
+                                output_tail: error,
+                            },
                         }
                     } else {
                         match crate::shell::execute_configured(

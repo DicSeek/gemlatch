@@ -1,5 +1,27 @@
 # Changelog / 更新说明
 
+## 0.7.1 (2026-12-16)
+
+- **Batch / 批处理** — `batch_submit` now launches a detached background scheduler that keeps running after the CLI returns, with a per-batch stderr log and a `batch-state` token so `batch_wait` only wakes on real state changes. / `batch_submit` 现在启动独立后台调度器，CLI 返回后继续运行，并为每个批次保留 stderr 日志与 `batch-state` 令牌，`batch_wait` 只在状态真正变化时唤醒。
+- **Batch / 批处理** — `batch_submit`, `batch_status`, `batch_wait`, and `batch_cancel` are only served to requests verified as local. Requests carrying proxy, tunnel, or browser-origin forwarding headers are rejected fail-closed, so a public `/mcp/<key>` endpoint cannot orchestrate host batches. / `batch_submit`、`batch_status`、`batch_wait` 与 `batch_cancel` 仅对已验证的本地请求开放。携带代理、隧道或浏览器来源转发头的请求一律拒绝，公网 `/mcp/<key>` 端点无法编排宿主机批次。
+- **Observability / 可观测性** — Reports now include `metrics` with queue wait, CDP dispatch wait, generation, MCP tool call count and time, acceptance, and total durations for both tasks and batches. / 报告新增 `metrics`，包含任务与批次的排队等待、CDP 派发等待、生成、MCP 工具调用次数与耗时、验收及总时长。
+- **Delegation / 委派** — `get_pending_task` now advertises `idempotentHint: true`. Gemini Web had shown a confirmation card before every call, which made `gemlatch delegate` exit with code `4` before any task could start. / `get_pending_task` 现在声明 `idempotentHint: true`。此前 Gemini 每次调用前都弹出授权卡，导致 `gemlatch delegate` 在任务开始前就以退出码 `4` 结束。
+- **Delegation / 委派** — Detect a new reply even when Gemini Web's virtual scroller keeps the rendered `message-content` count flat at `10`. Long `--continue` chats no longer time out on `recon` / `review` after about ten turns. / 当 Gemini 虚拟滚动把渲染中的 `message-content` 数量稳定在 `10` 条时，也能识别新回复。长对话 `--continue` 在约十轮之后执行 `recon` / `review` 不再超时。
+- **Delegation / 委派** — Fall back to zero-size message nodes and `textContent` when the Chrome window is minimized or hidden, where `innerText` is empty. / Chrome 窗口最小化或隐藏时 `innerText` 为空，此时回退读取零尺寸节点与 `textContent`。
+- **Delegation / 委派** — Clear the Gemini Web input box before every dispatch, with or without an `@mention`, so an aborted attempt cannot leave a draft that pollutes the next chat. / 每次派发前都清空 Gemini Web 输入框（无论是否带 `@mention`），失败尝试不再留下污染下一次会话的草稿。
+- **install-rule** — Add `--mode skill` to write an on-demand `SKILL.md` instead of an always-on rule. It costs no context in ordinary chats and only triggers on an explicit request. / 新增 `--mode skill`，写入按需触发的 `SKILL.md` 而非常驻规则。日常对话不占用上下文，仅在明确要求时触发。
+
+### English Summary (0.7.1)
+
+- `batch_submit` launches a detached background scheduler with per-batch stderr logs and a `batch-state` token, so `batch_wait` only wakes on real state changes.
+- `batch_submit`, `batch_status`, `batch_wait`, and `batch_cancel` are served only to requests verified as local. Proxy, tunnel, and browser-origin forwarding headers are rejected fail-closed, so a public `/mcp/<key>` endpoint cannot orchestrate host batches.
+- Reports include `metrics` with queue wait, CDP dispatch wait, generation, MCP tool calls and time, acceptance, and total durations for tasks and batches.
+- `get_pending_task` advertises `idempotentHint: true`, so Gemini Web no longer shows a confirmation card that aborted every delegation with exit code `4`.
+- New replies are detected even when the virtual scroller keeps the rendered reply count flat, so long `--continue` chats no longer time out on `recon` / `review`.
+- Zero-size message nodes and `textContent` are used when a minimized or hidden window leaves `innerText` empty.
+- The Gemini Web input box is cleared before every dispatch, so an aborted attempt cannot leave a draft behind.
+- `gemlatch install-rule --mode skill` writes an on-demand `SKILL.md` instead of an always-on rule.
+
 ## 0.7.0 (2026-12-16)
 
 - **Swarm Mode — 蜂群并发模式（最高 8 路并发）**：

@@ -16,8 +16,9 @@ mod tests;
 
 pub use batch::{
     BatchCliOptions, BatchDefaults, BatchDelegateReport, BatchItemCompact, BatchManifest,
-    BatchTaskItem, DEFAULT_MAX_PARALLEL, MAX_PARALLEL_LIMIT, StringOrVec, TaskAccess,
-    aggregate_batch_exit_code, batch_exit_code_priority, run_delegate_batch,
+    BatchTaskItem, DEFAULT_MAX_PARALLEL, MAX_PARALLEL_LIMIT, PreparedBatchSubmission, StringOrVec,
+    TaskAccess, aggregate_batch_exit_code, batch_exit_code_priority,
+    parse_preset_acceptance_command, prepare_batch_submission, run_delegate_batch,
     serialize_bounded_batch_json,
 };
 pub use doctor::{DoctorCheck, DoctorCheckStatus, DoctorFormat, DoctorOptions, run_doctor};

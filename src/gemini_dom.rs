@@ -323,6 +323,13 @@ async fn probe_page_inner(
                 }}
                 return [];
             }};
+            const all = (list) => {{
+                for (const q of list || []) {{
+                    const nodes = Array.from(document.querySelectorAll(q));
+                    if (nodes.length > 0) return nodes;
+                }}
+                return [];
+            }};
             const url = location.href || '';
             const lowerUrl = url.toLowerCase();
             const loginRedirect = lowerUrl.includes('accounts.google.com') || lowerUrl.includes('servicelogin');
@@ -352,9 +359,17 @@ async fn probe_page_inner(
             const sendEnabled = !!(sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true');
             const stopBtn = firstVis(sel.stop_button);
             const approvalVisible = hasVisibleApprovalCard(document, sel.approval_button || [], isVis);
-            const replies = allVis(sel.assistant_message);
-            const lastText = replies.length > 0 ? (replies[replies.length - 1].innerText || '') : '';
+            // When the Chrome window is minimized or hidden, the latest `div.markdown.animate`
+            // can keep `height: 0` while its `textContent` already holds the finished reply
+            // (`innerText` is empty for zero-height nodes). Fall back to zero-size nodes and
+            // `textContent` so read-only nonce tasks still settle in background windows.
+            let replies = allVis(sel.assistant_message);
+            let hiddenReplies = replies.length > 0 ? [] : all(sel.assistant_message);
+            const lastNode = replies.length > 0 ? replies[replies.length - 1]
+                : (hiddenReplies.length > 0 ? hiddenReplies[hiddenReplies.length - 1] : null);
+            const lastText = lastNode ? (lastNode.innerText || lastNode.textContent || '') : '';
             const trimmedText = lastText.trim();
+            const replyCount = Math.max(replies.length, hiddenReplies.length);
             const modeControls = findModeControls(sel.mode_button, input);
             const activeMode = modeControls.find(control => control.active
                 && (control.sameInputRegion || control.sameMain || control.fallbackPair));
@@ -384,7 +399,7 @@ async fn probe_page_inner(
                 send_enabled: sendEnabled,
                 generating: !!stopBtn,
                 approval_card_visible: approvalVisible,
-                reply_count: replies.length,
+                reply_count: replyCount,
                 last_reply_len: trimmedText.length,
                 last_reply_fingerprint: replyFingerprint(lastText),
                 last_reply_preview: trimmedText.slice(-240),
@@ -474,6 +489,12 @@ pub(crate) async fn prepare_prompt(
     probe_unblocked_page(cdp, selectors).await?;
     cdp.bring_to_front().await?;
     focus_input(cdp, selectors).await?;
+    // Gemini Web restores unsent input as a draft in new chats, so a leftover mention or prompt
+    // from an earlier aborted attempt would be sent in front of the new trigger. Clear the
+    // editor before every dispatch, with or without a mention.
+    if !input_is_empty(cdp, selectors).await? {
+        clear_input(cdp, selectors).await?;
+    }
 
     if let Some(app_name) = mention.filter(|m| !m.trim().is_empty()) {
         let app_name = app_name.trim().trim_start_matches('@');
@@ -483,9 +504,6 @@ pub(crate) async fn prepare_prompt(
                 "invalid_app_name",
                 &[],
             )));
-        }
-        if !input_is_empty(cdp, selectors).await? {
-            clear_input(cdp, selectors).await?;
         }
         collapse_caret_to_end(cdp, selectors).await?;
         cdp.insert_text("@").await?;

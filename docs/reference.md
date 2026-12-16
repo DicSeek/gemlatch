@@ -16,12 +16,12 @@ flowchart TD
 
 **Safe-by-Default opt-in switches** (default exposes **8 tools** locked to `--root`; disabled tools are hidden and direct calls return JSON-RPC `-32601`; `/health` reports `version`, `tools`, `shell_exec`, `delegate`, `read_image`, `extra_read_roots_count`, `redaction`, `isolation_lease`, `fs_mode`, `unrestricted_fs`; `gemlatch doctor` verifies `/health`, delegate mode, and Chrome CDP readiness):
 - `--enable-shell-exec` (`allow_shell_exec = true`): exposes `shell_exec` (unrestricted OS shell, no rollback).
-- `--enable-delegate` (`enable_delegate = true`): exposes local task bus + `get_pending_task` & `report_task_done` (`10` tools; `11` with shell; `12` with both shell and `read_image`).
+- `--enable-delegate` (`enable_delegate = true`): exposes worker tools `get_pending_task` and `report_task_done` plus host-only `batch_submit`, `batch_status`, `batch_wait`, and `batch_cancel` (`14` tools in safe mode; shell/read-image opt-ins add their own tools).
 - `--enable-read-image` (`allow_read_image = true`): exposes the read-only `read_image` MCP tool (PNG/JPEG/WebP/GIF `ImageContent`). Kept opt-in because Gemini Web Developer Mode's cloud MCP bridge currently strips `ImageContent` blocks from MCP tool responses; use `gemlatch delegate --attach <FILE>` to send local images into Gemini Web's native vision pipeline, or enable `read_image` for MCP clients that render `ImageContent` directly.
 - `--read-root <DIR|alias=DIR>` (`extra_read_roots` in `allowlist.toml`): repeatable external read-only directory allowlist for `workspace_snapshot`, `code_outline`, `code_search`, `batch_read`, `read_image`, and `delegate --attach` (`@alias/rel/path` display, never writable and never allowed as `shell_exec` / `acceptance_cwd`; startup rejects `/`, drive/UNC roots, `$HOME` unless `--allow-broad-read-root`, and any gateway control path).
 - `--unrestricted-fs` (`allow_unrestricted_fs = true`): allows absolute/cross-directory paths across the 8 native tools and `shell_exec` (including cross-directory snapshots/rollback) while keeping `allowlist.toml` and `secret.key` hard-blocked.
 
-## Built-in Tools (8 Default, up to 12 Opt-in)
+## Built-in Tools (8 Default, up to 16 Opt-in)
 
 | Tool | Annotation | Purpose & Guardrails |
 |---|---|---|
@@ -37,8 +37,12 @@ flowchart TD
 | `read_image` | `readOnlyHint: true` | **Opt-in (`--enable-read-image`).** Reads PNG/JPEG/WebP/GIF inside `--root` or `extra_read_roots` (`@alias/rel/path`) with TOCTOU-safe bounded streaming (default `2 MiB`, cap `8 MiB`, bypasses `96 KiB` text cap), pure-Rust magic-byte & dimension parsing (rejects SVG/HTML/HEIC/BMP/text), sensitive-filename blocklist, returning `[text metadata, ImageContent]`. Note: Gemini Web currently strips MCP `ImageContent`; use `delegate --attach` for Gemini Web vision. |
 | `get_pending_task` | `readOnlyHint: false` | **Opt-in (`--enable-delegate`).** First delivery claims a task after the required payload fits the response budget. Repeat calls read the active task. Accepts optional `task_id` for swarm routing (`GET /local/tasks/{id}` for observation). |
 | `report_task_done` | `idempotentHint: true` | **Opt-in (`--enable-delegate`).** Submits summary, files, verification, risks, blockers and questions. Acceptance runs once per task and `acceptance_attempt` (default `1`). After a fix, pass `next_acceptance_attempt` as the next `acceptance_attempt`. |
+| `batch_submit` | host-only, non-read-only | **Opt-in (`--enable-delegate`).** Validates and persists an inline batch manifest, then starts a detached scheduler. Task prompts must be inline, attachments are limited to `@name` references, and raw acceptance commands are rejected in favor of operator-configured `preset:` entries. Hidden from Gemini Web origins. |
+| `batch_status` | host-only, read-only | Returns batch counts, item status/failures, checkpoint/report paths, stage metrics, and a bounded set of completed result previews. Hidden from Gemini Web origins. |
+| `batch_wait` | host-only, read-only | Long-polls the next checkpoint state change using the prior `next_token`, with a 14s maximum per call so bounded result collection remains below the 20s tool deadline. Returns updated summary and completed results. Hidden from Gemini Web origins. |
+| `batch_cancel` | host-only, non-read-only | Durably marks a batch cancelled and cancels its active tasks, optionally aborting their in-flight MCP calls. Hidden from Gemini Web origins. |
 
-> **MCP Tool Schema Note (`task_id`)**: All MCP tool schemas now advertise an optional `task_id` parameter for swarm routing. Existing Gemini Web Custom MCP App users should refresh/re-save their Custom App once in Gemini Web Developer Mode before using `delegate-batch --max-parallel > 1`.
+> **MCP Tool Schema Note (`task_id`)**: Worker tools advertise optional `task_id` for swarm routing and require it in swarm mode. Host-only batch orchestration tools intentionally omit it. Existing Gemini Web Custom MCP App users should refresh/re-save their Custom App once in Gemini Web Developer Mode before using `delegate-batch --max-parallel > 1`. JSON-object results, including errors, retain their text `content` block and also set MCP `structuredContent`.
 
 ## Configuration & Tool Specs (`allowlist.toml`)
 
@@ -98,8 +102,10 @@ GemLatch is **not** a private-API wrapper (`batchexecute`), cookie/token harvest
 - Back up the whole batches directory. Redacted v2 manifests of at least 64 KiB are stored beside the progress JSON in `<sha256>.manifest`. Resume reads progress and the manifest separately and verifies their hash before scheduling. Older inline checkpoints remain readable.
 - After sending, a worker can monitor the reply immediately. The next foreground dispatch observes the remaining stagger interval. Read-only replies with the expected closing delimiter get an early stability check followed by a fresh full-text check.
 - **Manifest v2 Fields**: Top-level `max_parallel` (`1..=8`, default `1`) and `base_ref`; per-task `access: "read_only" | "write"`, `isolate`, `base_ref`, `export_patch_only`, `share_cargo_target`, `allow_write`, `forbid_write`, `depends_on`, and `exclusive_group` (while preserving `mode: "new" | "continue"`).
+- **Batch Context & Metrics**: `defaults.context_files` supplies a bounded list and per-task `context_files` overrides it (an explicit empty list disables defaults). Paths are checked for traversal/real-path/symlink escapes in the effective task workspace before dispatch, then redacted and delivered within the existing preview budget. Reports/checkpoints expose `queue_wait_ms`, `cdp_dispatch_wait_ms`, `generation_ms`, `mcp_tool_calls`, `mcp_tool_time_ms`, `acceptance_ms`, and `total_ms`; batch reports aggregate them and record wall time.
 - **Isolation & Safety Guarantees**:
-  - Single `/mcp/{secret_key}` endpoint with mandatory `task_id` routing in swarm mode (all MCP tool schemas advertise optional `task_id`; refresh/re-save your Custom App once in Gemini Web Developer Mode before using `--max-parallel > 1`).
+  - Single `/mcp/{secret_key}` endpoint with mandatory `task_id` routing in swarm mode (worker tool schemas advertise optional `task_id`; refresh/re-save your Custom App once in Gemini Web Developer Mode before using `--max-parallel > 1`).
+  - Host batch orchestration is restricted to non-Gemini-Web clients by both list filtering and call-time rejection; Gemini Web workers retain only task tools.
   - Fixed shared `base_head` pinned for the batch, with isolated worktrees enforcing write-root confinement even when `--unrestricted-fs` is enabled (`allow_unrestricted_fs = false` by default).
   - Automatic CDP tab leasing plus a browser UI dispatch lock to prevent concurrent prompt/upload collisions, per-task session files (`.mcp-trash/delegate-sessions/<task_id>.json`), and per-task leases, health tracking, and recovery.
   - `send_state_unknown` non-replay protection prevents automatic re-dispatch when a send operation's outcome is uncertain.

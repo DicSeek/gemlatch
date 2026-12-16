@@ -36,6 +36,139 @@ mod mcp_tests {
         (directory, McpServer::new(core, ExecutionGuard::new()))
     }
 
+    #[test]
+    fn json_tool_results_preserve_text_and_expose_structured_content() {
+        let success = super::super::ToolOutput::json(
+            serde_json::json!({"has_task": true, "task_id": "task_demo"}).to_string(),
+        )
+        .into_result();
+        let success = serde_json::to_value(success).unwrap();
+        assert_eq!(success["structuredContent"]["has_task"], true);
+        assert_eq!(success["structuredContent"]["task_id"], "task_demo");
+        assert!(success["content"][0]["text"].as_str().is_some());
+        assert_ne!(success["isError"], true);
+
+        let failure = super::super::ToolOutput::failure("task_id is missing", true).into_result();
+        let failure = serde_json::to_value(failure).unwrap();
+        assert_eq!(failure["isError"], true);
+        assert_eq!(failure["structuredContent"]["error"], "task_id is missing");
+        assert!(
+            failure["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("task_id is missing")
+        );
+    }
+
+    #[tokio::test]
+    async fn claimed_task_payload_includes_bounded_sanitized_batch_context() {
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("root");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/context.txt"),
+            "let token = \"context-value\";\n",
+        )
+        .unwrap();
+        let allowlist = directory.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+        let bus = std::sync::Arc::new(TaskBus::load(&root).unwrap());
+        let core = AgentTools::new(&root, allowlist)
+            .unwrap()
+            .with_task_bus(bus.clone());
+        let task = bus
+            .submit_task(SubmitTaskRequest {
+                prompt: "Inspect the provided context".into(),
+                mode: None,
+                constraints: Vec::new(),
+                acceptance_criteria: Vec::new(),
+                acceptance_commands: Vec::new(),
+                acceptance_cwd: None,
+                acceptance_timeout_sec: None,
+                max_acceptance_retries: None,
+                template: None,
+                context_files: vec!["src/context.txt".into()],
+                allowed_write_globs: Vec::new(),
+                forbidden_paths: Vec::new(),
+                managed: None,
+                lease_owner: None,
+                workspace_root: None,
+                review_feedback: None,
+                base_head: None,
+                batch_id: None,
+                batch_index: None,
+                allow_concurrent: false,
+                require_task_id: false,
+                force: false,
+            })
+            .unwrap();
+        let response = core.get_pending_task(crate::tools::GetPendingTaskArgs {
+            task_id: Some(task.task_id),
+        });
+        let payload: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(payload["context_files"][0], "src/context.txt");
+        assert_eq!(
+            payload["context"][0]["text"],
+            "let token = \"context-value\";\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn claimed_task_payload_omits_sensitive_batch_context() {
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(".env"), "GEMLATCH_TEST_SECRET=must-not-leak\n").unwrap();
+        let allowlist = directory.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+        let bus = std::sync::Arc::new(TaskBus::load(&root).unwrap());
+        let core = AgentTools::new(&root, allowlist)
+            .unwrap()
+            .with_task_bus(bus.clone());
+        let task = bus
+            .submit_task(SubmitTaskRequest {
+                prompt: "Inspect without leaking sensitive context".into(),
+                mode: None,
+                constraints: Vec::new(),
+                acceptance_criteria: Vec::new(),
+                acceptance_commands: Vec::new(),
+                acceptance_cwd: None,
+                acceptance_timeout_sec: None,
+                max_acceptance_retries: None,
+                template: Some(TaskTemplate::Recon),
+                context_files: vec![".env".into()],
+                allowed_write_globs: Vec::new(),
+                forbidden_paths: Vec::new(),
+                managed: None,
+                lease_owner: None,
+                workspace_root: None,
+                review_feedback: None,
+                base_head: None,
+                batch_id: None,
+                batch_index: None,
+                allow_concurrent: false,
+                require_task_id: false,
+                force: false,
+            })
+            .unwrap();
+        let response = core.get_pending_task(crate::tools::GetPendingTaskArgs {
+            task_id: Some(task.task_id),
+        });
+        assert!(!response.contains("must-not-leak"), "{response}");
+        let payload: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert!(
+            payload
+                .get("context")
+                .and_then(|v| v.as_array())
+                .is_none_or(Vec::is_empty),
+            "{payload}"
+        );
+        assert_eq!(
+            payload["context_omitted"][0]["reason"],
+            "missing or unavailable"
+        );
+    }
+
     #[tokio::test]
     async fn non_isolated_readonly_task_blocks_mutation_tools_but_keeps_reads_available() {
         use crate::task_bus::{FinalizeTaskRequest, TaskStatus};
@@ -760,7 +893,7 @@ mod mcp_tests {
     }
 
     #[test]
-    fn tool_definitions_advertise_task_id_on_every_tool() {
+    fn worker_tools_advertise_task_id_but_batch_orchestration_does_not() {
         let defs = crate::tools::tool_definitions_with_options(crate::tools::ToolOptions {
             allow_shell_exec: true,
             enable_delegate: true,
@@ -773,11 +906,22 @@ mod mcp_tests {
                 .get("properties")
                 .and_then(|v| v.as_object())
                 .unwrap_or_else(|| panic!("tool {} missing properties object", tool.name));
-            assert!(
-                props.contains_key("task_id"),
-                "tool {} missing task_id in inputSchema.properties",
-                tool.name
-            );
+            if matches!(
+                tool.name.as_ref(),
+                "batch_submit" | "batch_status" | "batch_wait" | "batch_cancel"
+            ) {
+                assert!(
+                    !props.contains_key("task_id"),
+                    "host batch tool {} must not inherit the worker task_id",
+                    tool.name
+                );
+            } else {
+                assert!(
+                    props.contains_key("task_id"),
+                    "worker tool {} missing task_id in inputSchema.properties",
+                    tool.name
+                );
+            }
         }
     }
 
