@@ -39,7 +39,7 @@ google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.gemlatch-chro
 gemlatch --root D:\path\to\your\project --allowlist .\allowlist.toml --key-file .\secret.key --enable-delegate
 ```
 
-默认不加 `--enable-delegate` 时仍保持 **8 工具（安全模式）/ 9 工具（`--enable-shell-exec`）**；开启后增加 worker 工具 `get_pending_task`、`report_task_done`，以及仅本机宿主可见的 `batch_submit`、`batch_status`、`batch_wait`、`batch_cancel`（共 14 工具；shell 与 `read_image` 分别额外增加）。也可在 `allowlist.toml` 中设置 `enable_delegate = true`。JSON 对象结果会同时保留原有文本块并设置 MCP `structuredContent`，方便宿主直接读取状态、失败原因与产物字段。
+默认不加 `--enable-delegate` 时仍保持 **9 工具（安全模式）/ 10 工具（`--enable-shell-exec`）**；开启后增加 worker 工具 `get_pending_task`、`report_task_done`，以及仅本机宿主/Web Lead 可见的 `batch_submit`、`batch_status`、`batch_wait`、`batch_cancel`、`batch_list`、`workspace_switch`（LocalHost 共 17 工具，Worker 11 工具，Web Lead 15 工具；shell 与 `read_image` 分别额外增加 1 个，LocalHost 最高 19 个）。也可在 `allowlist.toml` 中设置 `enable_delegate = true`。JSON 对象结果会同时保留原有文本块并设置 MCP `structuredContent`，方便宿主直接读取状态、失败原因与产物字段。
 
 > **重要提示**：
 > - **首次切换委派模式时刷新 MCP App**：Gemini Web Developer Mode 会缓存旧工具列表，请刷新并重新保存一次 Custom App。Gemini Web 来源只看到 worker 工具，4 个批次编排工具会在列表与调用两层同时拒绝。
@@ -122,7 +122,7 @@ gemlatch delegate --task-file .gemlatch/task.md --task-reasoning deep --new-chat
 当 Chrome 136+ 未以独立 `--user-data-dir` 开启 CDP `9222` 端口时，运行 `gemlatch doctor` 会定位到 `cdp_connection` 失败并给出可直接复制的启动 `Hint`：
 
 ```text
-[PASS] gateway: reachable on 127.0.0.1:3006 (version=0.6.6, tools=10, fs_mode=sandbox, root=D:\path\to\your\project)
+[PASS] gateway: reachable on 127.0.0.1:3006 (version=0.6.6, tools=11, fs_mode=sandbox, root=D:\path\to\your\project)
 [PASS] tunnel: active (ngrok, https://your-domain.ngrok-free.app)
 [PASS] delegate_mode: enable_delegate=true (get_pending_task & report_task_done active)
 [FAIL] cdp_connection: cannot connect to 127.0.0.1:9222: connection refused
@@ -137,7 +137,7 @@ Summary: 1 check(s) failed; resolve the Hint(s) above and re-run `gemlatch docto
 全部就绪时，`gemlatch doctor` 会输出完整 `[PASS]` 状态以及当前观测到的 `ui_mode`、`web_model`，并附带 `tunnel`（本地隧道轻量检测，未检测到时输出 `[WARN]` 而不阻塞退出码）与 `gemini_language`（检测页面 `lang` 属性，非 `en*` 时输出 `[WARN]` 提示切至 English (US)）两项检查：
 
 ```text
-[PASS] gateway: reachable on 127.0.0.1:3006 (version=0.6.6, tools=10, fs_mode=sandbox, root=D:\path\to\your\project)
+[PASS] gateway: reachable on 127.0.0.1:3006 (version=0.6.6, tools=11, fs_mode=sandbox, root=D:\path\to\your\project)
 [PASS] tunnel: active (ngrok, https://your-domain.ngrok-free.app)
 [PASS] delegate_mode: enable_delegate=true (get_pending_task & report_task_done active)
 [PASS] cdp_connection: connected to 127.0.0.1:9222 (2 page tab(s))
@@ -148,7 +148,7 @@ Summary: 1 check(s) failed; resolve the Hint(s) above and re-run `gemlatch docto
 Summary: all active checks passed (port=3006, cdp_port=9222, skip_cdp=false).
 ```
 
-上述示例启用 delegate、关闭 shell_exec/read_image，因此提供 10 个工具；实际数量随配置变化。
+上述示例启用 delegate、关闭 shell_exec/read_image，因此提供 11 个工具；实际数量随配置变化。
 
 ### 2.1 `--ui-mode` 与 `--web-model` 硬性门禁（Fail-Closed）
 
@@ -266,8 +266,8 @@ Web Lead 模式允许日常浏览器中的 Gemini 网页端（如 `@MY-Lead`）�
    gemlatch --root D:\path\to\your\project --allowlist .\allowlist.toml --enable-delegate --enable-web-lead --max-global-workers 4
    ```
 2. **注册两个独立 Custom MCP App**：
-   - **`@MY`（Worker）**：绑定 `https://<tunnel>/mcp/{secret_key}`（`.runtime/current-mcp-url.txt`），仅暴露 **10/11/12 个工具**（含 `get_pending_task` 与 `report_task_done`；隐藏并硬拒绝所有 `batch_*` 与 `workspace_switch`）。
-   - **`@MY-Lead`（Web Lead）**：绑定 `https://<tunnel>/mcp/lead/{lead_key}`（`.runtime/current-lead-mcp-url.txt`，使用独立 256-bit `lead.key`），暴露 **14/15/16 个工具**（含 `batch_submit`、`batch_status`、`batch_wait`、`batch_cancel`、`batch_list`、`workspace_switch`；隐藏并硬拒绝 `get_pending_task` 与 `report_task_done`）。
+   - **`@MY`（Worker）**：绑定 `https://<tunnel>/mcp/{secret_key}`（`.runtime/current-mcp-url.txt`），仅暴露 **11/12/13 个工具**（含 `get_pending_task` 与 `report_task_done`；隐藏并硬拒绝所有 `batch_*` 与 `workspace_switch`）。
+   - **`@MY-Lead`（Web Lead）**：绑定 `https://<tunnel>/mcp/lead/{lead_key}`（`.runtime/current-lead-mcp-url.txt`，使用独立 256-bit `lead.key`），暴露 **15/16/17 个工具**（含 `batch_submit`、`batch_status`、`batch_wait`、`batch_cancel`、`batch_list`、`workspace_switch`；Web Lead 上调用 `workspace_switch` 需开启 `--unrestricted-fs`；隐藏并硬拒绝 `get_pending_task` 与 `report_task_done`）。
 3. **浏览器物理隔离最佳实践**：
    - **日常浏览器（无 CDP 9222）**：仅使用 `@MY-Lead` 发起规划与批次编排。
    - **`Chrome-GemLatch`（独立 `--user-data-dir`，CDP 9222）**：仅运行 `@MY` worker，禁止在此浏览器中直接调用 `@MY-Lead`。同时网关内置防递归守卫，在 `batch_submit` 上拒绝 `depth >= 1` 或活跃 Worker `task_id`。

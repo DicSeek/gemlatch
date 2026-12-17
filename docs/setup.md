@@ -49,7 +49,7 @@ Produces `target/release/gemlatch.exe` (Windows) or `target/release/gemlatch` (L
 Runtime artifacts (`.runtime/secret.key`, `.runtime/lead.key`, `.runtime/current-mcp-url.txt`, `.runtime/current-lead-mcp-url.txt`, logs, PIDs) are stored under `.runtime/` (gitignored).
 
 ```powershell
-.\scripts\start.ps1 -Workspace "D:\path\to\your\project"                         # Default safe mode (8 tools, -Tunnel auto: prefers ngrok, else cloudflared)
+.\scripts\start.ps1 -Workspace "D:\path\to\your\project"                         # Default safe mode (9 tools, -Tunnel auto: prefers ngrok, else cloudflared)
 .\scripts\start.ps1 -Workspace "D:\path\to\your\project" -Tunnel ngrok           # Force ngrok (pass -NgrokDomain <domain> once to save to .runtime/ngrok-domain.txt)
 .\scripts\start.ps1 -Workspace "D:\path\to\your\project" -Tunnel cloudflared     # Force cloudflared Quick Tunnel
 .\scripts\start.ps1 -Workspace "D:\path\to\your\project" -EnableDelegate         # Subagent delegation (worker + host batch tools, -Tunnel auto; debug Chrome 9222)
@@ -91,10 +91,10 @@ Keep `--allowlist` outside `--root` (startup fails closed otherwise). If `./secr
 
 | Mode / Role | Base | `+ --enable-shell-exec` | `+ --enable-read-image` (both opt-ins) |
 |---|---|---|---|
-| Default safe mode (`/mcp/<key>`) | **8** | **9** | **10** |
-| Worker (`--enable-delegate`, `/mcp/<key>` via tunnel) | **10** | **11** | **12** |
-| Web Lead (`--enable-delegate --enable-web-lead`, `/mcp/lead/<lead_key>`) | **14** | **15** | **16** |
-| LocalHost (`--enable-delegate`, `http://127.0.0.1:3006/mcp/<key>`) | **16** | **17** | **18** |
+| Default safe mode (`/mcp/<key>`) | **9** | **10** | **11** |
+| Worker (`--enable-delegate`, `/mcp/<key>` via tunnel) | **11** | **12** | **13** |
+| Web Lead (`--enable-delegate --enable-web-lead`, `/mcp/lead/<lead_key>`) | **15** | **16** | **17** |
+| LocalHost (`--enable-delegate`, `http://127.0.0.1:3006/mcp/<key>`) | **17** | **18** | **19** |
 5. **Chat with `@<AppName>`**: mention `@<AppName>` **once per new conversation** to activate it (follow-up turns in the same chat do not need `@`; `gemlatch delegate --new-chat --mention <name>` handles activation and `--continue` skips `@`).
 
 ![Demo 1: @gemlatch local coding agent & official Allow/Deny card](images/demo-1-coding-agent.gif)

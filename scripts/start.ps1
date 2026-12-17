@@ -16,14 +16,14 @@ param(
     # Keep precheck verification enabled by default; set this only if one
     # region fails precheck while another edge connection is registered.
     [switch]$AllowPartialPrecheck,
-    # Opt into the unrestricted shell_exec tool (9 tools). Off by default:
-    # the gateway then runs in safe mode with 8 tools and rejects shell_exec.
+    # Opt into the unrestricted shell_exec tool (10 tools). Off by default:
+    # the gateway then runs in safe mode with 9 tools and rejects shell_exec.
     [switch]$EnableShellExec,
     # Opt into delegation task bus tools (get_pending_task, report_task_done, batch_*, workspace_switch).
     [switch]$EnableDelegate,
     # Opt into Web Lead Mode (--enable-web-lead; requires -EnableDelegate). Off by default.
     [switch]$EnableWebLead,
-    # Rotate lead.key atomically during startup (only valid with -EnableWebLead).
+    # Rotate lead.key atomically during startup (works with -EnableWebLead or standalone while keeping Web Lead off).
     [switch]$RotateLeadKey,
     # Optional custom path for lead.key (defaults to .runtime\lead.key).
     [string]$LeadKeyFile = '',
@@ -224,7 +224,7 @@ try {
         Write-Host "Saved static ngrok domain ($cleanDomain) to $ngrokDomainFile for future start.bat / start-delegate.bat runs." -ForegroundColor Cyan
     }
     $previousKey = if (Test-Path -LiteralPath $keyFile -PathType Leaf) { Get-PrivateKey } else { $null }
-    $previousLeadKey = if ($EnableWebLead -and (Test-Path -LiteralPath $leadKeyFile -PathType Leaf)) { Get-PrivateKey -Path $leadKeyFile -Label 'lead.key' } else { $null }
+    $previousLeadKey = if (($EnableWebLead -or $RotateLeadKey) -and (Test-Path -LiteralPath $leadKeyFile -PathType Leaf)) { Get-PrivateKey -Path $leadKeyFile -Label 'lead.key' } else { $null }
 
     # Stop only this gateway/tunnel pair, never unrelated processes.
     & (Join-Path $PSScriptRoot 'stop.ps1') -Port $Port
@@ -252,7 +252,10 @@ try {
     if ($EnableShellExec) { $arguments += '--enable-shell-exec' }
     if ($EnableDelegate) { $arguments += '--enable-delegate' }
     if ($EnableWebLead) {
-        $arguments += @('--enable-web-lead', '--lead-key-file', ('"{0}"' -f $leadKeyFile))
+        $arguments += '--enable-web-lead'
+    }
+    if ($EnableWebLead -or $RotateLeadKey) {
+        $arguments += @('--lead-key-file', ('"{0}"' -f $leadKeyFile))
         if ($RotateLeadKey) { $arguments += '--rotate-lead-key' }
     }
     if ($PSBoundParameters.ContainsKey('MaxGlobalWorkers')) {
@@ -285,7 +288,7 @@ try {
     $key = Get-PrivateKey
     if ($RotateKey -and $null -ne $previousKey -and $key -ceq $previousKey) { throw 'Key rotation did not change the key.' }
     $leadKey = $null
-    if ($EnableWebLead) {
+    if ($EnableWebLead -or $RotateLeadKey) {
         $leadKey = Get-PrivateKey -Path $leadKeyFile -Label 'lead.key'
         if ($leadKey -ceq $key) { throw 'lead.key must be distinct from secret.key.' }
         if ($RotateLeadKey -and $null -ne $previousLeadKey -and $leadKey -ceq $previousLeadKey) { throw 'Lead key rotation did not change lead.key.' }
@@ -422,6 +425,8 @@ try {
         $leadTemp = "$leadUrlFile.tmp"
         [IO.File]::WriteAllText($leadTemp, "$leadEndpoint`r`n", $utf8)
         Move-Item -LiteralPath $leadTemp -Destination $leadUrlFile -Force
+    } elseif (Test-Path -LiteralPath $leadUrlFile -PathType Leaf) {
+        Remove-Item -LiteralPath $leadUrlFile -Force
     }
     Write-Host ''
     Write-Host '=== Private MCP endpoints (treat complete URLs as passwords) ===' -ForegroundColor Cyan

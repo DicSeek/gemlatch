@@ -43,10 +43,10 @@ Windows 一键 PowerShell 脚本（`start.ps1` / `stop.ps1` / `rotate-key.ps1`�
 
 1. **通过 HTTPS 暴露本地网关**：启动 `gemlatch`（默认端口 `3006`）并运行 `ngrok http 127.0.0.1:3006`（或 `cloudflared tunnel --url http://127.0.0.1:3006`），将域名与首次启动自动生成的 43 位密钥（手动运行位于 `./secret.key`，Windows `start.bat` / `scripts/start.ps1` 位于 `.runtime/secret.key`）拼为 `https://<你的域名>/mcp/<key>`。
 2. **打开 Gemini 网页端 Developer Mode**：将 Google 账号语言设为 English (US)，打开 [gemini.google.com](https://gemini.google.com)，在左侧边栏 **Preferences** 下进入 `</> Developer Mode`。
-3. **添加 Custom MCP App**：填入完整 `https://.../mcp/<key>`、协议选 `Streamable HTTP` 并保存——默认安全模式应识别到 **8 个工具**（加 `--enable-shell-exec` 为 `9` 个，加 `--enable-delegate` 的 **Worker** 端点为 `10` 个，再加 `--enable-read-image` 最高 `12` 个）。启用 `--enable-web-lead` 后，**Web Lead** 端点（`/mcp/lead/<lead_key>`）暴露 **14/15/16 个工具**（含编排与 Lead 工具，隐藏 worker 领单工具），已验证本机回环的 **LocalHost**（`http://127.0.0.1:3006/mcp/<key>`）可见全部 **16/17/18 个工具**。
+3. **添加 Custom MCP App**：填入完整 `https://.../mcp/<key>`、协议选 `Streamable HTTP` 并保存——默认安全模式应识别到 **9 个工具**（加 `--enable-shell-exec` 为 `10` 个，加 `--enable-delegate` 的 **Worker** 端点为 `11` 个，再加 `--enable-read-image` 最高 `13` 个）。启用 `--enable-web-lead` 后，**Web Lead** 端点（`/mcp/lead/<lead_key>`）暴露 **15/16/17 个工具**（含编排与 Lead 工具，隐藏 worker 领单工具），已验证本机回环的 **LocalHost**（`http://127.0.0.1:3006/mcp/<key>`）可见全部 **17/18/19 个工具**。
 4. **跑通首个本地 Coding Agent 任务**：新开对话输入一次 `@<你的应用名>` 激活（同一会话后续无需重复 `@`），让 Gemini 调用 `workspace_snapshot` 或 `code_outline` 分析代码；写操作会自动弹原生 **Allow / Deny** 确认卡片。
 5. **跑通首个子代理任务（可选）**：加 `--enable-delegate` 启动网关，以 `--remote-debugging-port=9222 --user-data-dir=<独立目录>` 启动已登录 Gemini 的 Chrome，运行 `gemlatch delegate --task-file task.md --mention <应用名> --new-chat --format json`。
-6. **接入主 Agent 自动外包**：运行 `gemlatch install-rule --agent antigravity --mention <应用名>`（同样支持 `claude` / `cursor`，自动写入对应规则位置并填入绝对路径与 App 名），随后在主 Agent 中**新开一个对话**即可自动生效。Windows 可直接双击 `start-delegate.bat` 同时启动模式二网关并自动拉起调试版 Chrome（首次从 8 工具切到 10 工具需在 Developer Mode 刷新保存一次）。
+6. **接入主 Agent 自动外包**：运行 `gemlatch install-rule --agent antigravity --mention <应用名>`（同样支持 `claude` / `cursor`，自动写入对应规则位置并填入绝对路径与 App 名），随后在主 Agent 中**新开一个对话**即可自动生效。Windows 可直接双击 `start-delegate.bat` 同时启动模式二网关并自动拉起调试版 Chrome（首次从 9 工具切到 11 工具需在 Developer Mode 刷新保存一次）。
 
 > [!IMPORTANT]
 > - **在 Gemini 网页端必须 `@<你的应用名>` 才会调用 MCP 工具**：每次在 Gemini 网页端**新开对话**时，首条消息务必输入 `@<你的应用名>`（你在 Developer Mode 里填的 Custom MCP App 名称）激活工具，否则 Gemini 不会调用本地工具；同一对话内后续追问无需重复 `@`。子代理模式（`delegate` / `install-rule`）请在 `--mention <应用名>` 中填同一个名字（不带 `@`）。
@@ -59,7 +59,7 @@ Windows 一键 PowerShell 脚本（`start.ps1` / `stop.ps1` / `rotate-key.ps1`�
 
 ### 本地 Coding Agent（默认安全模式）
 
-通过官方 Streamable HTTP MCP 与 Gemini 网页端讨论本地仓库，零浏览器自动化。默认模式在 `--root` 下开放 **8 个沙箱工具**，包括用 `safe_patch`（`create: true`）新建文件、用 `scoped_exec` 执行白名单命令，以及用 `rollback_last` 从原子快照恢复。运行 `gemlatch workspace set <dir>` 无需重启即可切换项目。详见 [docs/reference.md](docs/reference.md)。
+通过官方 Streamable HTTP MCP 与 Gemini 网页端讨论本地仓库，零浏览器自动化。默认模式在 `--root` 下开放 **9 个沙箱工具**，包括 `code_context`、用 `safe_patch`（`create: true`）新建文件、用 `scoped_exec` 执行白名单命令，以及用 `rollback_last` 从原子快照恢复。运行 `gemlatch workspace set <dir>` 无需重启即可切换项目。详见 [docs/reference.md](docs/reference.md)。
 
 - **保留协议结构的密钥脱敏**在 v0.6.0 中默认开启，由 `[redaction]` 在 `allowlist.toml` 中配置。读取工具默认拒绝打开 `.env*`、`id_rsa*`、`*.pem`、`*.key` 等敏感文件。`safe_patch` 拒绝引入 `[REDACTED` 占位符的写入。
 - **写入围栏**通过 `safe_patch` 应用 `allowed_write_globs` 和 `forbidden_paths`。需要**乐观并发控制**时，将 `batch_read` 的 `sha256:<16hex>` 文件头中的 16 位十六进制值传给 `expected_sha256`，可在整批写入前拒绝基于旧版本的修改。
@@ -114,9 +114,9 @@ gemlatch task batch-cancel <batch-id> --abort-inflight
 
 - **安全默认（Safe-by-Default）**：默认关闭，仅在显式传入 `--enable-web-lead`（且同时开启 `--enable-delegate`）时启用；未开启时 `/mcp/lead/*` 始终返回 HTTP `404`，行为与 `v0.7.2` 完全一致。
 - **三角色物理隔离（双端点 + 双 256-bit 密钥）**：
-  - **`LocalHost`**（`http://127.0.0.1:3006/mcp/{secret_key}`）：仅限已验证本机回环与本地头。暴露全部工具（worker + 编排 + Lead，共 **16/17/18 个**），零配置变更。
-  - **`WebLead`**（`https://<tunnel>/mcp/lead/{lead_key}`，日常浏览器 `@MY-Lead`）：使用独立 256-bit `lead.key`（完整 URL 保存于 `.runtime/current-lead-mcp-url.txt`）。活跃蜂群期间只读工具可不带 `task_id`（或传入活跃 `task_id` 透传只读 worktree）；当全部活跃 worker 均处于隔离模式时可执行主仓写/命令操作；包含 `batch_submit`、`batch_status`、`batch_wait`（25s 长轮询并附 `recommended_next_action`）、`batch_cancel`、`batch_list` 与 `workspace_switch`（共 **14/15/16 个工具**）。Worker 领单/回报工具（`get_pending_task`、`report_task_done`）对 Web Lead 隐藏并硬拒绝。
-  - **`Worker`**（`https://<tunnel>/mcp/{secret_key}`，`Chrome-GemLatch` CDP 9222 `@MY`）：仅暴露读写及 `get_pending_task` / `report_task_done`（共 **10/11/12 个工具**）。所有 `batch_*` 与 `workspace_switch` 隐藏并硬拒绝；防递归深度守卫在 `batch_submit` 上拒绝 `depth >= 1` 或活跃 Worker `task_id`。
+  - **`LocalHost`**（`http://127.0.0.1:3006/mcp/{secret_key}`）：仅限已验证本机回环与本地头。暴露全部工具（worker + 编排 + Lead，共 **17/18/19 个**），零配置变更。
+  - **`WebLead`**（`https://<tunnel>/mcp/lead/{lead_key}`，日常浏览器 `@MY-Lead`）：使用独立 256-bit `lead.key`（完整 URL 保存于 `.runtime/current-lead-mcp-url.txt`）。活跃蜂群期间只读工具可不带 `task_id`（或传入活跃 `task_id` 透传只读 worktree）；当全部活跃 worker 均处于隔离模式时可执行主仓写/命令操作；包含 `batch_submit`、`batch_status`、`batch_wait`（25s 长轮询并附 `recommended_next_action`）、`batch_cancel`、`batch_list` 与 `workspace_switch`（共 **15/16/17 个工具**）。Worker 领单/回报工具（`get_pending_task`、`report_task_done`）对 Web Lead 隐藏并硬拒绝。
+  - **`Worker`**（`https://<tunnel>/mcp/{secret_key}`，`Chrome-GemLatch` CDP 9222 `@MY`）：仅暴露读写及 `get_pending_task` / `report_task_done`（共 **11/12/13 个工具**）。所有 `batch_*` 与 `workspace_switch` 隐藏并硬拒绝；防递归深度守卫在 `batch_submit` 上拒绝 `depth >= 1` 或活跃 Worker `task_id`。
 - **全局并发上限与跨项目调度**：`--max-global-workers <1..=8>`（默认 `4`）在 `LocalHost` 批次、`WebLead` 批次与独立 `--concurrent` 任务间共享全局并发上限。`batch_submit` 支持顶层与单项 `workspace_root`（需 `--unrestricted-fs` 或允许根策略）并自动标记 `origin`（`local_host` | `web_lead`）。
 
 ```powershell
@@ -133,7 +133,7 @@ gemlatch --root /path/to/your/project --enable-delegate --enable-web-lead --max-
 | 文档 | 说明 |
 |---|---|
 | [docs/setup.md](docs/setup.md) | 预编译包、源码构建、Windows 脚本、ngrok/cloudflared 隧道、Gemini 绑定步骤、测试与排障 |
-| [docs/reference.md](docs/reference.md) | 双模式架构、8 个默认与 4 个选配工具、`allowlist.toml` 与 `extra_read_roots`、密钥脱敏、写入围栏、比较并交换（CAS）、符号摘要与预检 |
+| [docs/reference.md](docs/reference.md) | 双模式架构、9 个默认与 10 个选配工具、`allowlist.toml` 与 `extra_read_roots`、密钥脱敏、写入围栏、比较并交换（CAS）、符号摘要与预检 |
 | [docs/delegate-guide.md](docs/delegate-guide.md) | Chrome 136 CDP 配置、`--ui-mode` 与 `--web-model` 门禁、验收、交叉审查、批量队列、`--isolate`、`--detach` 与 `wait`、退出码（含 `15`）和 `selectors.toml` |
 | [docs/internal/cdp-findings.md](docs/internal/cdp-findings.md) | 内部开发参考：Chrome CDP 协议契约与 Gemini Web DOM 选择器基线 |
 | [examples/README.md](examples/README.md) | 多语言 `allowlist` 变体、宿主 Agent 委派规则与派单脚本模板说明 |

@@ -91,7 +91,7 @@ if not "%RC%"=="0" (
         )
     )
     echo.
-    echo [提示] 首次从模式一（8 工具）切换到模式二（16 工具；含可选工具最多 18 工具）时，请回 Gemini 网页端 Developer Mode 点一次编辑/保存刷新。
+    echo [提示] 首次从模式一（9 工具）切换到模式二（17 工具；含可选工具最多 19 工具）时，请回 Gemini 网页端 Developer Mode 点一次编辑/保存刷新。
     echo [提示] 如传入 -EnableWebLead，请将 .runtime\current-lead-mcp-url.txt 配置到独立 Lead 会话，勿与 Worker URL 混用。
     echo [提示] 可运行 .\gemlatch.exe doctor 一键核验全链路。
 )
