@@ -987,4 +987,47 @@ async fn workspace_switch_preserves_dual_key_redaction_and_rejects_lead_key_insi
     let (status, axum::Json(body)) = manager.switch_root(&root_with_lead).await.unwrap_err();
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     assert_eq!(body["error"], "lead_key_file_inside_root");
+
+    // Switching directly onto a parent directory containing protected files (even if
+    // unrestricted_fs were true) or a protected runtime directory must return 400 protected_path.
+    let runtime_dir = dir.path().join(".runtime");
+    fs::create_dir_all(&runtime_dir).unwrap();
+    let mut unrestricted_protected = manager.protected_paths.clone();
+    unrestricted_protected.push(runtime_dir.clone());
+    let unrestricted_tools = AgentTools::new_with_options(
+        &root1,
+        &manager.allowlist_path,
+        true,
+        unrestricted_protected.clone(),
+    )
+    .unwrap();
+    let unrestricted_manager = WorkspaceManager {
+        workspace_lock: std::sync::Mutex::new(std::collections::HashMap::new()),
+        current: Arc::new(std::sync::RwLock::new(Arc::new(unrestricted_tools))),
+        task_tools: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+        switch_lock: tokio::sync::Mutex::new(()),
+        allowlist_path: manager.allowlist_path.clone(),
+        key_file_path: manager.key_file_path.clone(),
+        lead_key_file_path: manager.lead_key_file_path.clone(),
+        allow_shell_exec: false,
+        enable_delegate: false,
+        enable_web_lead: true,
+        max_global_workers: 4,
+        allow_read_image: false,
+        unrestricted_fs: true,
+        protected_paths: unrestricted_protected,
+        cli_read_roots: Vec::new(),
+        allow_broad_read_root: false,
+        no_redact: false,
+        redaction_keys: manager.redaction_keys.clone(),
+        runtime: None,
+    };
+    let (status, axum::Json(body)) = unrestricted_manager
+        .switch_root(&runtime_dir)
+        .await
+        .unwrap_err();
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "protected_path");
+    drop(manager);
+    unrestricted_manager.switch_root(&root2).await.unwrap();
 }

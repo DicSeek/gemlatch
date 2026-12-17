@@ -171,6 +171,7 @@ async fn run(cli: Cli) -> AppResult<()> {
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, cli.port)).await?;
     let address = listener.local_addr()?;
     let key = load_key(&key_file, cli.rotate_key)?;
+    let mut redaction_keys = vec![key.as_str().to_owned()];
     let lead_key = if cli.enable_web_lead {
         let lead = load_key(&lead_key_file, cli.rotate_lead_key)?;
         if lead.matches(key.as_str()) {
@@ -178,6 +179,7 @@ async fn run(cli: Cli) -> AppResult<()> {
                 io::Error::other("lead.key must not have the same value as secret.key").into(),
             );
         }
+        redaction_keys.push(lead.as_str().to_owned());
         Some(lead)
     } else if cli.rotate_lead_key {
         let rotated = load_key(&lead_key_file, true)?;
@@ -187,14 +189,11 @@ async fn run(cli: Cli) -> AppResult<()> {
             )
             .into());
         }
+        redaction_keys.push(rotated.as_str().to_owned());
         None
     } else {
         None
     };
-    let mut redaction_keys = vec![key.as_str().to_owned()];
-    if let Some(lead) = &lead_key {
-        redaction_keys.push(lead.as_str().to_owned());
-    }
     let redaction_refs: Vec<&str> = redaction_keys.iter().map(String::as_str).collect();
     let tools = tools.with_redaction_secrets(cli.no_redact, &redaction_refs)?;
     let runtime = if enable_delegate {

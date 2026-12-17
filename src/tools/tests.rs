@@ -1649,4 +1649,85 @@ mod mcp_tests {
             "main-updated-by-lead\n"
         );
     }
+
+    #[tokio::test]
+    async fn web_lead_get_tool_hides_worker_delegate_tools_and_blocks_sandbox_switch_and_legacy_isolation()
+     {
+        use crate::local_request::RequestRole;
+
+        let (dir, server, _bus) = delegate_server();
+        let lead_server = server.with_endpoint_role(RequestRole::WebLead);
+
+        // 1. ServerHandler::get_tool hides get_pending_task and report_task_done on WebLead.
+        assert!(lead_server.get_tool("get_pending_task").is_none());
+        assert!(lead_server.get_tool("report_task_done").is_none());
+        assert!(lead_server.get_tool("workspace_snapshot").is_some());
+        assert!(lead_server.get_tool("batch_submit").is_some());
+
+        // 2. WebLead workspace_switch is rejected in sandbox mode (!unrestricted_fs).
+        let cancel = CancellationToken::new();
+        let mut switch_args = serde_json::Map::new();
+        switch_args.insert(
+            "root".into(),
+            serde_json::json!(dir.path().to_str().unwrap()),
+        );
+        let switch_resp = lead_server
+            .guarded_call_as(
+                CallToolRequestParams::new("workspace_switch").with_arguments(switch_args),
+                cancel.clone(),
+                RequestRole::WebLead,
+            )
+            .await
+            .unwrap();
+        let switch_wire = serde_json::to_value(ServerResult::from(switch_resp)).unwrap();
+        assert_eq!(switch_wire["isError"], true, "{switch_wire}");
+        assert_eq!(
+            switch_wire["structuredContent"]["error"], "workspace_switch_forbidden",
+            "{switch_wire}"
+        );
+
+        // 3. WebLead main-repo safe_patch is rejected with workspace_lease_conflict when
+        // default_core is swapped to a legacy isolated worktree (isolation_branch.is_some()).
+        let iso_dir = tempdir().unwrap();
+        let iso_root = iso_dir.path().join("worktree");
+        fs::create_dir_all(&iso_root).unwrap();
+        fs::write(iso_root.join("file.txt"), "before\n").unwrap();
+        let allowlist = iso_dir.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+        let isolated_core = AgentTools::new(&iso_root, &allowlist)
+            .unwrap()
+            .with_delegate(true)
+            .unwrap()
+            .with_isolation("gemlatch/legacy-task".into(), None);
+        let isolated_server = McpServer::new(isolated_core, ExecutionGuard::new())
+            .with_endpoint_role(RequestRole::WebLead);
+
+        let mut patch_args = serde_json::Map::new();
+        patch_args.insert(
+            "edits".into(),
+            serde_json::json!([{
+                "path": "file.txt",
+                "old_str": "before",
+                "new_str": "after"
+            }]),
+        );
+        let patch_resp = isolated_server
+            .guarded_call_as(
+                CallToolRequestParams::new("safe_patch").with_arguments(patch_args),
+                cancel,
+                RequestRole::WebLead,
+            )
+            .await
+            .unwrap();
+        let patch_wire = serde_json::to_value(ServerResult::from(patch_resp)).unwrap();
+        assert_eq!(patch_wire["isError"], true, "{patch_wire}");
+        assert_eq!(
+            patch_wire["structuredContent"]["error"], "workspace_lease_conflict",
+            "{patch_wire}"
+        );
+        assert_eq!(
+            fs::read_to_string(iso_root.join("file.txt")).unwrap(),
+            "before\n"
+        );
+    }
 }

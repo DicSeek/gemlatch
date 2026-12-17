@@ -4504,3 +4504,228 @@ async fn dual_lead_concurrent_batches_respect_global_worker_cap_and_origin() {
     assert_eq!(cancel_sc["cancelled_by"], "local_host", "{cancel_rpc}");
     assert_eq!(cancel_sc["batch"]["status"], "cancelled", "{cancel_rpc}");
 }
+
+#[tokio::test]
+async fn web_lead_cross_workspace_max_parallel_one_sandbox_switch_and_wait_timeout() {
+    // 1. Unrestricted WebLead gateway: cross-workspace batch_submit with max_parallel = 1
+    // must route worker edits to repo_b (not repo_a), not leak task_tools, and allow workspace_switch afterwards.
+    let gw = GatewayGuard::spawn_with_options(GatewayOptions {
+        unrestricted_fs: true,
+        enable_web_lead: true,
+        ..Default::default()
+    })
+    .await;
+    let base_a = init_git_repo(gw.root());
+
+    let repo_b_dir = tempdir().unwrap();
+    let repo_b = repo_b_dir.path().to_path_buf();
+    fs::write(repo_b.join("repo_b_only.txt"), "repo B base\n").unwrap();
+    let base_b = init_git_repo(&repo_b);
+    assert_ne!(base_a, base_b);
+
+    let active_now = Arc::new(AtomicUsize::new(0));
+    let peak_active = Arc::new(AtomicUsize::new(0));
+    let cdp = MockSwarmCdp::spawn(
+        gw.port,
+        gw.key.clone(),
+        SwarmScenario::DualLeadGlobalCap {
+            active_now: active_now.clone(),
+            peak_active: peak_active.clone(),
+        },
+    )
+    .await;
+    let lead_path = format!("/mcp/lead/{}", gw.lead_key());
+
+    let sub_rpc = mcp_call_path(
+        gw.port,
+        &lead_path,
+        1,
+        "batch_submit",
+        json!({
+            "workspace_root": repo_b.to_str().unwrap(),
+            "manifest": {
+                "tasks": [
+                    {"id": "b_single", "prompt": "cross_single_work", "access": "write"}
+                ]
+            },
+            "max_parallel": 1,
+            "cdp_port": cdp.cdp_port
+        }),
+        TUNNEL_HEADERS,
+    )
+    .await;
+    assert_ne!(sub_rpc["result"]["isError"], true, "{sub_rpc}");
+    let sub_sc = &sub_rpc["result"]["structuredContent"];
+    let batch_id = sub_sc["batch_id"].as_str().unwrap().to_owned();
+    let mut token = sub_sc["next_token"].as_str().map(str::to_owned);
+    let mut done_sc = None;
+    for step in 0..30u64 {
+        let mut args = json!({"batch_id": batch_id, "timeout_ms": 5_000});
+        if let Some(t) = &token {
+            args["after_token"] = t.clone().into();
+        }
+        let waited = mcp_call_path(
+            gw.port,
+            &lead_path,
+            10 + step,
+            "batch_wait",
+            args,
+            TUNNEL_HEADERS,
+        )
+        .await;
+        assert_ne!(waited["result"]["isError"], true, "{waited}");
+        let sc = waited["result"]["structuredContent"].clone();
+        token = sc["next_token"].as_str().map(str::to_owned);
+        if sc["status"] == "completed" {
+            done_sc = Some(sc);
+            break;
+        }
+    }
+    let done_sc = done_sc.expect("cross-workspace max_parallel=1 batch must complete");
+    assert_eq!(done_sc["completed_count"], 1, "{done_sc}");
+    assert!(
+        cdp.state.lock().unwrap().scenario_errors.is_empty(),
+        "{:?}",
+        cdp.state.lock().unwrap().scenario_errors
+    );
+    let res = &done_sc["results"][0];
+    let commit_sha = res["artifacts"]["commit_sha"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected isolated commit_sha in {done_sc}"));
+    let parent_sha = String::from_utf8(git_in(&repo_b, &["rev-parse", &format!("{commit_sha}^")]))
+        .unwrap()
+        .trim()
+        .to_owned();
+    assert_eq!(
+        parent_sha, base_b,
+        "max_parallel=1 cross-workspace commit must be based on repo_b ({base_b}), not repo_a ({base_a})"
+    );
+    assert!(
+        !gw.root().join("cross_single_work.txt").exists(),
+        "repo_a must not be modified by repo_b worker"
+    );
+
+    // workspace_switch must succeed immediately afterwards (no leaked task_tools or lease).
+    let repo_c_dir = tempdir().unwrap();
+    let switched = mcp_call_path(
+        gw.port,
+        &lead_path,
+        50,
+        "workspace_switch",
+        json!({"root": repo_c_dir.path().to_str().unwrap()}),
+        TUNNEL_HEADERS,
+    )
+    .await;
+    assert_ne!(
+        switched["result"]["isError"], true,
+        "workspace_switch after cross-workspace max_parallel=1 batch must succeed: {switched}"
+    );
+    assert_eq!(switched["result"]["structuredContent"]["ok"], true);
+
+    // 2. batch_wait on an active slow batch returns timed_out: true and recommended_next_action: "yield_to_user".
+    let slow_cdp = MockSwarmCdp::spawn(gw.port, gw.key.clone(), SwarmScenario::SlowForCancel).await;
+    let slow_sub = mcp_call_path(
+        gw.port,
+        &lead_path,
+        60,
+        "batch_submit",
+        json!({
+            "workspace_root": repo_b.to_str().unwrap(),
+            "manifest": {
+                "defaults": {"isolate": true},
+                "tasks": [{"id": "slow_wait", "prompt": "SLOW_WAIT_TIMEOUT", "access": "write"}]
+            },
+            "max_parallel": 1,
+            "cdp_port": slow_cdp.cdp_port
+        }),
+        TUNNEL_HEADERS,
+    )
+    .await;
+    assert_ne!(slow_sub["result"]["isError"], true, "{slow_sub}");
+    let slow_batch_id = slow_sub["result"]["structuredContent"]["batch_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Wait briefly so the batch enters running state, then wait with unchanged token and short timeout.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let status_rpc = mcp_call_path(
+        gw.port,
+        &lead_path,
+        61,
+        "batch_status",
+        json!({"batch_id": slow_batch_id}),
+        TUNNEL_HEADERS,
+    )
+    .await;
+    let current_token = status_rpc["result"]["structuredContent"]["next_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut timed_out_sc = None;
+    let mut poll_token = current_token;
+    for attempt in 0..5u64 {
+        let wait_rpc = mcp_call_path(
+            gw.port,
+            &lead_path,
+            62 + attempt,
+            "batch_wait",
+            json!({
+                "batch_id": slow_batch_id,
+                "after_token": poll_token,
+                "timeout_ms": 400
+            }),
+            TUNNEL_HEADERS,
+        )
+        .await;
+        assert_ne!(wait_rpc["result"]["isError"], true, "{wait_rpc}");
+        let sc = wait_rpc["result"]["structuredContent"].clone();
+        if sc["timed_out"] == true {
+            timed_out_sc = Some(sc);
+            break;
+        }
+        if let Some(next) = sc["next_token"].as_str() {
+            poll_token = next.to_owned();
+        }
+    }
+    let timed_out_sc = timed_out_sc.expect("batch_wait must report timed_out=true on slow batch");
+    assert_eq!(timed_out_sc["timed_out"], true, "{timed_out_sc}");
+    assert_eq!(
+        timed_out_sc["recommended_next_action"], "yield_to_user",
+        "{timed_out_sc}"
+    );
+    let _ = mcp_call_path(
+        gw.port,
+        &lead_path,
+        70,
+        "batch_cancel",
+        json!({"batch_id": slow_batch_id, "abort_inflight": true}),
+        TUNNEL_HEADERS,
+    )
+    .await;
+
+    // 3. Sandbox gateway (without --unrestricted-fs) rejects WebLead workspace_switch.
+    let sandbox_gw = GatewayGuard::spawn_with_options(GatewayOptions {
+        unrestricted_fs: false,
+        enable_web_lead: true,
+        ..Default::default()
+    })
+    .await;
+    let sandbox_lead_path = format!("/mcp/lead/{}", sandbox_gw.lead_key());
+    let denied_switch = mcp_call_path(
+        sandbox_gw.port,
+        &sandbox_lead_path,
+        80,
+        "workspace_switch",
+        json!({"root": repo_c_dir.path().to_str().unwrap()}),
+        TUNNEL_HEADERS,
+    )
+    .await;
+    assert_eq!(
+        denied_switch["result"]["isError"], true,
+        "sandbox WebLead workspace_switch must be rejected: {denied_switch}"
+    );
+    assert_eq!(
+        denied_switch["result"]["structuredContent"]["error"], "workspace_switch_forbidden",
+        "{denied_switch}"
+    );
+}

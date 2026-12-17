@@ -15,8 +15,9 @@ use crate::guard::truncate_utf8;
 use crate::local_http::{LocalHttpError, get_json, post_json};
 use crate::metrics::{BatchMetrics, TaskMetrics};
 use crate::runtime_state::{
-    BATCH_CHECKPOINT_SCHEMA_VERSION, BatchCheckpoint, BatchCheckpointItem, ManagedTaskRequest,
-    WorkspaceLock, new_managed_id, process_identity, unix_now, validate_batch_id,
+    BATCH_CHECKPOINT_SCHEMA_VERSION, BatchCheckpoint, BatchCheckpointItem, BatchOrigin,
+    ManagedTaskRequest, WorkspaceLock, new_managed_id, process_identity, unix_now,
+    validate_batch_id,
 };
 use crate::sandbox::{SandboxPath, strip_verbatim_prefix};
 use crate::task_bus::{McpHeartbeat, TaskTemplate};
@@ -365,11 +366,9 @@ pub fn prepare_batch_submission(
         }
         Ok(canonical)
     };
-    let top_level_root = if let Some(raw) = manifest
-        .workspace_root
-        .as_deref()
+    let top_level_root = if let Some(raw) = workspace_root_override
+        .or(manifest.workspace_root.as_deref())
         .or(manifest.defaults.workspace.as_deref())
-        .or(workspace_root_override)
     {
         resolve_root(raw, "batch")?
     } else {
@@ -393,8 +392,8 @@ pub fn prepare_batch_submission(
             .workspace
             .as_deref()
             .or(plan.defaults.workspace.as_deref())
-            .or(plan.workspace_root.as_deref())
-            .or(workspace_root_override);
+            .or(workspace_root_override)
+            .or(plan.workspace_root.as_deref());
         let resolved = if let Some(raw) = raw {
             resolve_root(raw, &label)?
         } else {
@@ -1673,6 +1672,7 @@ fn build_item_delegate_options(
     environment_models: &[String],
     environment_ui_mode: Option<&str>,
     pinned_base_head: Option<&str>,
+    force_concurrent: bool,
     cancel_token: Option<CancellationToken>,
 ) -> (super::DelegateOptions, usize, String) {
     let explicit_models = task
@@ -1770,7 +1770,7 @@ fn build_item_delegate_options(
             )
         };
 
-    let allow_concurrent = plan.swarm;
+    let allow_concurrent = plan.swarm || force_concurrent;
     let launch_stagger_ms = if allow_concurrent {
         std::env::var("GEMLATCH_SWARM_STAGGER_MS")
             .ok()
@@ -2356,12 +2356,21 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
         })
         .or_else(|| plan.defaults.workspace.clone())
         .or_else(|| health_root.clone());
+    let all_read_only = !plan.tasks.is_empty()
+        && plan
+            .tasks
+            .iter()
+            .all(|task| task.effective_access == TaskAccess::ReadOnly);
     if let Some(root) = &report_workspace_root {
         let original = match fs::canonicalize(root) {
             Ok(root) => strip_verbatim_prefix(root),
             Err(e) => return invalid(format!("cannot resolve batch workspace: {e}")),
         };
-        if plan.swarm && !unrestricted_fs && health_canonical.as_ref() != Some(&original) {
+        if plan.swarm
+            && !unrestricted_fs
+            && !all_read_only
+            && health_canonical.as_ref() != Some(&original)
+        {
             return batch_error(
                 &cli,
                 DelegateError::new(
@@ -2392,7 +2401,11 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                     ));
                 }
             };
-            if plan.swarm && !unrestricted_fs && health_canonical.as_ref() != Some(&resolved) {
+            if plan.swarm
+                && !unrestricted_fs
+                && task.effective_access != TaskAccess::ReadOnly
+                && health_canonical.as_ref() != Some(&resolved)
+            {
                 return batch_error(
                     &cli,
                     DelegateError::new(
@@ -2405,6 +2418,17 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
             if let Some(cp_item) = checkpoint.items.get_mut(idx) {
                 cp_item.workspace_root = Some(resolved);
             }
+        }
+        let item_is_cross_workspace =
+            match (task.item.workspace.as_deref(), health_canonical.as_deref()) {
+                (Some(item_ws), Some(gw_ws)) => item_ws != gw_ws,
+                _ => false,
+            };
+        if (checkpoint.origin == BatchOrigin::WebLead || item_is_cross_workspace)
+            && task.effective_access == TaskAccess::Write
+        {
+            task.isolate_effective = true;
+            plan.needs_base_head = true;
         }
     }
     if checkpoint.workspace_root.is_none() {
@@ -2634,6 +2658,13 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                         .get(idx)
                         .and_then(|item| item.base_head.as_deref())
                         .or(pinned_base_head.as_deref());
+                    let item_is_cross_workspace =
+                        match (task.item.workspace.as_deref(), health_canonical.as_deref()) {
+                            (Some(item_ws), Some(gw_ws)) => item_ws != gw_ws,
+                            _ => false,
+                        };
+                    let force_concurrent =
+                        checkpoint.origin == BatchOrigin::WebLead || item_is_cross_workspace;
                     let (mut item_opts, prompt_truncated_bytes, model_source) =
                         build_item_delegate_options(
                             task,
@@ -2645,6 +2676,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                             &environment_models,
                             environment_ui_mode.as_deref(),
                             item_pinned_base_head,
+                            force_concurrent,
                             Some(cancel_token.child_token()),
                         );
                     item_opts.dispatch_paused = Some(dispatch_paused.clone());

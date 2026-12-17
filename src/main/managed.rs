@@ -277,13 +277,13 @@ impl WorkspaceManager {
                 let limit = self
                     .max_global_workers
                     .clamp(1, gemlatch::task_bus::MAX_CONCURRENT_TASKS);
+                let mut bus_rx = bus.subscribe();
+                let mut batch_rx = self
+                    .runtime
+                    .as_ref()
+                    .map(|runtime| runtime.subscribe_batch_changes());
                 let active = bus.active_task_count();
                 if active >= limit {
-                    let mut bus_rx = bus.subscribe();
-                    let mut batch_rx = self
-                        .runtime
-                        .as_ref()
-                        .map(|runtime| runtime.subscribe_batch_changes());
                     drop(switch);
                     if !req.wait_for_global_slot || tokio::time::Instant::now() >= slot_deadline {
                         if req.wait_for_global_slot {
@@ -525,6 +525,9 @@ impl WorkspaceManager {
         }
 
         let cross_workspace = effective_root != current.root();
+        if cross_workspace {
+            req.require_task_id = true;
+        }
         let leases = self.all_managed_leases()?;
         match leases.as_slice() {
             [lease]
@@ -1604,14 +1607,29 @@ pub(super) fn routes() -> Router<LocalAppState> {
                         ));
                     }
                     let mut candidate_callers: Vec<&str> = Vec::new();
-                    if let Some(caller_id) = request.caller_task_id.as_deref() {
+                    if let Some(caller_id) = request
+                        .caller_task_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
                         candidate_callers.push(caller_id);
                     }
                     if let Some(obj) = request.manifest.as_object() {
-                        if let Some(caller_id) = obj.get("caller_task_id").and_then(Value::as_str) {
+                        if let Some(caller_id) = obj
+                            .get("caller_task_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
                             candidate_callers.push(caller_id);
                         }
-                        if let Some(task_id) = obj.get("task_id").and_then(Value::as_str) {
+                        if let Some(task_id) = obj
+                            .get("task_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
                             candidate_callers.push(task_id);
                         }
                     }
@@ -1676,8 +1694,8 @@ pub(super) fn routes() -> Router<LocalAppState> {
                             .workspace
                             .as_deref()
                             .or(manifest.defaults.workspace.as_deref())
-                            .or(manifest.workspace_root.as_deref())
                             .or(request.workspace_root.as_deref())
+                            .or(manifest.workspace_root.as_deref())
                         {
                             let candidate = if raw.is_absolute() {
                                 raw.to_path_buf()

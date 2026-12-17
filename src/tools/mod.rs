@@ -740,6 +740,17 @@ impl McpServer {
                 return Ok(output.into_result().into());
             }
             if name == "workspace_switch" {
+                if role == RequestRole::WebLead && !self.core().is_unrestricted() {
+                    let output = ToolOutput::json(
+                        serde_json::json!({
+                            "ok": false,
+                            "error": "workspace_switch_forbidden",
+                            "message": "workspace_switch on Web Lead requires --unrestricted-fs; sandbox mode locks the gateway to --root",
+                        })
+                        .to_string(),
+                    );
+                    return Ok(output.into_result().into());
+                }
                 let output =
                     batch_tools::call_workspace_switch(self.local_port, request, client_cancel)
                         .await;
@@ -851,6 +862,16 @@ impl McpServer {
                                 uses_json,
                             );
                             return Ok(out.into_result().into());
+                        } else if registered_count == 1
+                            && let Some(active_id) = bus.as_ref().and_then(|b| b.active_task_id())
+                            && let Some(bound) = self
+                                .task_tools
+                                .read()
+                                .expect("task_tools lock")
+                                .get(&active_id)
+                                .cloned()
+                        {
+                            bound
                         } else {
                             default_core
                         }
@@ -892,6 +913,24 @@ impl McpServer {
                         let out = ToolOutput::failure(
                             "Web Lead cannot mutate an active worker worktree via task_id; inspect read-only or wait for completion",
                             uses_json,
+                        );
+                        return Ok(out.into_result().into());
+                    }
+                    if let Some(branch) = default_core.isolation_branch() {
+                        let out = ToolOutput::json(
+                            serde_json::json!({
+                                "ok": false,
+                                "error": "workspace_lease_conflict",
+                                "message": format!(
+                                    "cannot mutate main workspace while legacy isolated worktree '{branch}' is active"
+                                ),
+                                "conflicting_task_ids": bus
+                                    .as_ref()
+                                    .and_then(|b| b.active_task_id())
+                                    .into_iter()
+                                    .collect::<Vec<_>>(),
+                            })
+                            .to_string(),
                         );
                         return Ok(out.into_result().into());
                     }
@@ -946,6 +985,24 @@ impl McpServer {
                         }
                     }
                 } else if is_mutation && requested_task_id.is_none() {
+                    if let Some(branch) = default_core.isolation_branch() {
+                        let out = ToolOutput::json(
+                            serde_json::json!({
+                                "ok": false,
+                                "error": "workspace_lease_conflict",
+                                "message": format!(
+                                    "cannot mutate main workspace while legacy isolated worktree '{branch}' is active"
+                                ),
+                                "conflicting_task_ids": bus
+                                    .as_ref()
+                                    .and_then(|b| b.active_task_id())
+                                    .into_iter()
+                                    .collect::<Vec<_>>(),
+                            })
+                            .to_string(),
+                        );
+                        return Ok(out.into_result().into());
+                    }
                     if let Some(bus) = &bus
                         && let Err(conflicting_ids) = bus.check_web_lead_main_mutation()
                     {
@@ -1049,6 +1106,7 @@ impl McpServer {
             id: id.clone(),
             cancel: cancel.clone(),
         };
+        let bound_task_id = core.bound_task_id().map(str::to_owned);
         let worker_cancel = cancel.clone();
         let runtime = tokio::runtime::Handle::current();
         let is_report_done = request.name == "report_task_done";
@@ -1116,17 +1174,28 @@ impl McpServer {
         if let Some(hb) = heartbeat {
             hb.finish(!tool_output.is_error);
         }
-        if is_report_done
-            && let Some(tid) = requested_task_id.as_deref()
-            && let Some(bus) = &tool_bus
-            && let Ok(snap) = bus.get_task(tid)
-            && snap.task.status.is_terminal()
-            && !snap.task.managed
-        {
-            self.task_tools
-                .write()
-                .expect("task_tools lock")
-                .remove(tid);
+        if is_report_done && let Some(bus) = &tool_bus {
+            let response_task_id = tool_output
+                .structured_content
+                .as_ref()
+                .and_then(|v| v.get("task_id"))
+                .and_then(serde_json::Value::as_str);
+            let finalized_tid = requested_task_id
+                .as_deref()
+                .or(bound_task_id.as_deref())
+                .or(response_task_id)
+                .map(str::to_owned)
+                .or_else(|| bus.active_task_id());
+            if let Some(tid) = finalized_tid
+                && let Ok(snap) = bus.get_task(&tid)
+                && snap.task.status.is_terminal()
+                && !snap.task.managed
+            {
+                self.task_tools
+                    .write()
+                    .expect("task_tools lock")
+                    .remove(&tid);
+            }
         }
         Ok(tool_output.into_result().into())
     }
@@ -1358,6 +1427,9 @@ impl ServerHandler for McpServer {
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
+        if self.endpoint_role == RequestRole::WebLead && is_worker_delegate_tool(name) {
+            return None;
+        }
         self.definitions
             .iter()
             .find(|tool| tool.name == name)
@@ -1518,6 +1590,11 @@ impl AgentTools {
                 "workspace changed before the tool started",
             ));
         }
+        if lead_main_repo && self.isolation_branch.is_some() {
+            return Err(helpers::problem(
+                "cannot mutate main workspace while a legacy isolated worktree is active",
+            ));
+        }
         if let Some(bus) = &self.task_bus {
             if lead_main_repo && self.bound_task_id.is_none() {
                 bus.check_mutation_for_lead_main().map_err(|conflicting| {
@@ -1575,6 +1652,10 @@ impl AgentTools {
 
     pub fn bound_task_id(&self) -> Option<&str> {
         self.bound_task_id.as_deref()
+    }
+
+    pub fn isolation_branch(&self) -> Option<&str> {
+        self.isolation_branch.as_deref()
     }
 
     pub fn confines_writes_to_root(&self) -> bool {

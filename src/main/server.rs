@@ -239,6 +239,35 @@ impl WorkspaceManager {
                 ));
             }
         }
+        let canonical_new_root = std::fs::canonicalize(new_root).map_err(|error| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "invalid_root",
+                    "message": format!("cannot resolve root {}: {error}", new_root.display()),
+                })),
+            )
+        })?;
+        for protected in &self.protected_paths {
+            let resolved_protected = std::fs::canonicalize(protected).unwrap_or_else(|_| {
+                protected
+                    .parent()
+                    .and_then(|parent| std::fs::canonicalize(parent).ok())
+                    .and_then(|parent| protected.file_name().map(|name| parent.join(name)))
+                    .unwrap_or_else(|| protected.clone())
+            });
+            if canonical_new_root.starts_with(&resolved_protected)
+                || resolved_protected.starts_with(&canonical_new_root)
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": "protected_path",
+                        "message": "root overlaps a protected gateway path",
+                    })),
+                ));
+            }
+        }
 
         self.claim_workspace(new_root)
             .map_err(|error| super::managed::workspace_conflict(error.to_string()))?;

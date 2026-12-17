@@ -721,14 +721,37 @@ pub(super) async fn prepare_delegate(
     let targets = match list_targets(opts.cdp_port, Duration::from_secs(3)).await {
         Ok(targets) => targets,
         Err(err) => {
-            let _ = cancel_remote(opts.port, &submitted.task_id, false).await;
-            return Err(DelegateError::new(
+            let delegate_err = DelegateError::new(
                 DelegateErrorKind::CdpUnavailable,
                 format!(
                     "Chrome CDP on 127.0.0.1:{} unavailable ({err}). Launch Chrome with --remote-debugging-port={}",
                     opts.cdp_port, opts.cdp_port
                 ),
-            ));
+            )
+            .with_send_phase("not_sent");
+            if opts.managed.is_some() {
+                let report = DelegateReport {
+                    task_id: submitted.task_id.clone(),
+                    status: TaskStatus::Failed,
+                    exit_code: delegate_err.kind.exit_code(),
+                    exit_reason: delegate_err.kind.reason().into(),
+                    summary: delegate_err.message.clone(),
+                    send_phase: delegate_err.send_phase.clone(),
+                    ..Default::default()
+                };
+                let finish_path = format!("/local/tasks/{}/finish", submitted.task_id);
+                if let Ok(payload) = serde_json::to_value(&report) {
+                    let _ = post_json::<Value>(
+                        opts.port,
+                        &finish_path,
+                        &payload,
+                        Duration::from_secs(30),
+                    )
+                    .await;
+                }
+            }
+            let _ = cancel_remote(opts.port, &submitted.task_id, false).await;
+            return Err(delegate_err);
         }
     };
     if submitted.prompt_truncated_bytes > 0 {
