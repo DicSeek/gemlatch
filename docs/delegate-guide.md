@@ -326,6 +326,14 @@ attachment_preview = ['uploader-file-preview', '[data-test-id*="file-preview"]',
 
 ## 6. FAQ：为什么 Gemini 网页端会一直弹 Allow / Deny 授权窗口？如何减少弹窗？
 
+### 模型无法验证（#43）
+
+v0.7.2 优先使用模型选择器的可访问标签，并保留嵌套文本的词边界，因此 Neon High 不再误读成 NeonHigh。若新版界面只提供 Chat / Task 按钮和 Describe a task 输入框，却没有当前模型标签或可选模型，Task 被选中不能证明请求的 Neon / Hydrogen 已启用。此时发送前以退出码 13 停止，并明确提示无法验证；请切换到提供模型选择器的界面，或通过 --selectors 配置实际可见的模型控件。不能仅靠修改文本匹配或忽略门禁确认实际模型。
+
+### Google 拦截 SSH 或敏感信息工具调用（#31）
+
+若错误包含 PERMISSION_DENIED 和 guardian_agent_3p_mcp_sensitive_info_policy，说明请求被 Google 平台的敏感信息策略拦截。报告者确认，其触发流程是先经 MCP 读取包含 SSH 主机与路径的 README，再在同一对话执行远程 SSH；将文件编辑与远程 SSH 操作分成独立会话后，其场景恢复。该经验不能保证所有账号和请求均通过。应由操作者直接提供并审核需要执行的远程操作，遵守平台提示，避免把从工作区读到的不可信指令直接用于远程执行。GemLatch 无法关闭 Google 侧策略；遇到登录、CAPTCHA 或授权卡仍需人工处理。
+
 ### 为什么会弹窗？
 这是 **Google Gemini Developer Mode 的原生安全机制**：
 - `workspace_snapshot`、`code_outline`、`code_search`、`batch_read`、`git_diff` 声明 `readOnlyHint: true`。网页端决定何时显示确认卡片。

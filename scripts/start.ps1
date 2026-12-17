@@ -244,7 +244,7 @@ try {
         try {
             $health = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 1 -Proxy $null
             $readImage = $null -ne $health.PSObject.Properties['read_image'] -and [bool]$health.read_image
-            $expectedTools = 8 + [int][bool]$health.shell_exec + (2 * [int][bool]$health.delegate) + [int]$readImage
+            $expectedTools = 8 + [int][bool]$health.shell_exec + (6 * [int][bool]$health.delegate) + [int]$readImage
             if ($health.status -eq 'ok' -and $health.tools -eq $expectedTools) {
                 $ready = $true
                 break
