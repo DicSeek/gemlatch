@@ -65,9 +65,24 @@
 
 覆盖的新增场景包括：默认/覆盖/空上下文、路径越界与符号链接逃逸、领取时的脱敏预览、旧字段兼容、结构化成功/错误结果、提交后后台持久化运行、长轮询 token、状态结果摘要、取消与在途中止、Gemini Web 来源隐藏及拒绝，以及每任务 MCP 耗时累计。
 
-## 真实环境待验收
+## v0.7.1 验收补充（2026-12-17）
 
-以下项目在本环境没有可用登录会话或三类宿主的实际连接，因此未标记为通过：
+最新正式 [Release v0.7.1](https://github.com/DicSeek/gemlatch/releases/tag/v0.7.1) 已包含中英文更新说明、三个平台安装包及校验文件，源码基线为 106f1bb。
+
+- Windows 正式发布包：下载 ZIP 的 SHA-256 与 SHA256SUMS.txt 及 GitHub 资产摘要一致，为 32039bd56c5b03aaddb6c6a411e75b31ec37b5108cbe4d9c9e02b3ff5a75d2da。解压后的程序及健康检查均报告 0.7.1。Linux/macOS 包未在本机执行。
+- 使用该发布包启动隔离网关：本地发现 14 个工具，带 X-Forwarded-For 的请求只发现 10 个 worker 工具；get_pending_task 的 idempotentHint=true。
+- 源码构建网关：转发请求直接调用批次工具被拒绝；batch_status 同时返回文本及 structuredContent。批次提交后后台运行，无 CDP 时记录 cdp_unavailable:12 并暂停；等待返回状态变更，取消后为 cancelled。这验证失败与取消路径，未证明真实 Gemini 任务成功。
+- Codex CLI：通过临时 MCP 配置连接隔离网关，实际调用 workspace_snapshot 和 batch_status 并读取取消状态；工作区仅含合成文件。
+- Claude Code：真实客户端完成 HTTP MCP 握手和工具调用，识别版本 0.7.1、协议 2025-11-25。现有模型中继返回 403/unrecognized_model，故模型端由本地脚本化 Anthropic SSE 响应驱动；只证明客户端与网关互通。
+- Antigravity：已确认本机安装和 HTTP MCP 配置支持，尚未完成实际客户端连接与工具调用。
+
+源码复验：格式、Clippy、完整 Rust 测试（379 通过、1 项忽略）、Python 基准单测（5 通过）、HTTP smoke、发布收据及 JS fixtures 均通过；被忽略的 mock 基准另行显式运行通过。Mock 结果不代表真实 Gemini 性能。
+
+本轮结束时没有可连接的 Chrome CDP 或运行中的测试网关。真实 Gemini、Custom App 刷新后行为及 Antigravity 实际调用仍待在线验收，不能标记为全部通过。
+
+## 原始真实环境验收清单
+
+以下保留原始验收范围；部分宿主的已完成项目与限制以上述补充为准：
 
 1. 在 Claude Code、Codex、Antigravity 中分别连接当前网关，确认工具发现、`structuredContent` 读取、错误处理和额外解析调用数为零或可解释。
 2. 确认 Gemini Web Custom MCP App 刷新后只看到 worker 工具，且直接调用批次工具被拒绝。
