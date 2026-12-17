@@ -256,6 +256,8 @@ pub struct TaskRecord {
     pub batch_index: Option<usize>,
     #[serde(default)]
     pub require_task_id: bool,
+    #[serde(default)]
+    pub depth: u32,
     pub created_at: String,
     pub claimed_at: Option<String>,
     pub updated_at: String,
@@ -309,6 +311,10 @@ pub struct SubmitTaskRequest {
     pub allow_concurrent: bool,
     #[serde(default)]
     pub require_task_id: bool,
+    #[serde(default)]
+    pub depth: u32,
+    #[serde(default)]
+    pub wait_for_global_slot: bool,
     #[serde(default)]
     pub force: bool,
 }
@@ -589,6 +595,30 @@ impl TaskBus {
         isolation_branch: Option<&str>,
     ) -> Result<(), &'static str> {
         self.check_mutation_for_task(None, isolation_branch)
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.notify_tx.subscribe()
+    }
+
+    pub fn check_web_lead_main_mutation(&self) -> Result<(), Vec<String>> {
+        let guard = self.state.lock().expect("task bus mutex poisoned");
+        let conflicting: Vec<String> = guard
+            .data
+            .tasks
+            .iter()
+            .filter(|task| !task.status.is_terminal() && task.isolation_branch.is_none())
+            .map(|task| task.task_id.clone())
+            .collect();
+        if conflicting.is_empty() {
+            Ok(())
+        } else {
+            Err(conflicting)
+        }
+    }
+
+    pub fn check_mutation_for_lead_main(&self) -> Result<(), Vec<String>> {
+        self.check_web_lead_main_mutation()
     }
 
     fn report_summary(&self, text: &str) -> String {
@@ -883,6 +913,7 @@ impl TaskBus {
             batch_id: req.batch_id,
             batch_index: req.batch_index,
             require_task_id: req.require_task_id,
+            depth: req.depth,
             created_at: timestamp.clone(),
             claimed_at: None,
             updated_at: timestamp,
@@ -1693,6 +1724,8 @@ mod tests {
             batch_index: None,
             allow_concurrent: false,
             require_task_id: false,
+            depth: 0,
+            wait_for_global_slot: false,
             force,
         }
     }
@@ -2328,5 +2361,80 @@ mod tests {
         );
         bus.finish_tool(Some(&task.task_id), "code_search", true, 5);
         assert_eq!(bus.in_flight_calls(), 0);
+    }
+
+    #[test]
+    fn check_web_lead_main_mutation_allows_idle_and_isolated_only() {
+        let temp = tempdir().unwrap();
+        let sandbox = SandboxPath::new(temp.path()).unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+
+        assert_eq!(bus.check_web_lead_main_mutation(), Ok(()));
+        assert_eq!(bus.check_mutation_for_lead_main(), Ok(()));
+
+        let mut isolated_req = sample_req("Isolated task", false);
+        isolated_req.allow_concurrent = true;
+        isolated_req.depth = 2;
+        let isolated = bus
+            .submit_task_at(
+                isolated_req,
+                &sandbox,
+                Some("t_iso".into()),
+                Some("gemlatch/t_iso".into()),
+            )
+            .unwrap();
+        assert_eq!(isolated.depth, 2);
+        assert_eq!(bus.check_web_lead_main_mutation(), Ok(()));
+        assert_eq!(bus.check_mutation_for_lead_main(), Ok(()));
+
+        let mut non_iso_req = sample_req("Non-isolated task", false);
+        non_iso_req.allow_concurrent = true;
+        let non_iso = bus
+            .submit_task_at(non_iso_req, &sandbox, Some("t_main".into()), None)
+            .unwrap();
+        assert_eq!(non_iso.depth, 0);
+        assert_eq!(
+            bus.check_web_lead_main_mutation(),
+            Err(vec!["t_main".to_owned()])
+        );
+        assert_eq!(
+            bus.check_mutation_for_lead_main(),
+            Err(vec!["t_main".to_owned()])
+        );
+
+        let (done, changed) = bus.cancel_with_transition(&non_iso.task_id).unwrap();
+        assert!(changed);
+        assert!(done.status.is_terminal());
+        assert_eq!(bus.check_web_lead_main_mutation(), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn subscribe_wakes_on_terminal_transition() {
+        let temp = tempdir().unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+        let task = bus.submit_task(sample_req("Watch me", false)).unwrap();
+        let mut rx = bus.subscribe();
+        let initial = *rx.borrow_and_update();
+
+        let (cancelled, changed) = bus.cancel_with_transition(&task.task_id).unwrap();
+        assert!(changed);
+        assert_eq!(cancelled.status, TaskStatus::Cancelled);
+
+        tokio::time::timeout(Duration::from_secs(2), rx.changed())
+            .await
+            .expect("subscribe should wake promptly")
+            .expect("sender should stay alive");
+        assert!(*rx.borrow() > initial);
+    }
+
+    #[test]
+    fn task_record_depth_defaults_to_zero() {
+        let temp = tempdir().unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+        let task = bus.submit_task(sample_req("Depth default", false)).unwrap();
+        let mut value = serde_json::to_value(&task).unwrap();
+        value.as_object_mut().unwrap().remove("depth");
+        let parsed: TaskRecord = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed.depth, 0);
     }
 }

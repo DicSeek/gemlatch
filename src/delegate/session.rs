@@ -62,6 +62,10 @@ pub(super) struct HealthResponse {
     pub(super) tools: Option<usize>,
     pub(super) delegate: Option<bool>,
     #[serde(default)]
+    pub(super) web_lead: Option<bool>,
+    #[serde(default)]
+    pub(super) max_global_workers: Option<usize>,
+    #[serde(default)]
     pub(super) redaction: Option<bool>,
     pub(super) root: Option<String>,
     #[serde(default)]

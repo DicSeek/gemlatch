@@ -416,6 +416,8 @@ mod tests {
             version: Some("0.5.1".into()),
             tools: Some(10),
             delegate: Some(delegate),
+            web_lead: None,
+            max_global_workers: None,
             redaction: None,
             root: Some("D:\\repo".into()),
             fs_mode: Some("sandbox".into()),

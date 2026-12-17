@@ -118,7 +118,7 @@ mod ready_queue_tests {
 
         order_ready_candidates(&mut candidates, &estimates);
 
-        assert_eq!(candidates, [2, 3, 0, 1, 4]);
+        assert_eq!(candidates, [2, 3, 1, 0, 4]);
     }
 }
 

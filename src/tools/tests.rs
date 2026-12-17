@@ -99,6 +99,8 @@ mod mcp_tests {
                 batch_index: None,
                 allow_concurrent: false,
                 require_task_id: false,
+                depth: 0,
+                wait_for_global_slot: false,
                 force: false,
             })
             .unwrap();
@@ -148,6 +150,8 @@ mod mcp_tests {
                 batch_index: None,
                 allow_concurrent: false,
                 require_task_id: false,
+                depth: 0,
+                wait_for_global_slot: false,
                 force: false,
             })
             .unwrap();
@@ -328,7 +332,7 @@ mod mcp_tests {
         );
         assert_eq!(safe.supported_protocol_versions().len(), 2);
         let safe_defs = tool_definitions(false);
-        assert_eq!(safe_defs.len(), 8);
+        assert_eq!(safe_defs.len(), 9);
         assert_eq!(
             safe_defs
                 .iter()
@@ -338,6 +342,7 @@ mod mcp_tests {
                 "workspace_snapshot",
                 "code_outline",
                 "code_search",
+                "code_context",
                 "batch_read",
                 "git_diff",
                 "safe_patch",
@@ -357,7 +362,7 @@ mod mcp_tests {
                 .contains("full mode")
         );
         let full_defs = tool_definitions(true);
-        assert_eq!(full_defs.len(), 9);
+        assert_eq!(full_defs.len(), 10);
         assert_eq!(
             full_defs
                 .iter()
@@ -367,6 +372,7 @@ mod mcp_tests {
                 "workspace_snapshot",
                 "code_outline",
                 "code_search",
+                "code_context",
                 "batch_read",
                 "git_diff",
                 "safe_patch",
@@ -379,8 +385,8 @@ mod mcp_tests {
 
         for (index, tool) in full_defs.iter().enumerate() {
             let wire = serde_json::to_value(tool).unwrap();
-            assert_eq!(wire["annotations"]["readOnlyHint"], index < 5);
-            assert_eq!(wire["annotations"]["destructiveHint"], index >= 5);
+            assert_eq!(wire["annotations"]["readOnlyHint"], index < 6);
+            assert_eq!(wire["annotations"]["destructiveHint"], index >= 6);
             assert_eq!(wire["inputSchema"]["type"], "object");
             assert_eq!(wire["inputSchema"]["additionalProperties"], false);
         }

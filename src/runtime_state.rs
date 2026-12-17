@@ -147,6 +147,23 @@ pub struct RecoveryDiagnostic {
     pub next_retry_unix: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchOrigin {
+    #[default]
+    LocalHost,
+    WebLead,
+}
+
+impl BatchOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalHost => "local_host",
+            Self::WebLead => "web_lead",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct BatchCheckpointItem {
@@ -160,6 +177,10 @@ pub struct BatchCheckpointItem {
     pub target_id: Option<String>,
     pub isolation_branch: Option<String>,
     pub commit_sha: Option<String>,
+    #[serde(default)]
+    pub workspace_root: Option<PathBuf>,
+    #[serde(default)]
+    pub base_head: Option<String>,
     pub worktree_path: Option<PathBuf>,
     pub retained_worktree: Option<PathBuf>,
     pub artifact_status: Option<String>,
@@ -181,6 +202,8 @@ pub struct BatchCheckpoint {
     pub schema_version: u32,
     pub batch_id: String,
     pub status: String,
+    #[serde(default)]
+    pub origin: BatchOrigin,
     pub max_parallel: usize,
     pub base_head: Option<String>,
     pub workspace_root: Option<PathBuf>,
@@ -224,6 +247,12 @@ pub fn unix_now() -> u64 {
 pub struct BatchSummary {
     batch_id: String,
     status: String,
+    #[serde(default)]
+    pub origin: BatchOrigin,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub workspace_root: PathBuf,
     max_parallel: usize,
     updated_at: String,
     paused_reason: Option<String>,
@@ -242,6 +271,9 @@ impl From<BatchCheckpoint> for BatchSummary {
         Self {
             batch_id: cp.batch_id,
             status: cp.status,
+            origin: cp.origin,
+            created_at: cp.created_at,
+            workspace_root: cp.workspace_root.unwrap_or_default(),
             max_parallel: cp.max_parallel,
             updated_at: cp.updated_at,
             paused_reason: cp.paused_reason,
@@ -818,7 +850,13 @@ impl RuntimeState {
         for entry in fs::read_dir(&self.batches)? {
             let entry = entry?;
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.ends_with(".json")
+                && !name.ends_with(".changes.json")
+                && !name.starts_with("idempotency-")
+            {
                 paths.insert(path, entry);
             }
         }
@@ -1688,5 +1726,53 @@ mod recovery_tests {
                 .unwrap(),
             (vec![0, 1], true)
         );
+    }
+
+    #[test]
+    fn batch_origin_serde_and_summary_fields() {
+        assert_eq!(BatchOrigin::LocalHost.as_str(), "local_host");
+        assert_eq!(BatchOrigin::WebLead.as_str(), "web_lead");
+        assert_eq!(
+            serde_json::to_string(&BatchOrigin::LocalHost).unwrap(),
+            "\"local_host\""
+        );
+        assert_eq!(
+            serde_json::to_string(&BatchOrigin::WebLead).unwrap(),
+            "\"web_lead\""
+        );
+
+        let legacy: BatchCheckpoint = serde_json::from_str(
+            r#"{"schema_version":2,"batch_id":"legacy-1","status":"completed","max_parallel":1}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.origin, BatchOrigin::LocalHost);
+
+        let ws = PathBuf::from("/tmp/ws-root");
+        let item_ws = PathBuf::from("/tmp/item-ws");
+        let cp = BatchCheckpoint {
+            schema_version: BATCH_CHECKPOINT_SCHEMA_VERSION,
+            batch_id: "web-lead-1".into(),
+            status: "running".into(),
+            origin: BatchOrigin::WebLead,
+            created_at: "2026-12-17T00:00:00Z".into(),
+            workspace_root: Some(ws.clone()),
+            items: vec![BatchCheckpointItem {
+                id: "item-1".into(),
+                index: 0,
+                workspace_root: Some(item_ws.clone()),
+                base_head: Some("abc123".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let rt_item: BatchCheckpointItem =
+            serde_json::from_value(serde_json::to_value(&cp.items[0]).unwrap()).unwrap();
+        assert_eq!(rt_item.workspace_root, Some(item_ws));
+        assert_eq!(rt_item.base_head.as_deref(), Some("abc123"));
+
+        let summary = BatchSummary::from(cp);
+        assert_eq!(summary.origin, BatchOrigin::WebLead);
+        assert_eq!(summary.created_at, "2026-12-17T00:00:00Z");
+        assert_eq!(summary.workspace_root, ws);
     }
 }

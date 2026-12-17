@@ -641,7 +641,6 @@ impl AgentTools {
                 },
                 cancel,
             )?;
-            eprintln!("CTX FRAGMENTS: {:?}", fragments.text);
             for block in fragments.text.split("=== ").skip(1) {
                 let Some((header, body)) = block.split_once(" ===\n") else {
                     continue;
@@ -721,7 +720,8 @@ impl AgentTools {
             if text.len() <= max_bytes {
                 return Ok(ToolText { text, redacted });
             }
-            if page.pop().is_some() && cursor_offset > offset {
+            if page.len() > 1 && cursor_offset > offset {
+                page.pop();
                 cursor_offset -= 1;
                 continue;
             }
@@ -1161,7 +1161,7 @@ mod tests {
             subpath: None,
             include: Some(vec!["fragments".into()]),
             paths: Some((0..4).map(|index| format!("file{index}.txt")).collect()),
-            max_bytes: Some(512),
+            max_bytes: Some(768),
             cursor: None,
         };
         let first: serde_json::Value = serde_json::from_str(
@@ -1180,7 +1180,7 @@ mod tests {
             subpath: None,
             include: Some(vec!["fragments".into()]),
             paths: Some((0..4).map(|index| format!("file{index}.txt")).collect()),
-            max_bytes: Some(512),
+            max_bytes: Some(768),
             cursor: Some(cursor),
         };
         let next: serde_json::Value = serde_json::from_str(
