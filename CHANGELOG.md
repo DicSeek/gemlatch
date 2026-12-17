@@ -1,5 +1,14 @@
 # Changelog / 更新说明
 
+## 0.7.2 (2026-12-17)
+
+- Windows: fix delegate startup and E2E health checks to count six delegation/batch tools (#42). / 修复 Windows 委派启动与 E2E 健康检查工具数错误导致的启动超时。
+- Delegation: read the newest reply even when it is zero-sized and earlier replies remain visible; recover complete result markers from textContent when innerText is empty or truncated (#41). / 统一页面探测与最终回复读取，补齐后台最新回复与不完整 innerText 的回退。
+- Model gate: prefer the accessible current-model label and preserve spaces between nested label nodes, so Neon High is not misread as NeonHigh (#43). / 优先读取可访问模型标签，并保留子节点间的词边界。
+- Model gate: when Task mode exposes no model evidence, stop before sending and explain how to restore a verifiable model picker (#43). / 无模型证据时明确提示无法验证，不将 Task 模式推断为 Neon。
+- Tests: cover background replies, split model labels, missing model controls, and every Windows tool-count combination; verify the startup script inside the final Windows archive. / 补齐回归测试，并校验最终 Windows 发布包内的启动脚本。
+- Docs: record the reporter-confirmed Google sensitive-information policy limitation and session-separation guidance (#31). / 补充 Google 风控限制及报告者确认的会话隔离处理方式。
+
 ## 0.7.1 (2026-12-16)
 
 - **Batch / 批处理** — `batch_submit` now launches a detached background scheduler that keeps running after the CLI returns, with a per-batch stderr log and a `batch-state` token so `batch_wait` only wakes on real state changes. / `batch_submit` 现在启动独立后台调度器，CLI 返回后继续运行，并为每个批次保留 stderr 日志与 `batch-state` 令牌，`batch_wait` 只在状态真正变化时唤醒。

@@ -175,7 +175,7 @@ Run-Case 2 'Local health endpoint' {
     $script:ExpectedShell = [bool]$json.shell_exec
     $script:ExpectedDelegate = [bool]$json.delegate
     $script:ExpectedReadImage = $null -ne $json.PSObject.Properties['read_image'] -and [bool]$json.read_image
-    $calcTools = 8 + [int]$script:ExpectedShell + (2 * [int]$script:ExpectedDelegate) + [int]$script:ExpectedReadImage
+    $calcTools = 8 + [int]$script:ExpectedShell + (6 * [int]$script:ExpectedDelegate) + [int]$script:ExpectedReadImage
     $modeOk = ($tools -eq $calcTools)
     $ok = ($response.Status -eq 200 -and $null -ne $json -and $modeOk)
     [pscustomobject]@{ Passed = $ok; Detail = "HTTP $($response.Status); tools=$tools; shell_exec=$($json.shell_exec); delegate=$($json.delegate); read_image=$script:ExpectedReadImage" }

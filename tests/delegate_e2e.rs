@@ -147,6 +147,7 @@ enum MockMode {
     CrossReviewBlocker,
     CrossReviewApprovalCard,
     WrongModeChatNeon,
+    TaskWithoutModelPicker,
     DoctorLanguage(&'static str),
     LoginRedirect,
     RateLimited,
@@ -501,6 +502,9 @@ async fn spawn_mock_chrome(
                                         (json!("task"), json!(cur))
                                     }
                                     MockMode::WrongModeChatNeon => (json!("chat"), json!("Neon")),
+                                    MockMode::TaskWithoutModelPicker => {
+                                        (json!("task"), Value::Null)
+                                    }
                                     MockMode::RateLimited => (json!("task"), json!("Pro")),
                                     _ => (Value::Null, Value::Null),
                                 };
@@ -570,6 +574,7 @@ async fn spawn_mock_chrome(
                                         {"label": "Hydrogen", "disabled": false}
                                     ]),
                                     MockMode::WrongModeChatNeon => json!(["Neon", "Flash"]),
+                                    MockMode::TaskWithoutModelPicker => json!([]),
                                     _ => json!(["Hydrogen", "Pro"]),
                                 }
                             } else if expr.contains("const needles =") {
@@ -2039,6 +2044,38 @@ async fn delegate_enforces_task_mode_and_hydrogen_model_fail_closed() {
         click < prompt,
         "mode switch must precede prompt insertion: {actions:?}"
     );
+}
+
+#[tokio::test]
+async fn delegate_rejects_unverifiable_task_model_without_sending_prompt() {
+    let gw = GatewayGuard::spawn(true).await;
+    let (cdp_port, inserted) =
+        spawn_mock_chrome(gw.port, gw.key.clone(), MockMode::TaskWithoutModelPicker).await;
+    let output = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "Do not guess that Task means Neon".into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        cdp_port.to_string(),
+        "--task-reasoning".into(),
+        "deep".into(),
+        "--timeout-sec".into(),
+        "20".into(),
+    ])
+    .await;
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(13), "{response}");
+    assert_eq!(response["reason"], "gate_mismatch");
+    assert!(
+        response
+            .to_string()
+            .contains("cannot verify requested Gemini Web model"),
+        "{response}"
+    );
+    assert!(inserted.lock().unwrap().is_empty());
+    assert!(gw.active_task_id().await.is_none());
 }
 
 #[tokio::test]

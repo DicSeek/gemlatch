@@ -78,6 +78,11 @@ def main():
             with tarfile.open(archive) as handle:
                 handle.extractall(unpacked, filter="data")
         extracted = unpacked / name
+        if windows:
+            subprocess.run([
+                'powershell', '-NoProfile', '-File', str(ROOT / 'tests/startup_health.ps1'),
+                '-StartupScript', str(extracted / 'scripts/start.ps1'),
+            ], check=True)
         # Run outside the source checkout; explicitly use only shipped config.
         log = output / f"{name}.smoke.log"
         subprocess.run([
