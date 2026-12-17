@@ -1379,26 +1379,27 @@ pub(super) fn routes() -> Router<LocalAppState> {
                         }
                     }
                     let update = runtime.batch_update.lock().await;
-                    if let Some((key_hash, request_hash)) = &idempotency {
-                        if let Some(record) = runtime.batch_idempotency_record(key_hash).map_err(internal)? {
-                            if record.request_hash != *request_hash {
-                                return Err(workspace_conflict("idempotency_key was already used with a different batch request"));
-                            }
-                            let checkpoint = runtime.batch_progress(&record.batch_id).map_err(internal)?
-                                .ok_or_else(|| internal("idempotent batch checkpoint is missing; refusing to submit duplicate work"))?;
-                            let checkpoint_path = runtime.batch_checkpoint_path(&record.batch_id).map_err(internal)?;
-                            let token = RuntimeState::batch_state_token(&checkpoint);
-                            return Ok(Json(json!({
-                                "batch_id": checkpoint.batch_id,
-                                "status": checkpoint.status,
-                                "max_parallel": checkpoint.max_parallel,
-                                "revision": checkpoint.revision,
-                                "checkpoint_path": strip_verbatim_prefix(checkpoint_path),
-                                "token": token.clone(),
-                                "next_token": token,
-                                "idempotent_replay": true,
-                            })));
+                    if let Some((key_hash, request_hash)) = &idempotency
+                        && let Some(record) =
+                            runtime.batch_idempotency_record(key_hash).map_err(internal)?
+                    {
+                        if record.request_hash != *request_hash {
+                            return Err(workspace_conflict("idempotency_key was already used with a different batch request"));
                         }
+                        let checkpoint = runtime.batch_progress(&record.batch_id).map_err(internal)?
+                            .ok_or_else(|| internal("idempotent batch checkpoint is missing; refusing to submit duplicate work"))?;
+                        let checkpoint_path = runtime.batch_checkpoint_path(&record.batch_id).map_err(internal)?;
+                        let token = RuntimeState::batch_state_token(&checkpoint);
+                        return Ok(Json(json!({
+                            "batch_id": checkpoint.batch_id,
+                            "status": checkpoint.status,
+                            "max_parallel": checkpoint.max_parallel,
+                            "revision": checkpoint.revision,
+                            "checkpoint_path": strip_verbatim_prefix(checkpoint_path),
+                            "token": token.clone(),
+                            "next_token": token,
+                            "idempotent_replay": true,
+                        })));
                     }
                     if runtime
                         .batch_progress(&prepared.batch_id)

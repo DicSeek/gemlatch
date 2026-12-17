@@ -68,6 +68,22 @@ impl BatchMetrics {
     }
 }
 
+impl BatchMetrics {
+    pub fn add(&mut self, metrics: &TaskMetrics) {
+        self.queue_wait_ms = self.queue_wait_ms.saturating_add(metrics.queue_wait_ms);
+        self.cdp_dispatch_wait_ms = self
+            .cdp_dispatch_wait_ms
+            .saturating_add(metrics.cdp_dispatch_wait_ms);
+        self.generation_ms = self.generation_ms.saturating_add(metrics.generation_ms);
+        self.mcp_tool_calls = self.mcp_tool_calls.saturating_add(metrics.mcp_tool_calls);
+        self.mcp_tool_time_ms = self
+            .mcp_tool_time_ms
+            .saturating_add(metrics.mcp_tool_time_ms);
+        self.acceptance_ms = self.acceptance_ms.saturating_add(metrics.acceptance_ms);
+        self.task_total_ms = self.task_total_ms.saturating_add(metrics.total_ms);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,21 +106,5 @@ mod tests {
                 .unwrap()
                 .contains_key("agent_model_turns")
         );
-    }
-}
-
-impl BatchMetrics {
-    pub fn add(&mut self, metrics: &TaskMetrics) {
-        self.queue_wait_ms = self.queue_wait_ms.saturating_add(metrics.queue_wait_ms);
-        self.cdp_dispatch_wait_ms = self
-            .cdp_dispatch_wait_ms
-            .saturating_add(metrics.cdp_dispatch_wait_ms);
-        self.generation_ms = self.generation_ms.saturating_add(metrics.generation_ms);
-        self.mcp_tool_calls = self.mcp_tool_calls.saturating_add(metrics.mcp_tool_calls);
-        self.mcp_tool_time_ms = self
-            .mcp_tool_time_ms
-            .saturating_add(metrics.mcp_tool_time_ms);
-        self.acceptance_ms = self.acceptance_ms.saturating_add(metrics.acceptance_ms);
-        self.task_total_ms = self.task_total_ms.saturating_add(metrics.total_ms);
     }
 }

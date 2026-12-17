@@ -625,42 +625,42 @@ impl AgentTools {
                 }));
             }
         }
-        if include.iter().any(|part| part == "fragments") {
-            if let Some(paths) = &args.paths {
-                let fragments = self.batch_read_inner(
-                    BatchReadArgs {
-                        items: paths
-                            .iter()
-                            .map(|path| super::args::ReadItem {
-                                path: path.clone(),
-                                start_line: None,
-                                end_line: None,
-                            })
-                            .collect(),
-                    },
-                    cancel,
-                )?;
-                eprintln!("CTX FRAGMENTS: {:?}", fragments.text);
-                for block in fragments.text.split("=== ").skip(1) {
-                    let Some((header, body)) = block.split_once(" ===\n") else {
-                        continue;
-                    };
-                    let path = header.split(" [Lines").next().unwrap_or(header);
-                    let (start, end) = header
-                        .split(" [Lines ")
-                        .nth(1)
-                        .and_then(|range| range.split_once(" /"))
-                        .and_then(|(range, _)| range.split_once('-'))
-                        .and_then(|(start, end)| {
-                            Some((start.parse::<usize>().ok()?, end.parse::<usize>().ok()?))
+        if include.iter().any(|part| part == "fragments")
+            && let Some(paths) = &args.paths
+        {
+            let fragments = self.batch_read_inner(
+                BatchReadArgs {
+                    items: paths
+                        .iter()
+                        .map(|path| super::args::ReadItem {
+                            path: path.clone(),
+                            start_line: None,
+                            end_line: None,
                         })
-                        .unwrap_or((1, 0));
-                    sections.push(serde_json::json!({
-                        "kind": "fragment", "path": path, "start_line": start, "end_line": end,
-                        "sha256_prefix": header.rsplit("sha256:").next().unwrap_or(""), "text": body.trim_end(),
-                        "reason": "explicitly requested file fragment"
-                    }));
-                }
+                        .collect(),
+                },
+                cancel,
+            )?;
+            eprintln!("CTX FRAGMENTS: {:?}", fragments.text);
+            for block in fragments.text.split("=== ").skip(1) {
+                let Some((header, body)) = block.split_once(" ===\n") else {
+                    continue;
+                };
+                let path = header.split(" [Lines").next().unwrap_or(header);
+                let (start, end) = header
+                    .split(" [Lines ")
+                    .nth(1)
+                    .and_then(|range| range.split_once(" /"))
+                    .and_then(|(range, _)| range.split_once('-'))
+                    .and_then(|(start, end)| {
+                        Some((start.parse::<usize>().ok()?, end.parse::<usize>().ok()?))
+                    })
+                    .unwrap_or((1, 0));
+                sections.push(serde_json::json!({
+                    "kind": "fragment", "path": path, "start_line": start, "end_line": end,
+                    "sha256_prefix": header.rsplit("sha256:").next().unwrap_or(""), "text": body.trim_end(),
+                    "reason": "explicitly requested file fragment"
+                }));
             }
         }
         let mut cursor_offset = offset;
