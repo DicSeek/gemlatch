@@ -43,7 +43,7 @@ For Windows PowerShell scripts (`start.ps1` / `stop.ps1` / `rotate-key.ps1`), bu
 
 1. **Expose the gateway over HTTPS**: start `gemlatch` (port `3006`) and run `ngrok http 127.0.0.1:3006` (or `cloudflared tunnel --url http://127.0.0.1:3006`), then combine your domain with the auto-generated 43-char key in `./secret.key` (or `.runtime/secret.key` when using Windows `start.bat` / `scripts/start.ps1`): `https://<your-domain>/mcp/<key>`.
 2. **Open Developer Mode in Gemini Web**: switch your Google account language to English (US), open [gemini.google.com](https://gemini.google.com), and click `</> Developer Mode` in the sidebar under **Preferences**.
-3. **Register the Custom MCP App**: paste your full `https://.../mcp/<key>` URL, select `Streamable HTTP`, and save — in the **Gemini Web** view, confirm **8 tools** by default (`9` with `--enable-shell-exec`, `10` with `--enable-delegate`, and up to `12` when delegation worker tools plus shell/read-image flags are enabled). A verified loopback **host** additionally sees the four host-only batch orchestration tools: **14 tools** with `--enable-delegate`, up to **16** with `--enable-shell-exec` and `--enable-read-image` as well.
+3. **Register the Custom MCP App**: paste your full `https://.../mcp/<key>` URL, select `Streamable HTTP`, and save — in the **Worker (Gemini Web)** view, confirm **8 tools** by default (`9` with `--enable-shell-exec`, `10` with `--enable-delegate`, and up to `12` with `--enable-shell-exec` and `--enable-read-image`). With `--enable-delegate`, a **Web Lead** endpoint (`/mcp/lead/<lead_key>`, opt-in via `--enable-web-lead`) exposes **14/15/16 tools** (orchestration + lead tools, worker claim tools hidden), and a verified loopback **LocalHost** (`http://127.0.0.1:3006/mcp/<key>`) sees all **16/17/18 tools** (worker + orchestration + lead).
 4. **Run your first local Coding Agent task**: open a new Gemini Web chat, mention `@<Your App Name>` once (not needed on follow-up turns in the same chat), and ask Gemini to inspect your repo with `workspace_snapshot` or `code_outline`. Mutating tools trigger Gemini's native **Allow / Deny** card.
 5. **Run your first subagent task (optional)**: start with `--enable-delegate`, launch Chrome with `--remote-debugging-port=9222 --user-data-dir=<dir>` (signed in to Gemini), and run `gemlatch delegate --task-file task.md --mention <AppName> --new-chat --format json`.
 6. **Wire up your host agent for automatic delegation**: run `gemlatch install-rule --agent antigravity --mention <AppName>` (also supports `claude` / `cursor` / `codex` — writes the rule file with resolved absolute paths and app name), then **start a new chat** in your host agent so it loads the rule automatically. On Windows, double-click `start-delegate.bat` to start Mode 2 and auto-launch debug Chrome (after switching modes, refresh/save the app once in Developer Mode so its tool schemas are current).
@@ -110,6 +110,26 @@ gemlatch task batch-cancel <batch-id> --abort-inflight
 > - **Refresh Custom App once for Swarm Mode**: because worker tool schemas advertise optional `task_id`, existing Gemini Web Custom MCP App users must refresh and re-save their Custom App once in Developer Mode before using `--concurrent` or `--max-parallel > 1`.
 > - **Reproducible efficiency evidence**: use `scripts/swarm_benchmark.py --provider real-gemini` for a fixed four-task 1/2/4-way run. The repository's mock-CDP result validates the measurement pipeline only and is never reported as real Gemini concurrency or speedup.
 > - **Platform Concurrency & Risk Notice**: `1..=8` (default `1`) is GemLatch's local engineering cap (recommended `4–6` for read-only Hydrogen tasks, `2–4` for isolated writes, `2–3` for Neon). Google does not guarantee or permit any specific multi-tab concurrency number; platform limits vary dynamically, and any rate limit (`15`), CAPTCHA, login prompt, or Allow/Deny card (`4`) immediately pauses new batch dispatches for human handling.
+
+### Web Lead Mode (`v0.8.0` — Dual-Lead Coexistence, Opt-in)
+
+Let Gemini Web itself (e.g. `@MY-Lead` in your regular browser) act as an independent **Lead orchestrator** that reads/edits the repo and schedules Swarm batches alongside local hosts (Antigravity / Claude Code / Codex) with **zero config breakage**.
+
+- **Safe-by-default**: disabled unless you explicitly pass `--enable-web-lead` (requires `--enable-delegate`). When disabled, `/mcp/lead/*` always returns HTTP `404` and behavior matches `v0.7.2`.
+- **Three-role physical isolation (Dual Endpoint + Dual 256-bit Keys)**:
+  - **`LocalHost`** (`http://127.0.0.1:3006/mcp/{secret_key}`): loopback + local-header verified. All tools including worker + orchestration + lead (**16/17/18 tools**). Zero config changes.
+  - **`WebLead`** (`https://<tunnel>/mcp/lead/{lead_key}`, regular browser `@MY-Lead`): separate 256-bit `lead.key` (URL saved to `.runtime/current-lead-mcp-url.txt`). Read-only tools work without `task_id` during active swarms (or pass an active `task_id` for read-only worktree passthrough); write/exec tools run on the main repo when all active workers are isolated; includes `batch_submit`, `batch_status`, `batch_wait` (25s long-poll with `recommended_next_action`), `batch_cancel`, `batch_list`, and `workspace_switch` (**14/15/16 tools**). Worker claim/report tools (`get_pending_task`, `report_task_done`) are hidden and hard-rejected.
+  - **`Worker`** (`https://<tunnel>/mcp/{secret_key}`, `Chrome-GemLatch` CDP 9222 `@MY`): strictly restricted to read/write + `get_pending_task` / `report_task_done` (**10/11/12 tools**). All `batch_*` and `workspace_switch` tools are hidden and hard-rejected, and an anti-recursion guard rejects `depth >= 1` or active worker `task_id` on `batch_submit`.
+- **Shared global concurrency & cross-project scheduling**: `--max-global-workers <1..=8>` (default `4`) bounds active workers across `LocalHost` batches, `WebLead` batches, and standalone `--concurrent` tasks. `batch_submit` supports optional top-level/per-item `workspace_root` (requires `--unrestricted-fs` or allowed root policy) and stamps `origin` (`local_host` | `web_lead`).
+
+```powershell
+# Windows: enable both delegate and Web Lead mode (writes .runtime/current-lead-mcp-url.txt)
+.\scripts\start.ps1 -Workspace "D:\path\to\your\project" -EnableDelegate -EnableWebLead -MaxGlobalWorkers 4
+# Or manual CLI:
+gemlatch --root /path/to/your/project --enable-delegate --enable-web-lead --max-global-workers 4
+```
+
+See [docs/delegate-guide.md](docs/delegate-guide.md) for browser isolation setup (`@MY-Lead` vs `@MY`), `batch_list`, `workspace_switch`, and `gemlatch doctor` Web Lead diagnostics.
 
 ## Documentation
 

@@ -43,7 +43,7 @@ Windows 一键 PowerShell 脚本（`start.ps1` / `stop.ps1` / `rotate-key.ps1`�
 
 1. **通过 HTTPS 暴露本地网关**：启动 `gemlatch`（默认端口 `3006`）并运行 `ngrok http 127.0.0.1:3006`（或 `cloudflared tunnel --url http://127.0.0.1:3006`），将域名与首次启动自动生成的 43 位密钥（手动运行位于 `./secret.key`，Windows `start.bat` / `scripts/start.ps1` 位于 `.runtime/secret.key`）拼为 `https://<你的域名>/mcp/<key>`。
 2. **打开 Gemini 网页端 Developer Mode**：将 Google 账号语言设为 English (US)，打开 [gemini.google.com](https://gemini.google.com)，在左侧边栏 **Preferences** 下进入 `</> Developer Mode`。
-3. **添加 Custom MCP App**：填入完整 `https://.../mcp/<key>`、协议选 `Streamable HTTP` 并保存——默认应识别到 **8 个工具**（加 `--enable-shell-exec` 为 `9` 个，加 `--enable-delegate` 为 `10` 个，再加 `--enable-read-image` 最高 `12` 个）。
+3. **添加 Custom MCP App**：填入完整 `https://.../mcp/<key>`、协议选 `Streamable HTTP` 并保存——默认安全模式应识别到 **8 个工具**（加 `--enable-shell-exec` 为 `9` 个，加 `--enable-delegate` 的 **Worker** 端点为 `10` 个，再加 `--enable-read-image` 最高 `12` 个）。启用 `--enable-web-lead` 后，**Web Lead** 端点（`/mcp/lead/<lead_key>`）暴露 **14/15/16 个工具**（含编排与 Lead 工具，隐藏 worker 领单工具），已验证本机回环的 **LocalHost**（`http://127.0.0.1:3006/mcp/<key>`）可见全部 **16/17/18 个工具**。
 4. **跑通首个本地 Coding Agent 任务**：新开对话输入一次 `@<你的应用名>` 激活（同一会话后续无需重复 `@`），让 Gemini 调用 `workspace_snapshot` 或 `code_outline` 分析代码；写操作会自动弹原生 **Allow / Deny** 确认卡片。
 5. **跑通首个子代理任务（可选）**：加 `--enable-delegate` 启动网关，以 `--remote-debugging-port=9222 --user-data-dir=<独立目录>` 启动已登录 Gemini 的 Chrome，运行 `gemlatch delegate --task-file task.md --mention <应用名> --new-chat --format json`。
 6. **接入主 Agent 自动外包**：运行 `gemlatch install-rule --agent antigravity --mention <应用名>`（同样支持 `claude` / `cursor`，自动写入对应规则位置并填入绝对路径与 App 名），随后在主 Agent 中**新开一个对话**即可自动生效。Windows 可直接双击 `start-delegate.bat` 同时启动模式二网关并自动拉起调试版 Chrome（首次从 8 工具切到 10 工具需在 Developer Mode 刷新保存一次）。
@@ -107,6 +107,26 @@ gemlatch task batch-cancel <batch-id> --abort-inflight
 > [!IMPORTANT]
 > - **升级启用蜂群模式前请刷新一次 Custom App**：由于所有 MCP 工具 schema 新增了可选 `task_id` 参数，老用户在使用 `--concurrent` 或 `--max-parallel > 1` 前，请先在 Gemini Web **Developer Mode 中刷新并重新保存一次 Custom App**。
 > - **平台并发与限流风险提示**：`1..=8`（默认 `1`）仅是 GemLatch 的本地工程并发上限（建议只读 Hydrogen 用 `4–6` 路、隔离写任务用 `2–4` 路、Neon 深度任务用 `2–3` 路）；Google 并不保证或允许任何特定的多标签页并发数，平台配额与风控限制会动态变化。一旦遇到限流（`15`）、人机校验（CAPTCHA）、登录提示或 Allow/Deny 确认卡片（`4`），调度会立即暂停新派发并交由人工处理。
+
+### Web Lead 模式（`v0.8.0` — 双主控共存，默认关闭）
+
+让日常浏览器中的 Gemini 网页端（如 `@MY-Lead`）作为独立的 **Lead 编排主控**，直接调用本地代码工具并调度蜂群批次，与本地宿主（Antigravity / Claude Code / Codex）**零配置改动无缝共存**。
+
+- **安全默认（Safe-by-Default）**：默认关闭，仅在显式传入 `--enable-web-lead`（且同时开启 `--enable-delegate`）时启用；未开启时 `/mcp/lead/*` 始终返回 HTTP `404`，行为与 `v0.7.2` 完全一致。
+- **三角色物理隔离（双端点 + 双 256-bit 密钥）**：
+  - **`LocalHost`**（`http://127.0.0.1:3006/mcp/{secret_key}`）：仅限已验证本机回环与本地头。暴露全部工具（worker + 编排 + Lead，共 **16/17/18 个**），零配置变更。
+  - **`WebLead`**（`https://<tunnel>/mcp/lead/{lead_key}`，日常浏览器 `@MY-Lead`）：使用独立 256-bit `lead.key`（完整 URL 保存于 `.runtime/current-lead-mcp-url.txt`）。活跃蜂群期间只读工具可不带 `task_id`（或传入活跃 `task_id` 透传只读 worktree）；当全部活跃 worker 均处于隔离模式时可执行主仓写/命令操作；包含 `batch_submit`、`batch_status`、`batch_wait`（25s 长轮询并附 `recommended_next_action`）、`batch_cancel`、`batch_list` 与 `workspace_switch`（共 **14/15/16 个工具**）。Worker 领单/回报工具（`get_pending_task`、`report_task_done`）对 Web Lead 隐藏并硬拒绝。
+  - **`Worker`**（`https://<tunnel>/mcp/{secret_key}`，`Chrome-GemLatch` CDP 9222 `@MY`）：仅暴露读写及 `get_pending_task` / `report_task_done`（共 **10/11/12 个工具**）。所有 `batch_*` 与 `workspace_switch` 隐藏并硬拒绝；防递归深度守卫在 `batch_submit` 上拒绝 `depth >= 1` 或活跃 Worker `task_id`。
+- **全局并发上限与跨项目调度**：`--max-global-workers <1..=8>`（默认 `4`）在 `LocalHost` 批次、`WebLead` 批次与独立 `--concurrent` 任务间共享全局并发上限。`batch_submit` 支持顶层与单项 `workspace_root`（需 `--unrestricted-fs` 或允许根策略）并自动标记 `origin`（`local_host` | `web_lead`）。
+
+```powershell
+# Windows：同时开启 delegate 与 Web Lead 模式（写入 .runtime/current-lead-mcp-url.txt）
+.\scripts\start.ps1 -Workspace "D:\path\to\your\project" -EnableDelegate -EnableWebLead -MaxGlobalWorkers 4
+# 或手动 CLI：
+gemlatch --root /path/to/your/project --enable-delegate --enable-web-lead --max-global-workers 4
+```
+
+双浏览器物理隔离（`@MY-Lead` 与 `@MY`）、`batch_list`、`workspace_switch` 与 `gemlatch doctor` 诊断详见 [docs/delegate-guide.md](docs/delegate-guide.md)。
 
 ## 文档索引
 

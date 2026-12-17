@@ -1,5 +1,22 @@
 # Changelog / 更新说明
 
+## 0.8.0 (2026-12-17)
+
+### Web Lead Mode & Dual-Lead Coexistence / Web Lead 模式与双主控共存
+
+- **Safe-by-default opt-in (`--enable-web-lead`)**: Adds Web Lead Mode built on `v0.7.2`, allowing Gemini Web (`@MY-Lead` in the user's regular browser) to act as an independent Lead orchestrator alongside local hosts (Antigravity / Claude Code / Codex) with zero config breakage. Disabled by default; requires `--enable-delegate`. When disabled, `/mcp/lead/*` always returns HTTP `404`. / 新增基于 `v0.7.2` 的 Web Lead 模式，允许日常浏览器中的 Gemini 网页端（`@MY-Lead`）与本地宿主零配置改动共存并独立编排蜂群。默认关闭，需显式开启 `--enable-delegate` 与 `--enable-web-lead`；未开启时 `/mcp/lead/*` 一律返回 HTTP `404`。
+- **Three-role physical isolation (dual endpoint + dual 256-bit keys)**:
+  - `LocalHost` (`http://127.0.0.1:3006/mcp/{secret_key}`, loopback + local headers): all **16/17/18** tools (worker + orchestration + lead).
+  - `WebLead` (`https://<tunnel>/mcp/lead/{lead_key}`, separate 256-bit `lead.key` and `.runtime/current-lead-mcp-url.txt`): **14/15/16** tools; read-only tools work without `task_id` during active swarms (or pass an active `task_id` for read-only worktree passthrough), write/exec tools run on the main repo when all active workers are isolated (blocked with a structured conflict error if a non-isolated worker holds the main-repo lease), and `get_pending_task` / `report_task_done` are hidden and hard-rejected.
+  - `Worker` (`https://<tunnel>/mcp/{secret_key}`, `Chrome-GemLatch` CDP 9222): **10/11/12** tools; `batch_*` and `workspace_switch` are hidden and hard-rejected, with an anti-recursion depth guard rejecting `depth >= 1` or active Worker `task_id` on `batch_submit`.
+- **CLI flags & startup scripts**: Added `--enable-web-lead`, `--lead-key-file <PATH>` (defaults to `lead.key` alongside `secret.key`), `--rotate-lead-key`, and `--max-global-workers <1..=8>` (default `4`, shared across `LocalHost` batches, `WebLead` batches, and standalone `--concurrent` tasks). Updated `scripts/start.ps1` and `scripts/start-delegate.bat` with `-EnableWebLead`, `-RotateLeadKey`, `-MaxGlobalWorkers <N>`, and `.runtime/current-lead-mcp-url.txt` output (respects `-RedactUrl`). / 新增 `--enable-web-lead`、`--lead-key-file`、`--rotate-lead-key` 与 `--max-global-workers`（默认 `4`，范围 `1..=8`），并同步升级 Windows 启动脚本。
+- **New & enhanced Lead/orchestration tools**:
+  - `batch_list` (read-only, auto-runs without approval card): lists active and recent batches with `batch_id`, `origin` (`local_host` | `web_lead`), `status`, `completed/total`, timestamps, and `workspace_root`.
+  - `workspace_switch` (destructive, approval card): Lead/Host tool reusing `WorkspaceManager::switch_root` (idle-only, inherits all lock/lease/in-flight guards).
+  - `batch_wait`: extended long-poll window up to 25s returning `origin`, `completed_count`, `running_count`, `failed_count`, and `recommended_next_action` (`"continue_wait"` | `"yield_to_user"` | `"inspect_results"`).
+  - `batch_submit`: supports optional top-level & per-item `workspace_root` (requires `--unrestricted-fs` or allowed root policy) for cross-project scheduling without mutating the gateway's default root; stamps `origin` (`local_host` | `web_lead`); cross-lead `batch_cancel` records original `origin` and `cancelled_by`.
+- **Diagnostics & defense-in-depth**: `/health` adds `"web_lead"` and `"max_global_workers"` (never exposes keys). `gemlatch doctor` adds Web Lead reachability and dual-key isolation (`lead.key != secret.key`) checks. `lead.key` and `.runtime/current-lead-mcp-url.txt` are added to `protected_paths` (enforced even in `--unrestricted-fs`) and `lead_key` is registered in `Redactor::with_exact_secret`. / `/health` 新增 `web_lead` 与 `max_global_workers` 字段；`gemlatch doctor` 新增 Web Lead 可达性与双密钥隔离校验；`lead.key` 与 `.runtime/current-lead-mcp-url.txt` 纳入永久受保护路径并注册到精确密钥脱敏器。
+
 ## 0.7.2 (2026-12-17)
 
 - Windows: fix delegate startup and E2E health checks to count six delegation/batch tools (#42). / 修复 Windows 委派启动与 E2E 健康检查工具数错误导致的启动超时。

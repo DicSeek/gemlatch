@@ -250,6 +250,41 @@ gemlatch delegate --task-file .gemlatch/task.md --mention gemlatch --ui-mode tas
   - **`send_state_unknown` 防重放保护**：若某任务在发送阶段中断导致发送状态不确定，网关会将其标记为 `send_state_unknown` 并禁止自动重放，避免重复提交副作用。
 - **平台并发风险声明**：`--max-parallel`（默认 `1`，总上限 `8`）与 `--concurrent` 仅为 GemLatch 本地的工程并发上限（建议只读 Hydrogen 用 `4–6`、隔离写任务用 `2–4`、Neon 用 `2–3`）；**Google 并不保证或允许任何特定的多标签页并发数**，平台限流与风控阈值会动态变化。任何限流（`15`）、CAPTCHA、登录提示或 Allow/Deny 确认卡片（`4`）都会立即暂停新批次派发，交由人工处理。
 
+### 2.7 Web Lead 模式与双主控共存（`v0.8.0`，默认关闭）
+
+Web Lead 模式允许日常浏览器中的 Gemini 网页端（如 `@MY-Lead`）作为独立主控直接调用本地代码工具并编排 Swarm 批次，与本机宿主（Antigravity / Claude Code / Codex）**零配置改动共存**。默认关闭，需显式传入 `--enable-web-lead`（且同时开启 `--enable-delegate`）；未开启时 `/mcp/lead/*` 始终返回 HTTP `404`。
+
+#### 一次性绑定与浏览器物理隔离（`@MY-Lead` + `@MY`）
+
+1. **启动网关**：
+   ```powershell
+   # Windows（写入 .runtime/current-mcp-url.txt 与 .runtime/current-lead-mcp-url.txt）
+   .\scripts\start.ps1 -Workspace "D:\path\to\your\project" -EnableDelegate -EnableWebLead -MaxGlobalWorkers 4
+   # 或使用 bat 透传参数
+   .\scripts\start-delegate.bat -EnableWebLead
+   # 手动 CLI（可选 --lead-key-file <PATH> / --rotate-lead-key）
+   gemlatch --root D:\path\to\your\project --allowlist .\allowlist.toml --enable-delegate --enable-web-lead --max-global-workers 4
+   ```
+2. **注册两个独立 Custom MCP App**：
+   - **`@MY`（Worker）**：绑定 `https://<tunnel>/mcp/{secret_key}`（`.runtime/current-mcp-url.txt`），仅暴露 **10/11/12 个工具**（含 `get_pending_task` 与 `report_task_done`；隐藏并硬拒绝所有 `batch_*` 与 `workspace_switch`）。
+   - **`@MY-Lead`（Web Lead）**：绑定 `https://<tunnel>/mcp/lead/{lead_key}`（`.runtime/current-lead-mcp-url.txt`，使用独立 256-bit `lead.key`），暴露 **14/15/16 个工具**（含 `batch_submit`、`batch_status`、`batch_wait`、`batch_cancel`、`batch_list`、`workspace_switch`；隐藏并硬拒绝 `get_pending_task` 与 `report_task_done`）。
+3. **浏览器物理隔离最佳实践**：
+   - **日常浏览器（无 CDP 9222）**：仅使用 `@MY-Lead` 发起规划与批次编排。
+   - **`Chrome-GemLatch`（独立 `--user-data-dir`，CDP 9222）**：仅运行 `@MY` worker，禁止在此浏览器中直接调用 `@MY-Lead`。同时网关内置防递归守卫，在 `batch_submit` 上拒绝 `depth >= 1` 或活跃 Worker `task_id`。
+
+#### 关键能力与共存规则
+
+- **活跃蜂群期间的主仓访问**：Web Lead 在活跃蜂群期间可不带 `task_id` 直接使用只读工具（或显式传入活跃 `task_id` 透传只读查看指定隔离 worktree）。当全部活跃 worker 均处于隔离模式（`--isolate`）时，Web Lead 仍可在主仓库执行写/命令操作；若存在非隔离 worker 持有主仓租约，写/命令操作会返回结构化冲突错误。
+- **跨项目 `workspace_root` 与 `workspace_switch`**：
+  - `batch_submit` 支持可选顶层与单项 `workspace_root`（需开启 `--unrestricted-fs` 或满足允许根策略），在不切换网关默认根目录的情况下跨项目派单，并自动记录 `origin`（`local_host` | `web_lead`）。跨主控 `batch_cancel` 会记录原 `origin` 与 `cancelled_by`。
+  - `workspace_switch`（破坏性操作，触发原生 Allow/Deny 确认卡）复用 `WorkspaceManager::switch_root`，仅在网关空闲时允许切换，并完整继承所有锁/租约/飞行中请求保护。
+- **全局并发上限（`--max-global-workers`）**：默认 `4`，合法范围 `1..=8`，在 `LocalHost` 批次、`WebLead` 批次以及独立 `--concurrent` 任务之间共享。
+- **`batch_list` 与增强 `batch_wait`**：
+  - `batch_list`（只读，免确认卡自动执行）：列出活跃与近期批次，返回 `batch_id`、`origin`（`local_host` | `web_lead`）、`status`、`completed/total`、时间戳与 `workspace_root`。
+  - `batch_wait`：长轮询窗口扩展至最长 **25s**，返回 `origin`、`completed_count`、`running_count`、`failed_count` 与 `recommended_next_action`（`"continue_wait"` | `"yield_to_user"` | `"inspect_results"`）。
+- **`gemlatch doctor` Web Lead 检查**：启用 Web Lead 时，`gemlatch doctor` 会额外检查 Web Lead 端点可达性与双密钥隔离（`lead.key != secret.key`）。`/health` 会返回 `"web_lead"` 与 `"max_global_workers"`（永不暴露任何密钥）。
+- **密钥纵深防御**：`lead.key` 与 `.runtime/current-lead-mcp-url.txt` 已加入永久 `protected_paths`（即使 `--unrestricted-fs` 下仍强制禁止访问），且 `lead_key` 已注册到 `Redactor::with_exact_secret`。
+
 ### 2.6 本地图片与文档附件（`--attach` / `--attach-any`）
 
 由于 Gemini Web Developer Mode 云端 MCP 桥当前会剥离 MCP 工具返回的 `ImageContent` 图像块，需要在 Gemini 网页端查看本机图片、截图、PDF 或文档时，请直接通过模式二原生附件通道上传：
