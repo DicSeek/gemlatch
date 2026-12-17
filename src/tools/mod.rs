@@ -119,6 +119,12 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
                 "Search workspace text by regex, optional glob/subpath and bounded context; default response cap 96 KiB, configurable via max_response_bytes.",
                 true,
             ),
+            definition::<CodeContextArgs>(
+                "code_context",
+                "Combine bounded workspace evidence in one read-only call: symbols, literal query matches, and explicitly selected file fragments. Returns versioned JSON with provenance and a request-bound continuation cursor.",
+                true,
+            )
+            .with_raw_output_schema(Arc::new(code_context_output_schema())),
             definition::<BatchReadArgs>(
                 "batch_read",
                 "Read up to 8 targeted file fragments with 1-based inclusive line ranges. Default 96 KiB (configurable); truncation preserves complete lines and ends with BATCH_READ_TRUNCATION JSON listing every unread path, last_output_line and remaining_start_line/remaining_end_line for exact continuation.",
@@ -181,6 +187,7 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
                         .read_only(read_only)
                         .destructive(!read_only),
                 )
+                .with_raw_output_schema(Arc::new(batch_receipt_output_schema()))
             }
             let get_schema = schemars::schema_for!(GetPendingTaskArgs).to_value();
             let get_tool = Tool::new(
@@ -256,6 +263,62 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
         tools.push(READ_IMAGE_DEFINITION.clone());
     }
     tools
+}
+
+fn batch_receipt_output_schema() -> serde_json::Map<String, serde_json::Value> {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "ok": { "type": "boolean" },
+            "error": { "type": "string" },
+            "batch_id": { "type": "string" },
+            "status": { "type": "string" },
+            "revision": { "type": "integer", "minimum": 0 },
+            "summary": { "type": "object" },
+            "metrics": { "type": "object" },
+            "items": { "type": "array", "items": { "type": "object" } },
+            "results": { "type": "array", "items": { "type": "object" } },
+            "results_omitted": { "type": "integer", "minimum": 0 },
+            "items_omitted": { "type": "integer", "minimum": 0 },
+            "next_token": { "type": "string" },
+            "timed_out": { "type": "boolean" },
+            "batch": { "type": "object" }
+        },
+        "additionalProperties": true
+    })
+    .as_object()
+    .expect("batch receipt schema is an object")
+    .clone()
+}
+
+fn code_context_output_schema() -> serde_json::Map<String, serde_json::Value> {
+    serde_json::json!({
+        "type": "object",
+        "required": ["schema_version", "workspace", "sections", "omitted", "truncated", "next_cursor"],
+        "properties": {
+            "schema_version": { "const": 1 },
+            "workspace": { "type": "object" },
+            "sections": { "type": "array", "items": { "type": "object" } },
+            "omitted": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["path", "reason"],
+                    "properties": {
+                        "path": { "type": "string" },
+                        "reason": { "type": "string" }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            "truncated": { "type": "boolean" },
+            "next_cursor": { "type": ["string", "null"] }
+        },
+        "additionalProperties": false
+    })
+    .as_object()
+    .expect("code_context output schema is an object")
+    .clone()
 }
 
 /// Every stateless HTTP request shares the same workspace, mutation lock and guard.
@@ -853,6 +916,10 @@ async fn dispatch_tool(
         "code_search" => {
             text_output(core.bounded_text(core.code_search_inner(arguments(args)?, &cancel)))
         }
+        "code_context" => ToolOutput::json(
+            core.bounded_text(core.code_context_inner(arguments(args)?, &cancel))
+                .text,
+        ),
         "batch_read" => {
             text_output(core.bounded_text(core.batch_read_inner(arguments(args)?, &cancel)))
         }

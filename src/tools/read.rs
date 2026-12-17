@@ -12,7 +12,8 @@ use rmcp::model::ContentBlock;
 use tokio_util::sync::CancellationToken;
 
 use super::args::{
-    BatchReadArgs, CodeOutlineArgs, CodeSearchArgs, ReadImageArgs, WorkspaceSnapshotArgs,
+    BatchReadArgs, CodeContextArgs, CodeOutlineArgs, CodeSearchArgs, ReadImageArgs,
+    WorkspaceSnapshotArgs,
 };
 use super::helpers::{clip_chars, poisoned, problem, read_lossy, read_text, walk};
 use super::{AgentTools, GitDiffArgs, MAX_FILE_BYTES, TRUNCATED, ToolResult, ToolText};
@@ -515,6 +516,221 @@ impl AgentTools {
         })
     }
 
+    pub(super) fn code_context_inner(
+        &self,
+        args: CodeContextArgs,
+        cancel: &CancellationToken,
+    ) -> ToolResult<ToolText> {
+        let max_bytes = args.max_bytes.unwrap_or(24 * 1024);
+        if !(512..=self.response_bytes).contains(&max_bytes) {
+            return Err(problem(format!(
+                "max_bytes must be between 512 and {}",
+                self.response_bytes
+            )));
+        }
+        let include = args
+            .include
+            .unwrap_or_else(|| vec!["symbols".into(), "matches".into(), "fragments".into()]);
+        if include.iter().any(|part| part == "matches") && args.query.trim().is_empty() {
+            return Err(problem(
+                "query must not be empty when matches are requested",
+            ));
+        }
+        if include.iter().any(|part| {
+            !matches!(
+                part.as_str(),
+                "workspace" | "symbols" | "matches" | "fragments"
+            )
+        }) {
+            return Err(problem(
+                "include entries must be workspace, symbols, matches, or fragments",
+            ));
+        }
+        if args.paths.as_ref().is_some_and(|paths| paths.len() > 8) {
+            return Err(problem("code_context accepts at most 8 paths"));
+        }
+        let request_fingerprint = crate::read_output::sha256_hex(
+            serde_json::to_string(&serde_json::json!({
+                "query": args.query, "subpath": args.subpath, "include": include, "paths": args.paths
+            }))
+            .expect("serializable context request")
+            .as_bytes(),
+        );
+        let offset = match args.cursor.as_deref() {
+            None => 0,
+            Some(cursor) => {
+                let Some((version, fingerprint, offset)) =
+                    cursor.split_once(':').and_then(|(version, rest)| {
+                        rest.split_once(':')
+                            .map(|(fingerprint, offset)| (version, fingerprint, offset))
+                    })
+                else {
+                    return Err(problem("invalid code_context cursor"));
+                };
+                if version != "v1" || fingerprint != &request_fingerprint[..16] {
+                    return Err(problem("code_context cursor does not match this request"));
+                }
+                offset
+                    .parse::<usize>()
+                    .map_err(|_| problem("invalid code_context cursor offset"))?
+            }
+        };
+        let subpath = args.subpath.as_deref().unwrap_or(".");
+        let mut sections = Vec::<serde_json::Value>::new();
+        if include.iter().any(|part| part == "workspace") {
+            let resolved = self.resolve_read_path(subpath)?;
+            sections.push(serde_json::json!({
+                "kind": "workspace", "path": resolved.display_path, "base_head": null, "dirty": null,
+                "reason": "workspace identity; Git status is available from workspace_snapshot"
+            }));
+        }
+        if include.iter().any(|part| part == "symbols") {
+            let outline = self.code_outline_inner(
+                CodeOutlineArgs {
+                    subpath: Some(subpath.to_owned()),
+                    max_files: Some(24),
+                },
+                cancel,
+            )?;
+            for row in outline.text.lines().filter(|line| !line.trim().is_empty()) {
+                let (path, text) = row.split_once(": ").unwrap_or((subpath, row));
+                let (start_line, end_line, signature) = parse_outline_row(text);
+                sections.push(serde_json::json!({
+                    "kind": "symbol", "path": path, "start_line": start_line, "end_line": end_line,
+                    "name": outline_symbol_name(signature), "text": text, "sha256_prefix": &crate::read_output::sha256_hex(row.as_bytes())[..16],
+                    "reason": "bounded code outline"
+                }));
+            }
+        }
+        if include.iter().any(|part| part == "matches") {
+            let matches = self.code_search_inner(
+                CodeSearchArgs {
+                    pattern: regex::escape(&args.query),
+                    subpath: Some(subpath.to_owned()),
+                    glob: None,
+                    context: Some(0),
+                    max_hits: Some(40),
+                },
+                cancel,
+            )?;
+            for row in matches.text.lines().filter(|line| {
+                !line.starts_with('[') && !line.starts_with('(') && !line.trim().is_empty()
+            }) {
+                let (location, text) = row.split_once(": ").unwrap_or(("", row));
+                let (path, line) = location.rsplit_once(':').unwrap_or((location, ""));
+                sections.push(serde_json::json!({
+                    "kind": "match", "path": path, "line": line.parse::<usize>().ok(),
+                    "text": text, "sha256_prefix": &crate::read_output::sha256_hex(row.as_bytes())[..16],
+                    "reason": "literal query match"
+                }));
+            }
+        }
+        if include.iter().any(|part| part == "fragments") {
+            if let Some(paths) = &args.paths {
+                let fragments = self.batch_read_inner(
+                    BatchReadArgs {
+                        items: paths
+                            .iter()
+                            .map(|path| super::args::ReadItem {
+                                path: path.clone(),
+                                start_line: None,
+                                end_line: None,
+                            })
+                            .collect(),
+                    },
+                    cancel,
+                )?;
+                eprintln!("CTX FRAGMENTS: {:?}", fragments.text);
+                for block in fragments.text.split("=== ").skip(1) {
+                    let Some((header, body)) = block.split_once(" ===\n") else {
+                        continue;
+                    };
+                    let path = header.split(" [Lines").next().unwrap_or(header);
+                    let (start, end) = header
+                        .split(" [Lines ")
+                        .nth(1)
+                        .and_then(|range| range.split_once(" /"))
+                        .and_then(|(range, _)| range.split_once('-'))
+                        .and_then(|(start, end)| {
+                            Some((start.parse::<usize>().ok()?, end.parse::<usize>().ok()?))
+                        })
+                        .unwrap_or((1, 0));
+                    sections.push(serde_json::json!({
+                        "kind": "fragment", "path": path, "start_line": start, "end_line": end,
+                        "sha256_prefix": header.rsplit("sha256:").next().unwrap_or(""), "text": body.trim_end(),
+                        "reason": "explicitly requested file fragment"
+                    }));
+                }
+            }
+        }
+        let mut cursor_offset = offset;
+        if cursor_offset > sections.len() {
+            return Err(problem(
+                "code_context cursor is beyond the available results",
+            ));
+        }
+        let mut page = Vec::new();
+        let mut used = 256usize;
+        for section in sections.iter().skip(cursor_offset) {
+            if cancel.is_cancelled() {
+                return Err(problem("execution was cancelled"));
+            }
+            let size = serde_json::to_vec(section)
+                .map_err(|error| problem(error.to_string()))?
+                .len()
+                + 1;
+            if used.saturating_add(size) > max_bytes {
+                break;
+            }
+            used += size;
+            page.push(section.clone());
+            cursor_offset += 1;
+        }
+        if page.is_empty() && cursor_offset < sections.len() {
+            return Err(problem(
+                "max_bytes is too small for the next complete evidence section",
+            ));
+        }
+        loop {
+            let truncated = cursor_offset < sections.len();
+            let next_cursor =
+                truncated.then(|| format!("v1:{}:{cursor_offset}", &request_fingerprint[..16]));
+            let omitted = if truncated {
+                sections
+                    .iter()
+                    .skip(cursor_offset)
+                    .filter_map(|section| section["path"].as_str())
+                    .map(|path| serde_json::json!({"path": path, "reason": "response_budget"}))
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            let response = serde_json::json!({
+                "schema_version": 1,
+                "workspace": {
+                    "base_head": null, "dirty": null,
+                    "reason": "Git metadata unavailable in this read-only context response; use workspace_snapshot for status"
+                },
+                "sections": page,
+                "omitted": omitted,
+                "truncated": truncated, "next_cursor": next_cursor
+            });
+            let serialized =
+                serde_json::to_string(&response).map_err(|error| problem(error.to_string()))?;
+            let (text, redacted) = self.redactor.redact_counted(TextKind::Output, &serialized);
+            if text.len() <= max_bytes {
+                return Ok(ToolText { text, redacted });
+            }
+            if page.pop().is_some() && cursor_offset > offset {
+                cursor_offset -= 1;
+                continue;
+            }
+            return Err(problem(
+                "max_bytes is too small for response metadata; reduce requested paths or increase max_bytes",
+            ));
+        }
+    }
+
     pub fn batch_read(&self, args: BatchReadArgs) -> String {
         self.bounded_text(self.batch_read_inner(args, &CancellationToken::new()))
             .text
@@ -614,6 +830,46 @@ impl AgentTools {
             }
         }
     }
+}
+
+fn parse_outline_row(text: &str) -> (Option<usize>, Option<usize>, &str) {
+    let Some(rest) = text.strip_prefix('L') else {
+        return (None, None, text);
+    };
+    let Some((range, signature)) = rest.split_once(' ') else {
+        return (None, None, text);
+    };
+    let (start, end) = range.split_once('-').unwrap_or((range, range));
+    (start.parse().ok(), end.parse().ok(), signature.trim())
+}
+
+fn outline_symbol_name(signature: &str) -> Option<&str> {
+    let tokens = signature.split_whitespace().collect::<Vec<_>>();
+    let declaration = tokens.iter().position(|token| {
+        matches!(
+            token.trim_matches(
+                |character: char| !character.is_ascii_alphanumeric() && character != '_'
+            ),
+            "fn" | "struct"
+                | "enum"
+                | "trait"
+                | "type"
+                | "interface"
+                | "class"
+                | "function"
+                | "const"
+                | "let"
+        )
+    })?;
+    tokens
+        .get(declaration + 1)
+        .map(|name| {
+            name.trim_start_matches('*')
+                .trim_matches(|character: char| {
+                    !character.is_ascii_alphanumeric() && character != '_'
+                })
+        })
+        .filter(|name| !name.is_empty())
 }
 
 fn outline_fallback(source: &str, output: &mut Vec<String>) {
@@ -882,6 +1138,73 @@ mod tests {
         assert!(
             output.starts_with("[walk warning] a_removed.rs: "),
             "{output}"
+        );
+    }
+
+    #[test]
+    fn code_context_returns_structured_evidence_and_request_bound_cursor() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        for index in 0..4 {
+            fs::write(
+                root.join(format!("file{index}.txt")),
+                format!("evidence {index}\n"),
+            )
+            .unwrap();
+        }
+        let allowlist = temp.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+        let tools = AgentTools::new(&root, &allowlist).unwrap();
+        let args = CodeContextArgs {
+            query: "evidence".into(),
+            subpath: None,
+            include: Some(vec!["fragments".into()]),
+            paths: Some((0..4).map(|index| format!("file{index}.txt")).collect()),
+            max_bytes: Some(512),
+            cursor: None,
+        };
+        let first: serde_json::Value = serde_json::from_str(
+            &tools
+                .code_context_inner(args, &CancellationToken::new())
+                .unwrap()
+                .text,
+        )
+        .unwrap();
+        assert_eq!(first["schema_version"], 1);
+        assert_eq!(first["sections"][0]["kind"], "fragment");
+        assert_eq!(first["truncated"], true);
+        let cursor = first["next_cursor"].as_str().unwrap().to_owned();
+        let next_args = CodeContextArgs {
+            query: "evidence".into(),
+            subpath: None,
+            include: Some(vec!["fragments".into()]),
+            paths: Some((0..4).map(|index| format!("file{index}.txt")).collect()),
+            max_bytes: Some(512),
+            cursor: Some(cursor),
+        };
+        let next: serde_json::Value = serde_json::from_str(
+            &tools
+                .code_context_inner(next_args, &CancellationToken::new())
+                .unwrap()
+                .text,
+        )
+        .unwrap();
+        assert_ne!(first["sections"][0]["path"], next["sections"][0]["path"]);
+        assert!(
+            tools
+                .code_context_inner(
+                    CodeContextArgs {
+                        query: "other".into(),
+                        subpath: None,
+                        include: Some(vec!["fragments".into()]),
+                        paths: Some((0..4).map(|index| format!("file{index}.txt")).collect()),
+                        max_bytes: Some(512),
+                        cursor: first["next_cursor"].as_str().map(str::to_owned),
+                    },
+                    &CancellationToken::new()
+                )
+                .is_err()
         );
     }
 }

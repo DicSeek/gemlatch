@@ -2620,13 +2620,56 @@ async fn mcp_batch_submit_wait_status_and_cancel_use_durable_background_runs() {
                 ]
             },
             "max_parallel": 2,
-            "cdp_port": cdp.cdp_port
+            "cdp_port": cdp.cdp_port,
+            "idempotency_key": "mcp-batch-retry-test"
         }),
     )
     .await;
     assert_ne!(submitted["result"]["isError"], true, "{submitted}");
     let submitted = &submitted["result"]["structuredContent"];
     let batch_id = submitted["batch_id"].as_str().unwrap().to_owned();
+    let replay = mcp_call(
+        gw.port,
+        &gw.key,
+        99,
+        "batch_submit",
+        json!({
+            "manifest": {
+                "defaults": {
+                    "isolate": true,
+                    "context_files": [context_path]
+                },
+                "tasks": [
+                    {"id": "one", "prompt": "BENCHMARK_TASK_ONE", "access": "write"},
+                    {"id": "two", "prompt": "BENCHMARK_TASK_TWO", "access": "write"}
+                ]
+            },
+            "max_parallel": 2,
+            "cdp_port": cdp.cdp_port,
+            "idempotency_key": "mcp-batch-retry-test"
+        }),
+    )
+    .await;
+    assert_ne!(replay["result"]["isError"], true, "{replay}");
+    assert_eq!(replay["result"]["structuredContent"]["batch_id"], batch_id);
+    assert_eq!(
+        replay["result"]["structuredContent"]["idempotent_replay"],
+        true
+    );
+    let collision = mcp_call(
+        gw.port,
+        &gw.key,
+        100,
+        "batch_submit",
+        json!({
+            "manifest": {"tasks": [{"id": "different", "prompt": "OTHER_TASK", "access": "write"}]},
+            "max_parallel": 1,
+            "cdp_port": cdp.cdp_port,
+            "idempotency_key": "mcp-batch-retry-test"
+        }),
+    )
+    .await;
+    assert_eq!(collision["result"]["isError"], true, "{collision}");
     let initial_token = submitted["next_token"]
         .as_str()
         .expect("batch_submit must return an initial next_token")

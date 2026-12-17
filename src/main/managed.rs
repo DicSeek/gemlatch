@@ -1032,6 +1032,8 @@ struct BatchSubmitRequest {
     stop_on_error: Option<bool>,
     #[serde(default)]
     cdp_port: Option<u16>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1321,6 +1323,29 @@ pub(super) fn routes() -> Router<LocalAppState> {
                  Json(request): Json<BatchSubmitRequest>| async move {
                     let runtime = state.manager.runtime()?.clone();
                     let root = state.manager.current_tools().root().to_path_buf();
+                    let idempotency = request.idempotency_key.as_deref().map(|key| {
+                        let key = key.trim();
+                        if key.is_empty() || key.len() > 256 || key.chars().any(char::is_control) {
+                            Err(error(StatusCode::BAD_REQUEST, "invalid_idempotency_key", "idempotency_key must contain 1..=256 non-control characters"))
+                        } else {
+                            let key_hash = {
+                                use sha2::{Digest, Sha256};
+                                Sha256::digest(key.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+                            };
+                            let request_hash = serde_json::to_vec(&json!({
+                                "manifest": &request.manifest,
+                                "max_parallel": request.max_parallel,
+                                "base_ref": &request.base_ref,
+                                "stop_on_error": request.stop_on_error,
+                                "cdp_port": request.cdp_port,
+                            })).map(|bytes| {
+                                use sha2::{Digest, Sha256};
+                                Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+                            })
+                                .map_err(internal)?;
+                            Ok((key_hash, request_hash))
+                        }
+                    }).transpose()?;
                     let prepared = tokio::task::spawn_blocking(move || {
                         prepare_batch_submission(
                             request.manifest,
@@ -1354,6 +1379,27 @@ pub(super) fn routes() -> Router<LocalAppState> {
                         }
                     }
                     let update = runtime.batch_update.lock().await;
+                    if let Some((key_hash, request_hash)) = &idempotency {
+                        if let Some(record) = runtime.batch_idempotency_record(key_hash).map_err(internal)? {
+                            if record.request_hash != *request_hash {
+                                return Err(workspace_conflict("idempotency_key was already used with a different batch request"));
+                            }
+                            let checkpoint = runtime.batch_progress(&record.batch_id).map_err(internal)?
+                                .ok_or_else(|| internal("idempotent batch checkpoint is missing; refusing to submit duplicate work"))?;
+                            let checkpoint_path = runtime.batch_checkpoint_path(&record.batch_id).map_err(internal)?;
+                            let token = RuntimeState::batch_state_token(&checkpoint);
+                            return Ok(Json(json!({
+                                "batch_id": checkpoint.batch_id,
+                                "status": checkpoint.status,
+                                "max_parallel": checkpoint.max_parallel,
+                                "revision": checkpoint.revision,
+                                "checkpoint_path": strip_verbatim_prefix(checkpoint_path),
+                                "token": token.clone(),
+                                "next_token": token,
+                                "idempotent_replay": true,
+                            })));
+                        }
+                    }
                     if runtime
                         .batch_progress(&prepared.batch_id)
                         .map_err(internal)?
@@ -1372,9 +1418,21 @@ pub(super) fn routes() -> Router<LocalAppState> {
                         .prepare_batch_manifest(&mut checkpoint)
                         .map_err(internal)?;
                     checkpoint.revision = 1;
+                    if let Some((key_hash, request_hash)) = &idempotency {
+                        runtime.set_batch_idempotency_record(key_hash, &gemlatch::runtime_state::BatchIdempotencyRecord {
+                            request_hash: request_hash.clone(),
+                            batch_id: checkpoint.batch_id.clone(),
+                            created_at: gemlatch::clock::Utc::now().to_rfc3339(),
+                        }).map_err(internal)?;
+                    }
                     let checkpoint_path = runtime
                         .set_batch_checkpoint(&checkpoint)
-                        .map_err(internal)?;
+                        .map_err(|err| {
+                            if let Some((key_hash, _)) = &idempotency {
+                                let _ = runtime.remove_batch_idempotency_record(key_hash);
+                            }
+                            internal(err)
+                        })?;
                     drop(update);
 
                     let batch_id = checkpoint.batch_id.clone();
@@ -1423,6 +1481,7 @@ pub(super) fn routes() -> Router<LocalAppState> {
                         "checkpoint_path": strip_verbatim_prefix(checkpoint_path),
                         "token": token.clone(),
                         "next_token": token,
+                        "idempotent_replay": false,
                     })))
                 },
             )
@@ -1465,6 +1524,10 @@ pub(super) fn routes() -> Router<LocalAppState> {
                             ));
                         };
                         let token = RuntimeState::batch_state_token(&checkpoint);
+                        let (changed_items, resync_required) = runtime
+                            .batch_changed_items_since(&checkpoint, baseline.as_deref())
+                            .map_err(internal)?;
+                        let changed_items = changed_items.into_iter().collect::<Vec<_>>();
                         let changed = baseline
                             .as_deref()
                             .is_some_and(|previous| previous != token);
@@ -1485,6 +1548,8 @@ pub(super) fn routes() -> Router<LocalAppState> {
                             return Ok::<_, HttpError>(Json(json!({
                                 "checkpoint": checkpoint,
                                 "token": token,
+                                "changed_items": changed_items,
+                                "resync_required": resync_required,
                                 "timed_out": false,
                                 "checkpoint_path": strip_verbatim_prefix(&checkpoint_path),
                             })));
@@ -1498,6 +1563,8 @@ pub(super) fn routes() -> Router<LocalAppState> {
                             return Ok(Json(json!({
                                 "checkpoint": checkpoint,
                                 "token": token,
+                                "changed_items": changed_items,
+                                "resync_required": resync_required,
                                 "timed_out": true,
                                 "checkpoint_path": strip_verbatim_prefix(&checkpoint_path),
                             })));
@@ -1508,6 +1575,8 @@ pub(super) fn routes() -> Router<LocalAppState> {
                                 return Ok(Json(json!({
                                     "checkpoint": checkpoint,
                                     "token": token,
+                                    "changed_items": changed_items,
+                                    "resync_required": resync_required,
                                     "timed_out": true,
                                     "checkpoint_path": strip_verbatim_prefix(&checkpoint_path),
                                 })));

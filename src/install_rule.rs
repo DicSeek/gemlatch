@@ -10,6 +10,8 @@ use crate::sandbox::strip_verbatim_prefix;
 
 const CLAUDE_START: &str = "<!-- GEMLATCH_DELEGATION_RULE:START -->";
 const CLAUDE_END: &str = "<!-- GEMLATCH_DELEGATION_RULE:END -->";
+const CODEX_START: &str = "<!-- GEMLATCH_CODEX_RULE:START -->";
+const CODEX_END: &str = "<!-- GEMLATCH_CODEX_RULE:END -->";
 const SKILL_DIR_NAME: &str = "gemlatch-delegation";
 const DISPATCH_SCRIPT: &str = if cfg!(windows) {
     "dispatch-delegate.ps1"
@@ -22,6 +24,7 @@ pub enum RuleAgent {
     Antigravity,
     Claude,
     Cursor,
+    Codex,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -113,7 +116,7 @@ fn resolve_target(opts: &InstallRuleOptions) -> io::Result<PathBuf> {
 
     let scope = opts.scope.unwrap_or(match opts.agent {
         RuleAgent::Cursor => RuleScope::Project,
-        RuleAgent::Antigravity | RuleAgent::Claude => RuleScope::Global,
+        RuleAgent::Antigravity | RuleAgent::Claude | RuleAgent::Codex => RuleScope::Global,
     });
     if opts.mode == RuleMode::Skill {
         return Ok(match scope {
@@ -131,6 +134,11 @@ fn resolve_target(opts: &InstallRuleOptions) -> io::Result<PathBuf> {
                     .join("SKILL.md"),
                 // The shared Agent Skills directory also feeds generic agents.
                 RuleAgent::Cursor => home_dir()?
+                    .join(".agents")
+                    .join("skills")
+                    .join(SKILL_DIR_NAME)
+                    .join("SKILL.md"),
+                RuleAgent::Codex => home_dir()?
                     .join(".agents")
                     .join("skills")
                     .join(SKILL_DIR_NAME)
@@ -157,6 +165,11 @@ fn resolve_target(opts: &InstallRuleOptions) -> io::Result<PathBuf> {
                         .join("skills")
                         .join(SKILL_DIR_NAME)
                         .join("SKILL.md"),
+                    RuleAgent::Codex => base
+                        .join(".agents")
+                        .join("skills")
+                        .join(SKILL_DIR_NAME)
+                        .join("SKILL.md"),
                 }
             }
         });
@@ -174,6 +187,7 @@ fn resolve_target(opts: &InstallRuleOptions) -> io::Result<PathBuf> {
                     "Cursor rules are project-scoped under .cursor/rules/. Use --scope project or pass --output <path>.",
                 ));
             }
+            RuleAgent::Codex => home_dir()?.join(".codex").join("AGENTS.md"),
         },
         RuleScope::Project => {
             let base = match &opts.project_dir {
@@ -190,6 +204,7 @@ fn resolve_target(opts: &InstallRuleOptions) -> io::Result<PathBuf> {
                     .join(".cursor")
                     .join("rules")
                     .join("gemlatch-delegation.mdc"),
+                RuleAgent::Codex => base.join("AGENTS.md"),
             }
         }
     })
@@ -261,9 +276,9 @@ fn write_rule(target: &Path, agent: RuleAgent, rule: &str, force: bool) -> io::R
         Err(err) => return Err(err),
     };
     let content = match (agent, existing.as_deref()) {
-        (RuleAgent::Claude, Some(bytes)) => {
+        (RuleAgent::Claude | RuleAgent::Codex, Some(bytes)) => {
             let text = std::str::from_utf8(bytes).map_err(io::Error::other)?;
-            merge_claude_rule(text, rule)?
+            merge_marked_rule(text, rule, agent)?
         }
         (_, Some(bytes)) if bytes == rule.as_bytes() => return Ok(()),
         (_, Some(_)) if !force => {
@@ -289,7 +304,7 @@ fn write_rule(target: &Path, agent: RuleAgent, rule: &str, force: bool) -> io::R
             .as_file()
             .set_permissions(fs::metadata(target)?.permissions())?;
     }
-    if existing.is_some() || (force && agent != RuleAgent::Claude) {
+    if existing.is_some() || (force && !matches!(agent, RuleAgent::Claude | RuleAgent::Codex)) {
         temporary.persist(target)?;
     } else {
         temporary.persist_noclobber(target)?;
@@ -297,7 +312,16 @@ fn write_rule(target: &Path, agent: RuleAgent, rule: &str, force: bool) -> io::R
     Ok(())
 }
 
-fn merge_claude_rule(existing: &str, rule: &str) -> io::Result<String> {
+fn merge_marked_rule(existing: &str, rule: &str, agent: RuleAgent) -> io::Result<String> {
+    let (start_marker, end_marker) = match agent {
+        RuleAgent::Claude => (CLAUDE_START, CLAUDE_END),
+        RuleAgent::Codex => (CODEX_START, CODEX_END),
+        _ => {
+            return Err(io::Error::other(
+                "marked rule merge is only supported for Claude and Codex",
+            ));
+        }
+    };
     let crlf = existing.contains("\r\n");
     let newline = if crlf { "\r\n" } else { "\n" };
     let rendered = if crlf {
@@ -306,8 +330,8 @@ fn merge_claude_rule(existing: &str, rule: &str) -> io::Result<String> {
         rule.to_owned()
     };
     let block = rendered.trim_end_matches(['\r', '\n']);
-    let mut starts = existing.match_indices(CLAUDE_START);
-    let mut ends = existing.match_indices(CLAUDE_END);
+    let mut starts = existing.match_indices(start_marker);
+    let mut ends = existing.match_indices(end_marker);
     match (starts.next(), ends.next()) {
         (Some((start, _)), Some((end, _)))
             if start < end && starts.next().is_none() && ends.next().is_none() =>
@@ -315,7 +339,7 @@ fn merge_claude_rule(existing: &str, rule: &str) -> io::Result<String> {
             Ok(format!(
                 "{}{block}{}",
                 &existing[..start],
-                &existing[end + CLAUDE_END.len()..]
+                &existing[end + end_marker.len()..]
             ))
         }
         (None, None) => {
@@ -332,7 +356,7 @@ fn merge_claude_rule(existing: &str, rule: &str) -> io::Result<String> {
             Ok(combined)
         }
         _ => Err(io::Error::other(
-            "Claude rule markers are incomplete, out of order, or repeated. Fix the markers before installing",
+            "rule markers are incomplete, out of order, or repeated. Fix the markers before installing",
         )),
     }
 }
@@ -583,6 +607,7 @@ Never bypass Allow/Deny cards or auto-click Allow. The user handles sign-in, CAP
         RuleAgent::Cursor => {
             format!("---\ndescription: \"{description}\"\nalwaysApply: true\n---\n{body}")
         }
+        RuleAgent::Codex => format!("{CODEX_START}\n{body}{CODEX_END}\n"),
     })
 }
 
@@ -611,7 +636,12 @@ mod tests {
     #[test]
     fn renders_each_agent_in_both_languages_with_native_dispatch_flags() {
         let dir = tempdir().unwrap();
-        for agent in [RuleAgent::Antigravity, RuleAgent::Claude, RuleAgent::Cursor] {
+        for agent in [
+            RuleAgent::Antigravity,
+            RuleAgent::Claude,
+            RuleAgent::Cursor,
+            RuleAgent::Codex,
+        ] {
             for (lang, heading) in [
                 (RuleLanguage::Zh, "# GemLatch 委派规则"),
                 (RuleLanguage::En, "# GemLatch delegation rule"),
@@ -638,6 +668,10 @@ mod tests {
                         assert!(rule.starts_with("---\ndescription: \""));
                         assert!(rule.contains("\nalwaysApply: true\n---\n"));
                         assert!(!rule.contains("trigger:"));
+                    }
+                    RuleAgent::Codex => {
+                        assert!(rule.starts_with(&format!("{CODEX_START}\n{heading}")));
+                        assert!(rule.ends_with(&format!("{CODEX_END}\n")));
                     }
                 }
                 let [
@@ -741,6 +775,7 @@ mod tests {
                     .join("gemlatch-delegation.md"),
             ),
             (RuleAgent::Claude, home.join(".claude").join("CLAUDE.md")),
+            (RuleAgent::Codex, home.join(".codex").join("AGENTS.md")),
         ] {
             let opts = options(agent, dir.path());
             assert_eq!(
@@ -762,6 +797,7 @@ mod tests {
                     .join("gemlatch-delegation.md"),
             ),
             (RuleAgent::Claude, dir.path().join("CLAUDE.md")),
+            (RuleAgent::Codex, dir.path().join("AGENTS.md")),
             (
                 RuleAgent::Cursor,
                 dir.path()
@@ -954,5 +990,50 @@ mod tests {
         assert!(output.starts_with(&format!("Target: {}\n\n---\n", target.display())));
         assert!(output.contains("alwaysApply: true"));
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn codex_project_install_preserves_and_updates_existing_agents_instructions() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("AGENTS.md");
+        fs::write(
+            &target,
+            "# Existing project guidance\n\nKeep this paragraph.\n",
+        )
+        .unwrap();
+        let mut opts = options(RuleAgent::Codex, dir.path());
+        opts.scope = Some(RuleScope::Project);
+        opts.output = Some(target.clone());
+
+        install_rule(&opts, &mut Vec::new()).unwrap();
+        let first = fs::read_to_string(&target).unwrap();
+        assert!(first.starts_with("# Existing project guidance\n\nKeep this paragraph."));
+        assert!(first.contains(CODEX_START));
+        assert!(first.contains("--mention gemlatch"));
+
+        opts.mention = "new-app".into();
+        install_rule(&opts, &mut Vec::new()).unwrap();
+        let updated = fs::read_to_string(&target).unwrap();
+        assert!(updated.starts_with("# Existing project guidance\n\nKeep this paragraph."));
+        assert!(updated.contains("new-app"));
+        assert!(!updated.contains("--mention gemlatch"));
+        assert_eq!(updated.matches(CODEX_START).count(), 1);
+        assert_eq!(updated.matches(CODEX_END).count(), 1);
+    }
+
+    #[test]
+    fn codex_install_refuses_malformed_markers_without_losing_user_content() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("AGENTS.md");
+        let original = "# User instructions\n<!-- GEMLATCH_CODEX_RULE:START -->\nmissing end";
+        fs::write(&target, original).unwrap();
+        let mut opts = options(RuleAgent::Codex, dir.path());
+        opts.scope = Some(RuleScope::Project);
+        opts.output = Some(target.clone());
+        opts.force = true;
+
+        let error = install_rule(&opts, &mut Vec::new()).unwrap_err();
+        assert!(error.to_string().contains("markers"));
+        assert_eq!(fs::read_to_string(target).unwrap(), original);
     }
 }

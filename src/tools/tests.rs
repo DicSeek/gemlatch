@@ -910,6 +910,24 @@ mod mcp_tests {
                 tool.name.as_ref(),
                 "batch_submit" | "batch_status" | "batch_wait" | "batch_cancel"
             ) {
+                let output_schema = tool
+                    .output_schema
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("batch tool {} missing outputSchema", tool.name));
+                assert_eq!(
+                    output_schema.get("type").and_then(|v| v.as_str()),
+                    Some("object")
+                );
+                let output_properties = output_schema
+                    .get("properties")
+                    .and_then(|value| value.as_object())
+                    .expect("batch outputSchema properties");
+                for property in ["ok", "error", "batch_id", "status", "next_token"] {
+                    assert!(
+                        output_properties.contains_key(property),
+                        "batch outputSchema missing {property}"
+                    );
+                }
                 assert!(
                     !props.contains_key("task_id"),
                     "host batch tool {} must not inherit the worker task_id",

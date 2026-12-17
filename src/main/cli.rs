@@ -117,7 +117,7 @@ pub(super) enum Commands {
     },
     /// Diagnose the local gateway, public tunnel, Chrome CDP, and Gemini Web readiness.
     Doctor(DoctorArgs),
-    /// Install a GemLatch delegation rule for Antigravity, Claude Code, or Cursor.
+    /// Install a GemLatch delegation rule for Antigravity, Claude Code, Cursor, or Codex.
     InstallRule(InstallRuleArgs),
 }
 
@@ -130,7 +130,7 @@ pub(super) struct InstallRuleArgs {
     pub(super) mention: String,
     #[arg(long, value_enum, default_value = "zh")]
     pub(super) lang: RuleLanguage,
-    /// Defaults to global for Antigravity and Claude Code, project for Cursor.
+    /// Defaults to global for Antigravity, Claude Code, and Codex; project for Cursor.
     #[arg(long, value_enum)]
     pub(super) scope: Option<RuleScope>,
     /// `always_on` loads the rule in every conversation (default). `skill` installs an on-demand

@@ -64,6 +64,7 @@ async fn submit(
         "base_ref": args.base_ref,
         "stop_on_error": args.stop_on_error,
         "cdp_port": args.cdp_port,
+        "idempotency_key": args.idempotency_key,
     });
     let mut value = with_cancel(
         &cancel,
@@ -156,6 +157,32 @@ async fn wait(
         .cloned()
         .unwrap_or(serde_json::Value::Null);
     let mut result = enrich(port, &checkpoint, &token, true, &checkpoint_path, &cancel).await?;
+    let resync_required = raw
+        .get("resync_required")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let item_values = checkpoint
+        .get("items")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let changed_items = if resync_required {
+        item_values
+    } else {
+        raw.get("changed_items")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|index| {
+                index
+                    .as_u64()
+                    .and_then(|index| item_values.get(index as usize))
+                    .cloned()
+            })
+            .collect()
+    };
+    result["changed_items"] = serde_json::Value::Array(changed_items);
+    result["resync_required"] = resync_required.into();
     result["timed_out"] = raw
         .get("timed_out")
         .and_then(serde_json::Value::as_bool)

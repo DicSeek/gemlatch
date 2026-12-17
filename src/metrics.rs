@@ -16,6 +16,24 @@ pub struct TaskMetrics {
     pub acceptance_ms: u64,
     #[serde(default)]
     pub total_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_model_turns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_request_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_response_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_input_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_active_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rework_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_cache_hits: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_wait_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_approval_wait_ms: Option<u64>,
 }
 
 impl TaskMetrics {
@@ -47,6 +65,31 @@ pub struct BatchMetrics {
 impl BatchMetrics {
     pub fn is_zero(&self) -> bool {
         *self == Self::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn externally_measured_values_remain_unknown_when_not_supplied() {
+        let old_report = serde_json::json!({
+            "queue_wait_ms": 4,
+            "total_ms": 10
+        });
+        let metrics: TaskMetrics = serde_json::from_value(old_report).unwrap();
+        assert_eq!(metrics.agent_model_turns, None);
+        assert_eq!(metrics.human_active_ms, None);
+        assert_eq!(metrics.mcp_request_bytes, None);
+        assert!(!metrics.is_zero());
+        assert!(
+            !serde_json::to_value(metrics)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("agent_model_turns")
+        );
     }
 }
 

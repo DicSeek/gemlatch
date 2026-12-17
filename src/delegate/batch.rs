@@ -98,6 +98,30 @@ fn default_one() -> usize {
     1
 }
 
+fn order_ready_candidates(candidates: &mut [usize], estimates: &[Option<u64>]) {
+    candidates.sort_by(|left, right| {
+        estimates[*right]
+            .unwrap_or_default()
+            .cmp(&estimates[*left].unwrap_or_default())
+            .then_with(|| left.cmp(right))
+    });
+}
+
+#[cfg(test)]
+mod ready_queue_tests {
+    use super::order_ready_candidates;
+
+    #[test]
+    fn explicit_longer_estimates_start_first_with_manifest_order_ties() {
+        let estimates = [None, Some(20), Some(80), Some(80), Some(0)];
+        let mut candidates = vec![0, 1, 2, 3, 4];
+
+        order_ready_candidates(&mut candidates, &estimates);
+
+        assert_eq!(candidates, [2, 3, 0, 1, 4]);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskAccess {
@@ -198,6 +222,8 @@ pub struct BatchTaskItem {
     pub exclusive_group: Option<String>,
     #[serde(default)]
     pub context_files: Option<Vec<String>>,
+    #[serde(default)]
+    pub estimated_duration_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -2458,11 +2484,8 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                 && !cancelled_by_user
             {
                 let slots = plan.max_parallel - join_set.len();
-                let mut ready = Vec::with_capacity(slots);
+                let mut candidates = Vec::new();
                 for (idx, task) in plan.tasks.iter().enumerate() {
-                    if ready.len() == slots {
-                        break;
-                    }
                     if !matches!(states[idx], SlotState::Pending)
                         || task
                             .exclusive_group
@@ -2475,7 +2498,17 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                     {
                         continue;
                     }
-                    ready.push(idx);
+                    candidates.push(idx);
+                }
+                let estimates: Vec<_> = plan
+                    .tasks
+                    .iter()
+                    .map(|task| task.item.estimated_duration_ms)
+                    .collect();
+                order_ready_candidates(&mut candidates, &estimates);
+                let mut ready: Vec<_> = candidates.into_iter().take(slots).collect();
+                for &idx in &ready {
+                    let task = &plan.tasks[idx];
                     states[idx] = SlotState::Running;
                     if let Some(ref group) = task.exclusive_group {
                         active_groups.insert(group.clone());

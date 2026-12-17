@@ -32,6 +32,17 @@ pub struct CodeSearchArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct CodeContextArgs {
+    pub query: String,
+    pub subpath: Option<String>,
+    pub include: Option<Vec<String>>,
+    pub paths: Option<Vec<String>>,
+    pub max_bytes: Option<usize>,
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ReadItem {
     pub path: String,
     pub start_line: Option<usize>,
@@ -145,6 +156,8 @@ pub struct BatchSubmitArgs {
     pub stop_on_error: Option<bool>,
     /// Local Chrome DevTools Protocol port for the background scheduler (default 9222).
     pub cdp_port: Option<u16>,
+    /// Optional caller supplied key used to safely replay a timed out submission.
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
