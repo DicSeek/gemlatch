@@ -9,6 +9,7 @@ param(
     [ValidateSet('auto', 'http2', 'quic')]
     [string]$TunnelProtocol = 'auto',
     [switch]$AllowPartialPrecheck,
+    [switch]$RotateLeadKey,
     [switch]$RedactUrl
 )
 
@@ -32,10 +33,16 @@ try {
         throw 'Specify -Workspace <path> or run .\scripts\start.ps1 first so last-workspace.txt is recorded.'
     }
 
-    if ([string]::IsNullOrWhiteSpace($Tunnel) -and (Test-Path -LiteralPath $stateFile -PathType Leaf)) {
+    $enableDelegate = $false
+    $enableShellExec = $false
+    $enableWebLead = $false
+    if (Test-Path -LiteralPath $stateFile -PathType Leaf) {
         try {
             $prevState = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
-            if ($null -ne $prevState.Tunnel) {
+            if ($prevState.PSObject.Properties['enable_delegate']) { $enableDelegate = [bool]$prevState.enable_delegate }
+            if ($prevState.PSObject.Properties['enable_shell_exec']) { $enableShellExec = [bool]$prevState.enable_shell_exec }
+            if ($prevState.PSObject.Properties['enable_web_lead']) { $enableWebLead = [bool]$prevState.enable_web_lead }
+            if ([string]::IsNullOrWhiteSpace($Tunnel) -and $null -ne $prevState.Tunnel) {
                 if ($prevState.Tunnel.PSObject.Properties['Provider'] -and
                     $prevState.Tunnel.Provider -in @('cloudflared', 'ngrok', 'auto')) {
                     $Tunnel = [string]$prevState.Tunnel.Provider
@@ -60,6 +67,14 @@ try {
         AllowPartialPrecheck = $AllowPartialPrecheck
         RotateKey            = $true
         RedactUrl            = $RedactUrl
+    }
+    if ($enableDelegate) { $startArgs['EnableDelegate'] = $true }
+    if ($enableShellExec) { $startArgs['EnableShellExec'] = $true }
+    if ($enableWebLead) {
+        $startArgs['EnableWebLead'] = $true
+        if ($RotateLeadKey) { $startArgs['RotateLeadKey'] = $true }
+    } elseif ($RotateLeadKey) {
+        $startArgs['RotateLeadKey'] = $true
     }
     if (-not [string]::IsNullOrWhiteSpace($NgrokDomain)) {
         $startArgs['NgrokDomain'] = $NgrokDomain

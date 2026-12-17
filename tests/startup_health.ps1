@@ -16,7 +16,7 @@ foreach ($shell in @($false, $true)) {
             . $calculation
             $actualTools = @('workspace_snapshot', 'code_outline', 'code_search', 'batch_read', 'safe_patch', 'git_diff', 'scoped_exec', 'rollback_last')
             if ($shell) { $actualTools += 'shell_exec' }
-            if ($delegate) { $actualTools += @('get_pending_task', 'report_task_done', 'batch_submit', 'batch_status', 'batch_wait', 'batch_cancel') }
+            if ($delegate) { $actualTools += @('get_pending_task', 'report_task_done', 'batch_submit', 'batch_status', 'batch_wait', 'batch_cancel', 'batch_list', 'workspace_switch') }
             if ($image) { $actualTools += 'read_image' }
             if ($expectedTools -ne $actualTools.Count) { throw "Health readiness rejects tools=$($actualTools.Count), delegate=$delegate, shell=$shell, image=$image" }
         }

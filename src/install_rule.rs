@@ -256,9 +256,14 @@ fn guard_runtime_credentials(path: &Path) -> io::Result<()> {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| {
-                    ["secret.key", "current-mcp-url.txt"]
-                        .iter()
-                        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+                    [
+                        "secret.key",
+                        "current-mcp-url.txt",
+                        "lead.key",
+                        "current-lead-mcp-url.txt",
+                    ]
+                    .iter()
+                    .any(|reserved| name.eq_ignore_ascii_case(reserved))
                 })
     }
     if reserved(path) || fs::canonicalize(path).is_ok_and(|path| reserved(&path)) {
@@ -529,7 +534,7 @@ GEMLATCH_TASK
 | `14` | `review_rejected` | 根据审查意见返工 |
 | `15` | `rate_limited` | 按 `retry_after_sec` 等待模型冷却后再试 |
 
-禁止绕过 Allow/Deny 卡片或自动点击 Allow。登录、验证码及授权决定由用户本人处理。禁止打印 `secret.key` 或 `current-mcp-url.txt` 的内容。
+禁止绕过 Allow/Deny 卡片或自动点击 Allow。登录、验证码及授权决定由用户本人处理。禁止打印 `secret.key`、`current-mcp-url.txt`、`lead.key` 或 `current-lead-mcp-url.txt` 的内容。
 "#
         ),
         RuleLanguage::En => format!(
@@ -576,7 +581,7 @@ Write the UTF-8 task file and run the dispatch script in one terminal call. Wait
 | `14` | `review_rejected` | Rework based on review findings |
 | `15` | `rate_limited` | Wait for the model cooldown indicated by `retry_after_sec` |
 
-Never bypass Allow/Deny cards or auto-click Allow. The user handles sign-in, CAPTCHA, and approval decisions. Never print the contents of `secret.key` or `current-mcp-url.txt`.
+Never bypass Allow/Deny cards or auto-click Allow. The user handles sign-in, CAPTCHA, and approval decisions. Never print the contents of `secret.key`, `current-mcp-url.txt`, `lead.key`, or `current-lead-mcp-url.txt`.
 "#
         ),
     };
@@ -1008,15 +1013,20 @@ mod tests {
         install_rule(&opts, &mut Vec::new()).unwrap();
         let first = fs::read_to_string(&target).unwrap();
         assert!(first.starts_with("# Existing project guidance\n\nKeep this paragraph."));
+        let expected_mention = if cfg!(windows) {
+            "-Mention 'gemlatch'"
+        } else {
+            "--mention 'gemlatch'"
+        };
         assert!(first.contains(CODEX_START));
-        assert!(first.contains("--mention gemlatch"));
+        assert!(first.contains(expected_mention));
 
         opts.mention = "new-app".into();
         install_rule(&opts, &mut Vec::new()).unwrap();
         let updated = fs::read_to_string(&target).unwrap();
         assert!(updated.starts_with("# Existing project guidance\n\nKeep this paragraph."));
         assert!(updated.contains("new-app"));
-        assert!(!updated.contains("--mention gemlatch"));
+        assert!(!updated.contains(expected_mention));
         assert_eq!(updated.matches(CODEX_START).count(), 1);
         assert_eq!(updated.matches(CODEX_END).count(), 1);
     }
@@ -1035,5 +1045,35 @@ mod tests {
         let error = install_rule(&opts, &mut Vec::new()).unwrap_err();
         assert!(error.to_string().contains("markers"));
         assert_eq!(fs::read_to_string(target).unwrap(), original);
+    }
+
+    #[test]
+    fn guard_rejects_lead_runtime_credentials_and_rules_protect_them() {
+        let dir = tempdir().unwrap();
+        let runtime = dir.path().join(".runtime");
+        for name in [
+            "secret.key",
+            "current-mcp-url.txt",
+            "lead.key",
+            "current-lead-mcp-url.txt",
+        ] {
+            let err = guard_runtime_credentials(&runtime.join(name)).unwrap_err();
+            assert!(err.to_string().contains("runtime credential files"));
+        }
+        assert!(guard_runtime_credentials(&runtime.join("other.txt")).is_ok());
+
+        for lang in [RuleLanguage::Zh, RuleLanguage::En] {
+            let mut opts = options(RuleAgent::Antigravity, dir.path());
+            opts.lang = lang;
+            let rule = render_rule(&opts, opts.dispatch_script.as_deref().unwrap()).unwrap();
+            for secret in [
+                "`secret.key`",
+                "`current-mcp-url.txt`",
+                "`lead.key`",
+                "`current-lead-mcp-url.txt`",
+            ] {
+                assert!(rule.contains(secret), "missing {secret}");
+            }
+        }
     }
 }
