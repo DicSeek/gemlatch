@@ -303,15 +303,18 @@ async fn http_auth_body_limit_and_local_isolation_enforce_policies() {
         switch_lock: tokio::sync::Mutex::new(()),
         allowlist_path: allowlist,
         key_file_path: key_file,
+        lead_key_file_path: dir.path().join("lead.key"),
         allow_shell_exec: false,
         enable_delegate: false,
+        enable_web_lead: false,
+        max_global_workers: 4,
         allow_read_image: false,
         unrestricted_fs: false,
         protected_paths: protected,
         cli_read_roots: Vec::new(),
         allow_broad_read_root: false,
         no_redact: false,
-        redaction_key: None,
+        redaction_keys: Vec::new(),
         runtime: None,
     });
     let server =
@@ -320,7 +323,15 @@ async fn http_auth_body_limit_and_local_isolation_enforce_policies() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let shutdown = CancellationToken::new();
-    let router = app_with_max_mcp_body(server, manager, key, addr.port(), shutdown.clone(), 2048);
+    let router = app_with_max_mcp_body(
+        server,
+        manager,
+        key,
+        None,
+        addr.port(),
+        shutdown.clone(),
+        2048,
+    );
     let server_task = tokio::spawn(async move {
         let _ = axum::serve(
             listener,
@@ -504,15 +515,18 @@ async fn workspace_hot_switch_preserves_cli_read_roots_and_read_image_flags() {
         switch_lock: tokio::sync::Mutex::new(()),
         allowlist_path: allowlist,
         key_file_path: key_file,
+        lead_key_file_path: dir.path().join("lead.key"),
         allow_shell_exec: false,
         enable_delegate: false,
+        enable_web_lead: false,
+        max_global_workers: 4,
         allow_read_image: true,
         unrestricted_fs: false,
         protected_paths: protected,
         cli_read_roots,
         allow_broad_read_root: false,
         no_redact: false,
-        redaction_key: None,
+        redaction_keys: Vec::new(),
         runtime: None,
     };
 
@@ -520,4 +534,457 @@ async fn workspace_hot_switch_preserves_cli_read_roots_and_read_image_flags() {
     let switched = manager.current_tools();
     assert!(switched.allow_read_image());
     assert_eq!(switched.read_root_aliases(), vec!["@shots"]);
+}
+
+fn http_body(raw_response: &str) -> &str {
+    raw_response
+        .split_once("\r\n\r\n")
+        .map_or("", |(_, body)| body)
+}
+
+#[tokio::test]
+async fn cli_parses_and_validates_web_lead_and_max_global_workers() {
+    let default_cli = Cli::try_parse_from(["gemlatch", "--root", "."]).unwrap();
+    assert!(!default_cli.enable_web_lead);
+    assert!(default_cli.lead_key_file.is_none());
+    assert!(!default_cli.rotate_lead_key);
+    assert_eq!(default_cli.max_global_workers, 4);
+
+    let explicit_cli = Cli::try_parse_from([
+        "gemlatch",
+        "--root",
+        ".",
+        "--enable-delegate",
+        "--enable-web-lead",
+        "--lead-key-file",
+        "custom-lead.key",
+        "--rotate-lead-key",
+        "--max-global-workers",
+        "6",
+    ])
+    .unwrap();
+    assert!(explicit_cli.enable_web_lead);
+    assert_eq!(
+        explicit_cli.lead_key_file.as_deref(),
+        Some(std::path::Path::new("custom-lead.key"))
+    );
+    assert!(explicit_cli.rotate_lead_key);
+    assert_eq!(explicit_cli.max_global_workers, 6);
+
+    for invalid_workers in ["0", "9"] {
+        let cli = Cli::try_parse_from([
+            "gemlatch",
+            "--root",
+            ".",
+            "--max-global-workers",
+            invalid_workers,
+        ])
+        .unwrap();
+        let err = run(cli).await.unwrap_err().to_string();
+        assert!(
+            err.contains("--max-global-workers"),
+            "unexpected error for max_global_workers={invalid_workers}: {err}"
+        );
+    }
+
+    let missing_delegate =
+        Cli::try_parse_from(["gemlatch", "--root", ".", "--enable-web-lead"]).unwrap();
+    let err = run(missing_delegate).await.unwrap_err().to_string();
+    assert!(
+        err.contains("--enable-web-lead requires --enable-delegate"),
+        "unexpected error: {err}"
+    );
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("root");
+    fs::create_dir(&root).unwrap();
+    let allowlist = dir.path().join("allowlist.toml");
+    fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+    let key_file = dir.path().join("secret.key");
+
+    let same_key_cli = Cli::try_parse_from([
+        "gemlatch",
+        "--root",
+        root.to_str().unwrap(),
+        "--allowlist",
+        allowlist.to_str().unwrap(),
+        "--key-file",
+        key_file.to_str().unwrap(),
+        "--lead-key-file",
+        key_file.to_str().unwrap(),
+        "--enable-delegate",
+        "--enable-web-lead",
+    ])
+    .unwrap();
+    let err = run(same_key_cli).await.unwrap_err().to_string();
+    assert!(
+        err.contains("same path"),
+        "expected same-path rejection, got: {err}"
+    );
+
+    let inside_root_lead = root.join("lead.key");
+    let inside_root_cli = Cli::try_parse_from([
+        "gemlatch",
+        "--root",
+        root.to_str().unwrap(),
+        "--allowlist",
+        allowlist.to_str().unwrap(),
+        "--key-file",
+        key_file.to_str().unwrap(),
+        "--lead-key-file",
+        inside_root_lead.to_str().unwrap(),
+        "--enable-delegate",
+        "--enable-web-lead",
+    ])
+    .unwrap();
+    assert!(run(inside_root_cli).await.is_err());
+}
+
+#[tokio::test]
+async fn web_lead_default_off_returns_404_empty_body() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("root");
+    fs::create_dir(&root).unwrap();
+    let allowlist = dir.path().join("allowlist.toml");
+    fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+    let key_file = dir.path().join("secret.key");
+    let key = load_key(&key_file, false).unwrap();
+    let key_str = key.as_str().to_owned();
+    let protected = vec![allowlist.clone(), key_file.clone()];
+
+    let tools = AgentTools::new_with_options(&root, &allowlist, false, protected.clone())
+        .unwrap()
+        .with_delegate(true)
+        .unwrap();
+    let shared = Arc::new(std::sync::RwLock::new(Arc::new(tools)));
+    let task_tools = Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
+    let manager = Arc::new(WorkspaceManager {
+        workspace_lock: std::sync::Mutex::new(std::collections::HashMap::new()),
+        current: shared.clone(),
+        task_tools: task_tools.clone(),
+        switch_lock: tokio::sync::Mutex::new(()),
+        allowlist_path: allowlist,
+        key_file_path: key_file,
+        lead_key_file_path: dir.path().join("lead.key"),
+        allow_shell_exec: false,
+        enable_delegate: true,
+        enable_web_lead: false,
+        max_global_workers: 4,
+        allow_read_image: false,
+        unrestricted_fs: false,
+        protected_paths: protected,
+        cli_read_roots: Vec::new(),
+        allow_broad_read_root: false,
+        no_redact: false,
+        redaction_keys: vec![key_str.clone()],
+        runtime: None,
+    });
+    let server = McpServer::from_shared_with_registry(
+        shared,
+        task_tools,
+        ExecutionGuard::new(),
+        ToolOptions {
+            allow_shell_exec: false,
+            enable_delegate: true,
+            allow_read_image: false,
+        },
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let port = addr.port();
+    let shutdown = CancellationToken::new();
+    let router = app(server, manager, key, None, port, shutdown.clone());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    for (method, extra_headers, body) in [
+        ("GET", "", ""),
+        ("POST", "Content-Length: 2\r\n", "{}"),
+        ("DELETE", "", ""),
+    ] {
+        let resp = send_raw_http(
+            addr,
+            &format!(
+                "{method} /mcp/lead/{key_str} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{extra_headers}\r\n{body}"
+            ),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 404"),
+            "{method} expected 404, got: {resp}"
+        );
+        assert!(
+            http_body(&resp).is_empty(),
+            "{method} expected empty body on 404, got: {:?}",
+            http_body(&resp)
+        );
+    }
+
+    shutdown.cancel();
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn web_lead_auth_isolation_and_health_fields() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("root");
+    fs::create_dir(&root).unwrap();
+    let allowlist = dir.path().join("allowlist.toml");
+    fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+    let key_file = dir.path().join("secret.key");
+    let lead_key_file = dir.path().join("lead.key");
+    let key = load_key(&key_file, false).unwrap();
+    let lead_key = load_key(&lead_key_file, false).unwrap();
+    let key_str = key.as_str().to_owned();
+    let lead_key_str = lead_key.as_str().to_owned();
+    assert_ne!(key_str, lead_key_str);
+
+    let protected = vec![allowlist.clone(), key_file.clone(), lead_key_file.clone()];
+    let tools = AgentTools::new_with_options(&root, &allowlist, false, protected.clone())
+        .unwrap()
+        .with_delegate(true)
+        .unwrap()
+        .with_redaction_secrets(false, &[&key_str, &lead_key_str])
+        .unwrap();
+    let shared = Arc::new(std::sync::RwLock::new(Arc::new(tools)));
+    let task_tools = Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
+    let manager = Arc::new(WorkspaceManager {
+        workspace_lock: std::sync::Mutex::new(std::collections::HashMap::new()),
+        current: shared.clone(),
+        task_tools: task_tools.clone(),
+        switch_lock: tokio::sync::Mutex::new(()),
+        allowlist_path: allowlist,
+        key_file_path: key_file,
+        lead_key_file_path: lead_key_file,
+        allow_shell_exec: false,
+        enable_delegate: true,
+        enable_web_lead: true,
+        max_global_workers: 6,
+        allow_read_image: false,
+        unrestricted_fs: false,
+        protected_paths: protected,
+        cli_read_roots: Vec::new(),
+        allow_broad_read_root: false,
+        no_redact: false,
+        redaction_keys: vec![key_str.clone(), lead_key_str.clone()],
+        runtime: None,
+    });
+    let server = McpServer::from_shared_with_registry(
+        shared,
+        task_tools,
+        ExecutionGuard::new(),
+        ToolOptions {
+            allow_shell_exec: false,
+            enable_delegate: true,
+            allow_read_image: false,
+        },
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let port = addr.port();
+    let shutdown = CancellationToken::new();
+    let router = app(server, manager, key, Some(lead_key), port, shutdown.clone());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    // Wrong key on /mcp/lead -> 404
+    let wrong_lead = send_raw_http(
+        addr,
+        &format!(
+            "POST /mcp/lead/wrong-key HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{{}}"
+        ),
+    )
+    .await;
+    assert!(wrong_lead.starts_with("HTTP/1.1 404"), "{wrong_lead}");
+
+    // Worker secret.key on /mcp/lead -> 404
+    let secret_on_lead = send_raw_http(
+        addr,
+        &format!(
+            "POST /mcp/lead/{key_str} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{{}}"
+        ),
+    )
+    .await;
+    assert!(
+        secret_on_lead.starts_with("HTTP/1.1 404"),
+        "{secret_on_lead}"
+    );
+
+    // Lead key on /mcp -> 404
+    let lead_on_worker = send_raw_http(
+        addr,
+        &format!(
+            "POST /mcp/{lead_key_str} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{{}}"
+        ),
+    )
+    .await;
+    assert!(
+        lead_on_worker.starts_with("HTTP/1.1 404"),
+        "{lead_on_worker}"
+    );
+
+    // Valid lead key on /mcp/lead with proxy & Origin headers -> 200 on initialize
+    let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"web-lead-test","version":"1.0"}}}"#;
+    let valid_lead = send_raw_http(
+        addr,
+        &format!(
+            "POST /mcp/lead/{lead_key_str} HTTP/1.1\r\nHost: tunnel.example\r\nOrigin: https://gemini.google.com\r\nX-Forwarded-For: 203.0.113.10\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-11-25\r\nContent-Length: {}\r\n\r\n{init_body}",
+            init_body.len()
+        ),
+    )
+    .await;
+    assert!(valid_lead.starts_with("HTTP/1.1 200"), "{valid_lead}");
+
+    // /health includes web_lead and max_global_workers and never leaks keys
+    let health = send_raw_http(
+        addr,
+        &format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert!(health.starts_with("HTTP/1.1 200"), "{health}");
+    let health_json: serde_json::Value = serde_json::from_str(http_body(&health)).unwrap();
+    assert_eq!(health_json["web_lead"], true);
+    assert_eq!(health_json["max_global_workers"], 6);
+    assert!(!health.contains(&key_str), "health leaked secret.key");
+    assert!(!health.contains(&lead_key_str), "health leaked lead.key");
+
+    shutdown.cancel();
+    server_task.abort();
+}
+
+#[test]
+fn protected_paths_and_redactor_cover_lead_key_and_url_file() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("root");
+    fs::create_dir(&root).unwrap();
+    let allowlist = dir.path().join("allowlist.toml");
+    fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+    let key_file = dir.path().join("secret.key");
+    let lead_key_file = dir.path().join("lead.key");
+    let lead_url_file = dir.path().join("current-lead-mcp-url.txt");
+    let key = load_key(&key_file, false).unwrap();
+    let lead_key = load_key(&lead_key_file, false).unwrap();
+    fs::write(
+        &lead_url_file,
+        format!(
+            "https://example.trycloudflare.com/mcp/lead/{}\n",
+            lead_key.as_str()
+        ),
+    )
+    .unwrap();
+
+    let protected = vec![
+        allowlist.clone(),
+        key_file.clone(),
+        lead_key_file.clone(),
+        lead_url_file.clone(),
+    ];
+    let tools = AgentTools::new_with_options(&root, &allowlist, true, protected)
+        .unwrap()
+        .with_redaction_secrets(false, &[key.as_str(), lead_key.as_str()])
+        .unwrap();
+    assert!(tools.is_unrestricted());
+
+    let read_lead_key = tools.batch_read(gemlatch::tools::BatchReadArgs {
+        items: vec![gemlatch::tools::ReadItem {
+            path: lead_key_file.display().to_string(),
+            start_line: Some(1),
+            end_line: Some(10),
+        }],
+    });
+    assert!(
+        read_lead_key.contains("[ERROR]") && !read_lead_key.contains(lead_key.as_str()),
+        "lead.key must be blocked by protected_paths even in --unrestricted-fs: {read_lead_key}"
+    );
+
+    let read_lead_url = tools.batch_read(gemlatch::tools::BatchReadArgs {
+        items: vec![gemlatch::tools::ReadItem {
+            path: lead_url_file.display().to_string(),
+            start_line: Some(1),
+            end_line: Some(10),
+        }],
+    });
+    assert!(
+        read_lead_url.contains("[ERROR]") && !read_lead_url.contains(lead_key.as_str()),
+        "current-lead-mcp-url.txt must be blocked by protected_paths even in --unrestricted-fs: {read_lead_url}"
+    );
+
+    let redacted = tools.redactor().redact(
+        gemlatch::redact::TextKind::Output,
+        &format!("worker={} lead={}", key.as_str(), lead_key.as_str()),
+    );
+    assert!(!redacted.contains(key.as_str()));
+    assert!(!redacted.contains(lead_key.as_str()));
+}
+
+#[tokio::test]
+async fn workspace_switch_preserves_dual_key_redaction_and_rejects_lead_key_inside_root() {
+    let dir = tempdir().unwrap();
+    let root1 = dir.path().join("root1");
+    let root2 = dir.path().join("root2");
+    let root_with_lead = dir.path().join("root_with_lead");
+    fs::create_dir_all(&root1).unwrap();
+    fs::create_dir_all(&root2).unwrap();
+    fs::create_dir_all(&root_with_lead).unwrap();
+    let allowlist = dir.path().join("allowlist.toml");
+    fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+    let key_file = dir.path().join("secret.key");
+    let lead_key_file = root_with_lead.join("lead.key");
+    let key = load_key(&key_file, false).unwrap();
+    let lead_key = load_key(&lead_key_file, false).unwrap();
+    let key_str = key.as_str().to_owned();
+    let lead_key_str = lead_key.as_str().to_owned();
+    let protected = vec![allowlist.clone(), key_file.clone(), lead_key_file.clone()];
+
+    let tools = AgentTools::new_with_options(&root1, &allowlist, false, protected.clone())
+        .unwrap()
+        .with_redaction_secrets(false, &[&key_str, &lead_key_str])
+        .unwrap();
+    let shared = Arc::new(std::sync::RwLock::new(Arc::new(tools)));
+    let manager = WorkspaceManager {
+        workspace_lock: std::sync::Mutex::new(std::collections::HashMap::new()),
+        current: shared,
+        task_tools: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+        switch_lock: tokio::sync::Mutex::new(()),
+        allowlist_path: allowlist,
+        key_file_path: key_file,
+        lead_key_file_path: lead_key_file,
+        allow_shell_exec: false,
+        enable_delegate: false,
+        enable_web_lead: true,
+        max_global_workers: 4,
+        allow_read_image: false,
+        unrestricted_fs: false,
+        protected_paths: protected,
+        cli_read_roots: Vec::new(),
+        allow_broad_read_root: false,
+        no_redact: false,
+        redaction_keys: vec![key_str.clone(), lead_key_str.clone()],
+        runtime: None,
+    };
+
+    manager.switch_root(&root2).await.unwrap();
+    let switched = manager.current_tools();
+    let redacted = switched.redactor().redact(
+        gemlatch::redact::TextKind::Output,
+        &format!("k1={key_str} k2={lead_key_str}"),
+    );
+    assert!(!redacted.contains(&key_str));
+    assert!(!redacted.contains(&lead_key_str));
+
+    let (status, axum::Json(body)) = manager.switch_root(&root_with_lead).await.unwrap_err();
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "lead_key_file_inside_root");
 }

@@ -1932,15 +1932,18 @@ mod recovery_tests {
             switch_lock: tokio::sync::Mutex::new(()),
             allowlist_path: allowlist,
             key_file_path: temp.path().join("key"),
+            lead_key_file_path: temp.path().join("lead.key"),
             allow_shell_exec: false,
             enable_delegate: true,
+            enable_web_lead: false,
+            max_global_workers: 4,
             allow_read_image: false,
             unrestricted_fs: false,
             protected_paths: vec![],
             cli_read_roots: vec![],
             allow_broad_read_root: false,
             no_redact: false,
-            redaction_key: None,
+            redaction_keys: vec![],
             runtime: Some(runtime),
         };
         let lease = Lease {
@@ -2517,7 +2520,7 @@ mod recovery_tests {
         let addr = listener.local_addr().unwrap();
         let port = addr.port();
         let shutdown = CancellationToken::new();
-        let router = crate::server::app(server, manager.clone(), key, port, shutdown.clone());
+        let router = crate::server::app(server, manager.clone(), key, None, port, shutdown.clone());
         let handle = tokio::spawn(async move {
             let _ = axum::serve(
                 listener,
@@ -2613,7 +2616,7 @@ mod recovery_tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let shutdown = CancellationToken::new();
-        let router = crate::server::app(server, manager.clone(), key, port, shutdown.clone());
+        let router = crate::server::app(server, manager.clone(), key, None, port, shutdown.clone());
         let handle = tokio::spawn(async move {
             let _ = axum::serve(
                 listener,

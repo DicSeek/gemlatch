@@ -9,7 +9,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use gemlatch::local_request::VerifiedLocalRequest;
+use gemlatch::local_request::{RequestRole, VerifiedLocalRequest};
 use subtle::ConstantTimeEq;
 use tempfile::NamedTempFile;
 
@@ -113,32 +113,54 @@ pub(super) fn load_key(path: &Path, rotate: bool) -> AppResult<SecretKey> {
 #[derive(Clone)]
 pub(super) struct McpAuthState {
     pub(super) key: Arc<SecretKey>,
+    pub(super) lead_key: Option<Arc<SecretKey>>,
     pub(super) max_body_bytes: usize,
 }
 
 async fn authenticate_mcp_with_limit(
-    key: &SecretKey,
-    max_body_bytes: usize,
+    state: &McpAuthState,
     mut request: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    let candidate = request.uri().path().strip_prefix("/mcp/").unwrap_or("");
-    if !key.matches(candidate) {
+    let path = request.uri().path();
+    if let Some(candidate) = path.strip_prefix("/mcp/lead/") {
+        if !state
+            .lead_key
+            .as_deref()
+            .is_some_and(|lead| lead.matches(candidate))
+        {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        if let Some(version) = request.headers().get("mcp-protocol-version")
+            && !matches!(version.to_str(), Ok("2025-11-25" | "2025-03-26"))
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        request.extensions_mut().insert(RequestRole::WebLead);
+    } else if let Some(candidate) = path.strip_prefix("/mcp/") {
+        if !state.key.matches(candidate) {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        if let Some(version) = request.headers().get("mcp-protocol-version")
+            && !matches!(version.to_str(), Ok("2025-11-25" | "2025-03-26"))
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let verified_local = request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .is_some_and(|ConnectInfo(peer)| peer.ip().is_loopback())
+            && local_headers(request.headers());
+        if verified_local {
+            request.extensions_mut().insert(VerifiedLocalRequest);
+            request.extensions_mut().insert(RequestRole::LocalHost);
+        } else {
+            request.extensions_mut().insert(RequestRole::Worker);
+        }
+    } else {
         return Err(StatusCode::NOT_FOUND);
     }
-    if let Some(version) = request.headers().get("mcp-protocol-version")
-        && !matches!(version.to_str(), Ok("2025-11-25" | "2025-03-26"))
-    {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    let verified_local = request
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .is_some_and(|ConnectInfo(peer)| peer.ip().is_loopback())
-        && local_headers(request.headers());
-    if verified_local {
-        request.extensions_mut().insert(VerifiedLocalRequest);
-    }
+    let max_body_bytes = state.max_body_bytes;
     if matches!(
         *request.method(),
         axum::http::Method::POST | axum::http::Method::PUT | axum::http::Method::PATCH
@@ -167,7 +189,7 @@ pub(super) async fn authenticate_mcp(
     request: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    authenticate_mcp_with_limit(&auth.key, auth.max_body_bytes, request, next).await
+    authenticate_mcp_with_limit(&auth, request, next).await
 }
 
 pub(super) fn local_headers(headers: &HeaderMap) -> bool {

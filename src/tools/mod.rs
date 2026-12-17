@@ -333,6 +333,7 @@ pub struct McpServer {
     enable_delegate: bool,
     allow_read_image: bool,
     local_port: Option<u16>,
+    endpoint_role: crate::local_request::RequestRole,
 }
 
 fn is_batch_orchestration_tool(name: &str) -> bool {
@@ -431,6 +432,7 @@ impl McpServer {
             enable_delegate,
             allow_read_image,
             local_port: None,
+            endpoint_role: crate::local_request::RequestRole::Worker,
         }
     }
 
@@ -463,12 +465,46 @@ impl McpServer {
             enable_delegate: options.enable_delegate,
             allow_read_image: options.allow_read_image,
             local_port: None,
+            endpoint_role: crate::local_request::RequestRole::Worker,
         }
     }
 
     pub fn with_local_port(mut self, port: u16) -> Self {
         self.local_port = Some(port);
         self
+    }
+
+    pub fn with_endpoint_role(&self, role: crate::local_request::RequestRole) -> Self {
+        let mut cloned = self.clone();
+        cloned.endpoint_role = role;
+        cloned
+    }
+
+    pub fn endpoint_role(&self) -> crate::local_request::RequestRole {
+        self.endpoint_role
+    }
+
+    pub fn resolve_request_role(
+        &self,
+        context: &RequestContext<RoleServer>,
+    ) -> crate::local_request::RequestRole {
+        if let Some(parts) = context.extensions.get::<axum::http::request::Parts>() {
+            if let Some(role) = parts
+                .extensions
+                .get::<crate::local_request::RequestRole>()
+                .copied()
+            {
+                return role;
+            }
+            if parts
+                .extensions
+                .get::<crate::local_request::VerifiedLocalRequest>()
+                .is_some()
+            {
+                return crate::local_request::RequestRole::LocalHost;
+            }
+        }
+        self.endpoint_role
     }
 
     pub fn task_tools_registry(&self) -> TaskToolsRegistry {
@@ -1262,19 +1298,21 @@ impl AgentTools {
     }
 
     /// Applies operator overrides on top of `[redaction]` in allowlist.toml.
-    /// `gateway_secret` (the gateway key) is erased verbatim from every
+    /// Every non-empty secret in `gateway_secrets` is erased verbatim from every
     /// output and local ledger.
-    pub fn with_redaction(
+    pub fn with_redaction_secrets(
         mut self,
         no_redact: bool,
-        gateway_secret: Option<&str>,
+        gateway_secrets: &[&str],
     ) -> ToolResult<Self> {
         let mut redactor = self.redactor.as_ref().clone();
         if no_redact {
             redactor = redactor.with_enabled(false);
         }
-        if let Some(secret) = gateway_secret {
-            redactor = redactor.with_exact_secret(secret);
+        for secret in gateway_secrets {
+            if !secret.is_empty() {
+                redactor = redactor.with_exact_secret(secret);
+            }
         }
         let redactor = Arc::new(redactor);
         self.ledger
@@ -1287,6 +1325,16 @@ impl AgentTools {
         self.redactor = redactor;
         self.executor.set_redactor(self.redactor.clone());
         Ok(self)
+    }
+
+    /// Applies operator overrides on top of `[redaction]` in allowlist.toml.
+    /// `gateway_secret` (the gateway key) is erased verbatim from every
+    /// output and local ledger.
+    pub fn with_redaction(self, no_redact: bool, gateway_secret: Option<&str>) -> ToolResult<Self> {
+        match gateway_secret {
+            Some(secret) => self.with_redaction_secrets(no_redact, &[secret]),
+            None => self.with_redaction_secrets(no_redact, &[]),
+        }
     }
 
     pub fn redactor(&self) -> &Redactor {

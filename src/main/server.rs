@@ -8,6 +8,7 @@ use axum::middleware;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use gemlatch::exec::AllowlistExecutor;
+use gemlatch::local_request::RequestRole;
 use gemlatch::runtime_state::RuntimeState;
 use gemlatch::sandbox::{ReadRootSpec, strip_verbatim_prefix};
 use gemlatch::task_bus::{CancelTaskRequest, FinalizeTaskRequest, SubmitTaskRequest, TaskBusError};
@@ -50,8 +51,11 @@ pub(super) struct WorkspaceManager {
     pub(super) switch_lock: tokio::sync::Mutex<()>,
     pub(super) allowlist_path: PathBuf,
     pub(super) key_file_path: PathBuf,
+    pub(super) lead_key_file_path: PathBuf,
     pub(super) allow_shell_exec: bool,
     pub(super) enable_delegate: bool,
+    pub(super) enable_web_lead: bool,
+    pub(super) max_global_workers: usize,
     pub(super) allow_read_image: bool,
     pub(super) unrestricted_fs: bool,
     pub(super) protected_paths: Vec<PathBuf>,
@@ -59,7 +63,7 @@ pub(super) struct WorkspaceManager {
     pub(super) allow_broad_read_root: bool,
     pub(super) no_redact: bool,
     pub(super) runtime: Option<Arc<RuntimeState>>,
-    pub(super) redaction_key: Option<String>,
+    pub(super) redaction_keys: Vec<String>,
 }
 
 impl WorkspaceManager {
@@ -113,6 +117,7 @@ impl WorkspaceManager {
     }
 
     pub(super) fn build_tools(&self, root: &Path) -> super::AppResult<AgentTools> {
+        let redaction_refs: Vec<&str> = self.redaction_keys.iter().map(String::as_str).collect();
         let tools = AgentTools::new_with_read_options(
             root,
             &self.allowlist_path,
@@ -123,7 +128,7 @@ impl WorkspaceManager {
         )?
         .with_shell_exec(self.allow_shell_exec)
         .with_read_image(self.allow_read_image)
-        .with_redaction(self.no_redact, self.redaction_key.as_deref())?;
+        .with_redaction_secrets(self.no_redact, &redaction_refs)?;
         if self.runtime.is_some()
             && let Some(bus) = self.current_tools().task_bus()
         {
@@ -221,6 +226,18 @@ impl WorkspaceManager {
                     })),
                 ));
             }
+            if self.lead_key_file_path.exists()
+                && let Err(error) =
+                    AllowlistExecutor::ensure_outside_root(new_root, &self.lead_key_file_path)
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": "lead_key_file_inside_root",
+                        "message": format!("lead.key cannot reside inside --root in sandbox mode: {error}"),
+                    })),
+                ));
+            }
         }
 
         self.claim_workspace(new_root)
@@ -266,16 +283,26 @@ pub(super) fn app(
     server: McpServer,
     manager: Arc<WorkspaceManager>,
     key: SecretKey,
+    lead_key: Option<SecretKey>,
     port: u16,
     shutdown: CancellationToken,
 ) -> Router {
-    app_with_max_mcp_body(server, manager, key, port, shutdown, MAX_MCP_BODY_BYTES)
+    app_with_max_mcp_body(
+        server,
+        manager,
+        key,
+        lead_key,
+        port,
+        shutdown,
+        MAX_MCP_BODY_BYTES,
+    )
 }
 
 pub(super) fn app_with_max_mcp_body(
     server: McpServer,
     manager: Arc<WorkspaceManager>,
     key: SecretKey,
+    lead_key: Option<SecretKey>,
     port: u16,
     shutdown: CancellationToken,
     max_body_bytes: usize,
@@ -284,37 +311,50 @@ pub(super) fn app_with_max_mcp_body(
     let enable_delegate = server.enable_delegate();
     let allow_read_image = server.allow_read_image();
     let tool_count = tool_definitions_with_options(server.tool_options()).len();
-    let config = StreamableHttpServerConfig::default()
-        .with_legacy_session_mode(false)
-        .with_json_response(true)
-        .with_cancellation_token(shutdown)
-        .disable_allowed_hosts()
-        .with_allowed_origins([
-            "https://gemini.google.com:443".to_owned(),
-            format!("http://127.0.0.1:{port}"),
-            format!("http://localhost:{port}"),
-        ])
-        .enforce_origin_validation();
+    let make_config = || {
+        StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true)
+            .with_cancellation_token(shutdown.clone())
+            .disable_allowed_hosts()
+            .with_allowed_origins([
+                "https://gemini.google.com:443".to_owned(),
+                format!("http://127.0.0.1:{port}"),
+                format!("http://localhost:{port}"),
+            ])
+            .enforce_origin_validation()
+    };
     let guard = server.execution_guard();
     let local_state = LocalAppState {
         server: server.clone(),
         manager,
         port,
     };
+    let server_for_lead = server.clone();
     let service = StreamableHttpService::new(
         move || Ok(server.clone()),
         Arc::new(LocalSessionManager::default()),
-        config,
+        make_config(),
     );
-    let mcp = Router::new()
-        .route_service("/mcp/{secret_key}", service)
-        .route_layer(middleware::from_fn_with_state(
-            McpAuthState {
-                key: Arc::new(key),
-                max_body_bytes,
-            },
-            authenticate_mcp,
-        ));
+    let mut mcp = Router::new().route_service("/mcp/{secret_key}", service);
+    let lead_key = lead_key.map(Arc::new);
+    if lead_key.is_some() {
+        let lead_server = server_for_lead.with_endpoint_role(RequestRole::WebLead);
+        let lead_service = StreamableHttpService::new(
+            move || Ok(lead_server.clone()),
+            Arc::new(LocalSessionManager::default()),
+            make_config(),
+        );
+        mcp = mcp.route_service("/mcp/lead/{lead_key}", lead_service);
+    }
+    let mcp = mcp.route_layer(middleware::from_fn_with_state(
+        McpAuthState {
+            key: Arc::new(key),
+            lead_key,
+            max_body_bytes,
+        },
+        authenticate_mcp,
+    ));
     let local = Router::new()
         .route(
             "/health",
@@ -366,6 +406,8 @@ pub(super) fn app_with_max_mcp_body(
                     "tools": tool_count,
                     "shell_exec": allow_shell_exec,
                     "delegate": enable_delegate,
+                    "web_lead": state.manager.enable_web_lead,
+                    "max_global_workers": state.manager.max_global_workers,
                     "read_image": allow_read_image,
                     "redaction": tools.redactor().is_enabled(),
                     "snapshot_recovery": tools.recovery_status(),
@@ -420,7 +462,7 @@ pub(super) fn app_with_max_mcp_body(
                     "read_roots": read_roots,
                     "protected_paths": protected_paths,
                     "redaction": tools.redaction_config(),
-                    "redaction_key_file": state.manager.redaction_key.as_ref().map(|_| &state.manager.key_file_path),
+                    "redaction_key_file": (!state.manager.redaction_keys.is_empty()).then_some(&state.manager.key_file_path),
                 }))
             })
             .post(

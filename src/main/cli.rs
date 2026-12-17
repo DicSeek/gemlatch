@@ -57,6 +57,18 @@ pub(super) struct Cli {
     pub(super) no_redact: bool,
     #[arg(long)]
     pub(super) rotate_key: bool,
+    /// Opt into the Web Lead MCP endpoint (`/mcp/lead/{lead_key}`). Off by default (safe-by-default).
+    #[arg(long)]
+    pub(super) enable_web_lead: bool,
+    /// Defaults to lead.key alongside secret.key (or the executable), not in the workspace.
+    #[arg(long)]
+    pub(super) lead_key_file: Option<PathBuf>,
+    /// Rotate lead.key before starting the gateway.
+    #[arg(long)]
+    pub(super) rotate_lead_key: bool,
+    /// Maximum concurrent global workers allowed across batches (1..=8).
+    #[arg(long, default_value_t = 4)]
+    pub(super) max_global_workers: usize,
 }
 
 pub(super) fn parse_read_root_arg(raw: &str) -> Result<gemlatch::sandbox::ReadRootSpec, String> {
