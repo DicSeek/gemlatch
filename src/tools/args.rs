@@ -158,6 +158,19 @@ pub struct BatchSubmitArgs {
     pub cdp_port: Option<u16>,
     /// Optional caller supplied key used to safely replay a timed out submission.
     pub idempotency_key: Option<String>,
+    /// Optional top-level target workspace root override (avoids switching the gateway root).
+    #[serde(default)]
+    pub workspace_root: Option<String>,
+    /// Optional caller task ID for anti-recursion protection.
+    #[serde(default)]
+    pub caller_task_id: Option<String>,
+    /// Optional delegation depth for anti-recursion protection.
+    #[serde(default)]
+    pub depth: Option<u32>,
+    /// Optional task ID; rejected by anti-recursion guard if supplied by a worker.
+    #[serde(default)]
+    #[schemars(skip)]
+    pub task_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -176,7 +189,7 @@ pub struct BatchWaitArgs {
     pub batch_id: String,
     /// Omit on the first call. Pass the returned token on later calls to wait for the next state change.
     pub after_token: Option<String>,
-    /// Maximum long-poll duration, capped at 14000 ms so result collection stays below the MCP tool deadline.
+    /// Maximum long-poll duration, capped at 25000 ms.
     pub timeout_ms: Option<u64>,
 }
 
@@ -187,4 +200,25 @@ pub struct BatchCancelArgs {
     pub batch_id: String,
     /// Also cancel in-flight MCP tool executions belonging to the batch.
     pub abort_inflight: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BatchListArgs {
+    /// Maximum number of batches to return (default 20, clamped 1..=100).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Optional status filter (e.g. "running", "queued", "paused", "completed", "failed", "cancelled").
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Optional origin filter: "local_host" or "web_lead".
+    #[serde(default)]
+    pub origin: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceSwitchArgs {
+    /// Target workspace directory path.
+    pub root: String,
 }

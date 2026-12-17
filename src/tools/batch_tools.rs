@@ -3,16 +3,21 @@ use std::time::Duration;
 use rmcp::model::CallToolRequestParams;
 use tokio_util::sync::CancellationToken;
 
-use super::args::{BatchCancelArgs, BatchStatusArgs, BatchSubmitArgs, BatchWaitArgs};
+use super::args::{
+    BatchCancelArgs, BatchListArgs, BatchStatusArgs, BatchSubmitArgs, BatchWaitArgs,
+    WorkspaceSwitchArgs,
+};
 use super::{TOOL_RESPONSE_BYTES, ToolOutput};
 use crate::guard::truncate_utf8;
 use crate::local_http::{get_json, post_json};
+use crate::local_request::RequestRole;
 use crate::runtime_state::validate_batch_id;
 
 const RESULT_PREVIEW_BYTES: usize = 64 * 1024;
 
 pub(super) async fn call(
     port: Option<u16>,
+    role: RequestRole,
     request: CallToolRequestParams,
     cancel: CancellationToken,
 ) -> ToolOutput {
@@ -21,18 +26,73 @@ pub(super) async fn call(
             "batch orchestration is unavailable because this MCP server has no local gateway port configured",
         );
     };
+    let origin_str = match role {
+        RequestRole::WebLead => "web_lead",
+        _ => "local_host",
+    };
     let result = match request.name.as_ref() {
-        "batch_submit" => submit(port, super::arguments(request.arguments), cancel).await,
+        "batch_submit" => {
+            submit(
+                port,
+                origin_str,
+                super::arguments(request.arguments),
+                cancel,
+            )
+            .await
+        }
         "batch_status" => status(port, super::arguments(request.arguments), cancel).await,
         "batch_wait" => wait(port, super::arguments(request.arguments), cancel).await,
         "batch_cancel" => {
             let cancel_token = cancel.clone();
-            cancel_batch(port, super::arguments(request.arguments), cancel_token).await
+            cancel_batch(
+                port,
+                origin_str,
+                super::arguments(request.arguments),
+                cancel_token,
+            )
+            .await
         }
+        "batch_list" => list_batches(port, super::arguments(request.arguments), cancel).await,
         _ => return failure("unknown batch tool"),
     };
     match result {
         Ok(value) => ToolOutput::json(value.to_string()),
+        Err(message) => failure(&message),
+    }
+}
+
+pub(super) async fn call_workspace_switch(
+    port: Option<u16>,
+    request: CallToolRequestParams,
+    cancel: CancellationToken,
+) -> ToolOutput {
+    let Some(port) = port else {
+        return failure(
+            "workspace_switch is unavailable because this MCP server has no local gateway port configured",
+        );
+    };
+    let args: WorkspaceSwitchArgs = match super::arguments(request.arguments) {
+        Ok(args) => args,
+        Err(error) => return failure(&error.message),
+    };
+    if args.root.trim().is_empty() {
+        return failure("root must not be empty");
+    }
+    let result = with_cancel(
+        &cancel,
+        post_json::<serde_json::Value>(
+            port,
+            "/local/workspace",
+            &serde_json::json!({ "root": args.root }),
+            Duration::from_secs(10),
+        ),
+    )
+    .await;
+    match result {
+        Ok(mut value) => {
+            value["ok"] = true.into();
+            ToolOutput::json(value.to_string())
+        }
         Err(message) => failure(&message),
     }
 }
@@ -54,10 +114,27 @@ async fn with_cancel<T>(
 
 async fn submit(
     port: u16,
+    origin_str: &str,
     args: Result<BatchSubmitArgs, rmcp::ErrorData>,
     cancel: CancellationToken,
 ) -> Result<serde_json::Value, String> {
     let args = args.map_err(|error| error.message.to_string())?;
+    if args.depth.unwrap_or(0) >= 1
+        || args
+            .caller_task_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        || args
+            .task_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Ok(serde_json::json!({
+            "ok": false,
+            "error": "recursion_blocked",
+            "message": "nested batch submission from a delegated task is blocked",
+        }));
+    }
     let body = serde_json::json!({
         "manifest": args.manifest,
         "max_parallel": args.max_parallel,
@@ -65,6 +142,10 @@ async fn submit(
         "stop_on_error": args.stop_on_error,
         "cdp_port": args.cdp_port,
         "idempotency_key": args.idempotency_key,
+        "origin": origin_str,
+        "workspace_root": args.workspace_root,
+        "caller_task_id": args.caller_task_id,
+        "depth": args.depth,
     });
     let mut value = with_cancel(
         &cancel,
@@ -81,10 +162,124 @@ async fn submit(
     {
         value["next_token"] = token;
     }
+    if value.get("origin").is_none() || value["origin"].is_null() {
+        value["origin"] = origin_str.into();
+    }
     value["ok"] = true.into();
     value["message"] =
         "Batch accepted and queued. Use batch_wait with the returned batch_id.".into();
     Ok(value)
+}
+
+async fn list_batches(
+    port: u16,
+    args: Result<BatchListArgs, rmcp::ErrorData>,
+    cancel: CancellationToken,
+) -> Result<serde_json::Value, String> {
+    let args = args.map_err(|error| error.message.to_string())?;
+    let limit = args.limit.unwrap_or(20).clamp(1, 100);
+    let status_filter = args
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let origin_filter = args
+        .origin
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(origin) = origin_filter
+        && !matches!(origin, "local_host" | "web_lead")
+    {
+        return Err("origin filter must be 'local_host' or 'web_lead'".into());
+    }
+    let summaries = with_cancel(
+        &cancel,
+        get_json::<Vec<serde_json::Value>>(
+            port,
+            "/local/batches?summary=true",
+            Duration::from_secs(5),
+        ),
+    )
+    .await?;
+    let mut filtered: Vec<serde_json::Value> = summaries
+        .into_iter()
+        .filter(|item| {
+            if let Some(expected) = status_filter
+                && item["status"].as_str() != Some(expected)
+            {
+                return false;
+            }
+            if let Some(expected) = origin_filter {
+                let actual = item
+                    .get("origin")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("local_host");
+                if actual != expected {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+    filtered.sort_by(|a, b| {
+        let a_ts = a["updated_at"].as_str().unwrap_or("");
+        let b_ts = b["updated_at"].as_str().unwrap_or("");
+        b_ts.cmp(a_ts)
+    });
+    let total_batches = filtered.len();
+    filtered.truncate(limit);
+    let batches: Vec<serde_json::Value> = filtered
+        .into_iter()
+        .map(|item| {
+            let by_status = item.get("by_status").and_then(serde_json::Value::as_object);
+            let count = |keys: &[&str]| -> u64 {
+                keys.iter()
+                    .filter_map(|k| {
+                        by_status
+                            .and_then(|map| map.get(*k))
+                            .and_then(serde_json::Value::as_u64)
+                    })
+                    .sum()
+            };
+            let completed = count(&["completed", "succeeded"]);
+            let running = count(&["running", "preparing", "sending", "sent"]);
+            let failed = count(&["failed", "timed_out", "error"]);
+            let queued = count(&["queued", "pending"]);
+            let paused = count(&["paused"]);
+            let cancelled = count(&["cancelled"]);
+            let origin = item
+                .get("origin")
+                .filter(|v| !v.is_null())
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!("local_host"));
+            serde_json::json!({
+                "batch_id": item["batch_id"],
+                "origin": origin,
+                "status": item["status"],
+                "completed": completed,
+                "total": item["total"],
+                "running": running,
+                "failed": failed,
+                "queued": queued,
+                "paused": paused,
+                "cancelled": cancelled,
+                "created_at": item["created_at"],
+                "updated_at": item["updated_at"],
+                "workspace_root": item["workspace_root"],
+                "max_parallel": item["max_parallel"],
+                "paused_reason": item["paused_reason"],
+                "report_path": item["report_path"],
+            })
+        })
+        .collect();
+    let returned = batches.len();
+    Ok(serde_json::json!({
+        "ok": true,
+        "batches": batches,
+        "total_batches": total_batches,
+        "returned": returned,
+    }))
 }
 
 async fn status(
@@ -121,7 +316,7 @@ async fn wait(
                 .into(),
         );
     }
-    let timeout_ms = args.timeout_ms.unwrap_or(10_000).clamp(100, 14_000);
+    let timeout_ms = args.timeout_ms.unwrap_or(15_000).clamp(100, 25_000);
     let mut path = format!(
         "/local/batches/{}/wait?timeout_ms={timeout_ms}",
         args.batch_id
@@ -183,16 +378,32 @@ async fn wait(
     };
     result["changed_items"] = serde_json::Value::Array(changed_items);
     result["resync_required"] = resync_required.into();
-    result["timed_out"] = raw
+    let timed_out = raw
         .get("timed_out")
         .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-        .into();
+        .unwrap_or(false);
+    result["timed_out"] = timed_out.into();
+    let batch_status = checkpoint["status"].as_str().unwrap_or("");
+    result["recommended_next_action"] = recommended_next_action(batch_status, timed_out).into();
     Ok(result)
+}
+
+fn recommended_next_action(status: &str, timed_out: bool) -> &'static str {
+    if matches!(
+        status,
+        "completed" | "partial" | "failed" | "aborted" | "cancelled"
+    ) {
+        "inspect_results"
+    } else if status == "paused" || timed_out {
+        "yield_to_user"
+    } else {
+        "continue_wait"
+    }
 }
 
 async fn cancel_batch(
     port: u16,
+    origin_str: &str,
     args: Result<BatchCancelArgs, rmcp::ErrorData>,
     cancel: CancellationToken,
 ) -> Result<serde_json::Value, String> {
@@ -206,12 +417,21 @@ async fn cancel_batch(
             &format!("/local/batches/{}/cancel", args.batch_id),
             &serde_json::json!({
                 "abort_inflight": args.abort_inflight.unwrap_or(false),
+                "cancelled_by": origin_str,
             }),
             Duration::from_secs(15),
         ),
     )
     .await?;
     let snapshot = snapshot(port, &args.batch_id, true, &cancel).await?;
+    let batch_origin = value
+        .get("origin")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .or_else(|| snapshot.get("origin").filter(|v| !v.is_null()).cloned())
+        .unwrap_or_else(|| serde_json::json!("local_host"));
+    value["origin"] = batch_origin;
+    value["cancelled_by"] = origin_str.into();
     value["batch"] = snapshot;
     value["ok"] = true.into();
     Ok(value)
@@ -346,9 +566,15 @@ async fn enrich(
             results.push(result);
         }
     }
+    let origin = checkpoint
+        .get("origin")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!("local_host"));
     let payload = serde_json::json!({
         "ok": true,
         "batch_id": checkpoint["batch_id"],
+        "origin": origin,
         "status": checkpoint["status"],
         "revision": checkpoint["revision"],
         "updated_at": checkpoint["updated_at"],
@@ -356,6 +582,9 @@ async fn enrich(
         "paused_reason": checkpoint["paused_reason"],
         "report_path": checkpoint["report_path"],
         "checkpoint_path": checkpoint_path,
+        "completed_count": succeeded,
+        "running_count": running,
+        "failed_count": failed,
         "metrics": metrics,
         "summary": {
             "total": items.len(),
@@ -575,9 +804,58 @@ mod tests {
         assert_eq!(result["summary"]["total"], 300);
         assert_eq!(result["summary"]["cancelled"], 1);
         assert_eq!(result["summary"]["queued"], 0);
+        assert_eq!(result["origin"], "local_host");
+        assert_eq!(result["completed_count"], 299);
+        assert_eq!(result["running_count"], 0);
+        assert_eq!(result["failed_count"], 0);
         assert_eq!(result["metrics"]["mcp_tool_calls"], 300);
         assert_eq!(result["metrics"]["mcp_tool_time_ms"], 3000);
         assert!(result["items_omitted"].as_u64().unwrap() > 0);
         assert!(result["items"].as_array().unwrap().len() < 300);
+    }
+
+    #[tokio::test]
+    async fn enrich_and_recommended_next_action_cover_origin_counts_and_states() {
+        let checkpoint = json!({
+            "batch_id": "batch_lead",
+            "origin": "web_lead",
+            "status": "running",
+            "revision": 2,
+            "updated_at": "2026-12-17T00:00:00Z",
+            "max_parallel": 3,
+            "paused_reason": null,
+            "report_path": null,
+            "items": [
+                { "id": "a", "index": 0, "status": "completed", "exit_code": 0 },
+                { "id": "b", "index": 1, "status": "running", "exit_code": null },
+                { "id": "c", "index": 2, "status": "failed", "exit_code": 1 },
+                { "id": "d", "index": 3, "status": "queued", "exit_code": null }
+            ]
+        });
+        let result = enrich(
+            0,
+            &checkpoint,
+            &"b".repeat(64),
+            false,
+            &json!("/tmp/batch_lead.json"),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["origin"], "web_lead");
+        assert_eq!(result["completed_count"], 1);
+        assert_eq!(result["running_count"], 1);
+        assert_eq!(result["failed_count"], 1);
+        assert_eq!(result["summary"]["queued"], 1);
+
+        assert_eq!(recommended_next_action("running", false), "continue_wait");
+        assert_eq!(recommended_next_action("queued", false), "continue_wait");
+        assert_eq!(recommended_next_action("running", true), "yield_to_user");
+        assert_eq!(recommended_next_action("paused", false), "yield_to_user");
+        assert_eq!(recommended_next_action("paused", true), "yield_to_user");
+        for terminal in ["completed", "partial", "failed", "aborted", "cancelled"] {
+            assert_eq!(recommended_next_action(terminal, false), "inspect_results");
+            assert_eq!(recommended_next_action(terminal, true), "inspect_results");
+        }
     }
 }
