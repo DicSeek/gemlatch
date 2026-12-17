@@ -12,10 +12,11 @@ use crate::gemini_dom::{
     probe_unblocked_page, read_last_reply, send_follow_up, send_prompt, submit_prepared_prompt,
     ui_mode_matches, web_model_matches,
 };
-use crate::local_http::{get_json, post_json};
+use crate::local_http::{LocalHttpError, get_json, post_json};
 use crate::redact::{Redactor, TextKind};
 use crate::sandbox::{ReadRootSpec, strip_verbatim_prefix};
 use crate::task_bus::{McpHeartbeat, ReportStatus, TaskStatus, TaskTemplate, result_delimiters};
+use tokio_util::sync::CancellationToken;
 
 use super::attach::{AttachmentPolicy, WorkspaceInfoResponse, resolve_attachments};
 use super::cdp_lease::CdpUiDispatchGuard;
@@ -541,39 +542,34 @@ pub(super) async fn prepare_delegate(
             }
         });
         if !same {
-            if opts.allow_concurrent {
-                return Err(DelegateError::new(
-                    DelegateErrorKind::WorkspaceConflict,
-                    format!(
-                        "cannot hot-switch shared gateway workspace to {} while allow_concurrent is active",
-                        canonical_target.display()
-                    ),
-                ));
-            }
-            match post_json::<Value>(
-                opts.port,
-                "/local/workspace",
-                &json!({ "root": canonical_target.display().to_string() }),
-                Duration::from_secs(5),
-            )
-            .await
-            {
-                Ok(resp) => {
-                    let new_root = resp
-                        .get("root")
-                        .and_then(Value::as_str)
-                        .map(PathBuf::from)
-                        .unwrap_or(canonical_target);
-                    workspace_root = Some(new_root);
-                }
-                Err(err) => {
-                    return Err(classify_http_error(
-                        &err,
-                        &format!(
-                            "failed to switch workspace to {}",
-                            canonical_target.display()
-                        ),
-                    ));
+            if opts.allow_concurrent || opts.batch_id.is_some() {
+                workspace_root = Some(canonical_target);
+            } else {
+                match post_json::<Value>(
+                    opts.port,
+                    "/local/workspace",
+                    &json!({ "root": canonical_target.display().to_string() }),
+                    Duration::from_secs(5),
+                )
+                .await
+                {
+                    Ok(resp) => {
+                        let new_root = resp
+                            .get("root")
+                            .and_then(Value::as_str)
+                            .map(PathBuf::from)
+                            .unwrap_or(canonical_target);
+                        workspace_root = Some(new_root);
+                    }
+                    Err(err) => {
+                        return Err(classify_http_error(
+                            &err,
+                            &format!(
+                                "failed to switch workspace to {}",
+                                canonical_target.display()
+                            ),
+                        ));
+                    }
                 }
             }
         }
@@ -621,23 +617,14 @@ pub(super) async fn prepare_delegate(
     };
 
     super::worker::filter_models(&mut opts, health.redaction.is_some()).await?;
-    let targets = list_targets(opts.cdp_port, Duration::from_secs(3))
-        .await
-        .map_err(|err| {
-            DelegateError::new(
-                DelegateErrorKind::CdpUnavailable,
-                format!(
-                    "Chrome CDP on 127.0.0.1:{} unavailable ({err}). Launch Chrome with --remote-debugging-port={}",
-                    opts.cdp_port, opts.cdp_port
-                ),
-            )
-        })?;
 
     let mode = if opts.continue_chat {
         "continue"
     } else {
         "new"
     };
+    let wait_for_global_slot = opts.allow_concurrent || opts.batch_id.is_some();
+    let depth: u32 = if opts.batch_id.is_some() { 1 } else { 0 };
     let mut submit_payload = json!({
         "prompt": opts.prompt,
         "mode": mode,
@@ -660,18 +647,90 @@ pub(super) async fn prepare_delegate(
         "force": opts.force,
         "allow_concurrent": opts.allow_concurrent,
         "require_task_id": opts.require_task_id,
+        "wait_for_global_slot": wait_for_global_slot,
+        "depth": depth,
     });
     if let Some(ref base_head) = opts.base_head {
         submit_payload["base_head"] = Value::String(base_head.clone());
     }
-    let submitted = post_json::<SubmitResponse>(
-        opts.port,
-        "/local/tasks",
-        &submit_payload,
-        Duration::from_secs(if opts.managed.is_some() { 70 } else { 5 }),
-    )
-    .await
-    .map_err(|err| classify_http_error(&err, "failed to submit task"))?;
+    let submit_timeout = Duration::from_secs(if opts.managed.is_some() { 70 } else { 10 });
+    let submit_started = Instant::now();
+    let overall_timeout = Duration::from_secs(opts.timeout_sec.max(1));
+    let submitted = loop {
+        if opts
+            .cancel_token
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(DelegateError::new(
+                DelegateErrorKind::WorkspaceConflict,
+                "task cancelled while waiting for a global worker slot",
+            )
+            .with_send_phase("not_sent"));
+        }
+        if opts
+            .dispatch_paused
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(paused_before_send());
+        }
+        match post_json::<SubmitResponse>(
+            opts.port,
+            "/local/tasks",
+            &submit_payload,
+            submit_timeout,
+        )
+        .await
+        {
+            Ok(resp) => break resp,
+            Err(LocalHttpError::HttpStatus {
+                status: 429,
+                ref body,
+            }) if body.contains("global_worker_limit") => {
+                if opts
+                    .cancel_token
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+                {
+                    return Err(DelegateError::new(
+                        DelegateErrorKind::WorkspaceConflict,
+                        "task cancelled while waiting for a global worker slot",
+                    )
+                    .with_send_phase("not_sent"));
+                }
+                if opts
+                    .dispatch_paused
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+                {
+                    return Err(paused_before_send());
+                }
+                if submit_started.elapsed() >= overall_timeout {
+                    return Err(DelegateError::new(
+                        DelegateErrorKind::WorkspaceConflict,
+                        "timed out waiting for a global worker slot",
+                    )
+                    .with_send_phase("not_sent"));
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(err) => return Err(classify_http_error(&err, "failed to submit task")),
+        }
+    };
+    let targets = match list_targets(opts.cdp_port, Duration::from_secs(3)).await {
+        Ok(targets) => targets,
+        Err(err) => {
+            let _ = cancel_remote(opts.port, &submitted.task_id, false).await;
+            return Err(DelegateError::new(
+                DelegateErrorKind::CdpUnavailable,
+                format!(
+                    "Chrome CDP on 127.0.0.1:{} unavailable ({err}). Launch Chrome with --remote-debugging-port={}",
+                    opts.cdp_port, opts.cdp_port
+                ),
+            ));
+        }
+    };
     if submitted.prompt_truncated_bytes > 0 {
         eprintln!(
             "gemlatch: prompt truncated by {} source bytes",

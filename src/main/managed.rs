@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,19 +8,19 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use gemlatch::delegate::{
-    BatchManifest, DelegateReport, EXIT_COMPLETED, EXIT_LOCAL_ERROR, prepare_batch_submission,
-    worktree,
+    BatchManifest, DelegateReport, EXIT_COMPLETED, EXIT_LOCAL_ERROR, TaskAccess,
+    prepare_batch_submission, worktree,
 };
+use gemlatch::exec::AllowlistExecutor;
 use gemlatch::guard::ExecutionGuard;
 use gemlatch::redact::TextKind;
 use gemlatch::runtime_state::{
-    BatchCheckpoint, BatchSummary, Lease, RuntimeState, WorkerHealth, new_managed_id,
+    BatchCheckpoint, BatchOrigin, BatchSummary, Lease, RuntimeState, WorkerHealth, new_managed_id,
     process_identity, unix_now, validate_batch_id, worker_may_be_alive,
 };
 use gemlatch::sandbox::strip_verbatim_prefix;
 use gemlatch::task_bus::{
-    CancelTaskRequest, FinalizeTaskRequest, SubmitTaskRequest, TaskSnapshot, TaskStatus,
-    TaskTemplate,
+    FinalizeTaskRequest, SubmitTaskRequest, TaskSnapshot, TaskStatus, TaskTemplate,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -126,47 +127,231 @@ impl WorkspaceManager {
         })
     }
 
-    pub(super) async fn submit_task(&self, mut req: SubmitTaskRequest) -> HttpResult<Value> {
-        let _switch = self.switch_lock.lock().await;
-        let current = self.current_tools();
-        let bus = current.task_bus().ok_or_else(|| {
-            error(
-                StatusCode::FORBIDDEN,
-                "delegate_disabled",
-                "restart with --enable-delegate",
-            )
-        })?;
-        if let Some(expected) = &req.workspace_root
-            && std::fs::canonicalize(expected).ok().as_deref() != Some(current.root())
-        {
-            return Err(workspace_conflict(
-                "gateway workspace changed during delegate preflight",
+    pub(super) fn validate_batch_workspace_root(
+        &self,
+        candidate: &Path,
+        read_only: bool,
+    ) -> HttpResult<PathBuf> {
+        if candidate.as_os_str().is_empty() || !candidate.is_dir() {
+            return Err(error(
+                StatusCode::BAD_REQUEST,
+                "invalid_workspace_root",
+                format!(
+                    "workspace_root must be an existing directory: {}",
+                    candidate.display()
+                ),
             ));
         }
+        let canonical = std::fs::canonicalize(candidate).map_err(|err| {
+            error(
+                StatusCode::BAD_REQUEST,
+                "invalid_workspace_root",
+                format!(
+                    "cannot resolve workspace_root {}: {err}",
+                    candidate.display()
+                ),
+            )
+        })?;
+        for protected in &self.protected_paths {
+            let resolved_protected = std::fs::canonicalize(protected).unwrap_or_else(|_| {
+                protected
+                    .parent()
+                    .and_then(|parent| std::fs::canonicalize(parent).ok())
+                    .and_then(|parent| protected.file_name().map(|name| parent.join(name)))
+                    .unwrap_or_else(|| protected.clone())
+            });
+            if canonical.starts_with(&resolved_protected)
+                || resolved_protected.starts_with(&canonical)
+            {
+                return Err(error(
+                    StatusCode::FORBIDDEN,
+                    "workspace_root_forbidden",
+                    "workspace_root overlaps a protected gateway path",
+                ));
+            }
+        }
+        if !self.unrestricted_fs {
+            if let Err(err) =
+                AllowlistExecutor::ensure_outside_root(&canonical, &self.allowlist_path)
+            {
+                return Err(error(
+                    StatusCode::FORBIDDEN,
+                    "workspace_root_forbidden",
+                    format!("allowlist.toml cannot reside inside workspace_root: {err}"),
+                ));
+            }
+            if self.key_file_path.exists()
+                && let Err(err) =
+                    AllowlistExecutor::ensure_outside_root(&canonical, &self.key_file_path)
+            {
+                return Err(error(
+                    StatusCode::FORBIDDEN,
+                    "workspace_root_forbidden",
+                    format!("secret.key cannot reside inside workspace_root: {err}"),
+                ));
+            }
+            if self.lead_key_file_path.exists()
+                && let Err(err) =
+                    AllowlistExecutor::ensure_outside_root(&canonical, &self.lead_key_file_path)
+            {
+                return Err(error(
+                    StatusCode::FORBIDDEN,
+                    "workspace_root_forbidden",
+                    format!("lead.key cannot reside inside workspace_root: {err}"),
+                ));
+            }
+        }
+        let current = self.current_tools();
+        if canonical == current.root() {
+            return Ok(canonical);
+        }
+        if self.unrestricted_fs {
+            return Ok(canonical);
+        }
+        if read_only
+            && self.cli_read_roots.iter().any(|rr| {
+                std::fs::canonicalize(&rr.path)
+                    .ok()
+                    .is_some_and(|root| canonical.starts_with(&root))
+            })
+        {
+            return Ok(canonical);
+        }
+        Err(error(
+            StatusCode::FORBIDDEN,
+            "workspace_root_forbidden",
+            "cross-workspace batch submission requires --unrestricted-fs or an allowed root",
+        ))
+    }
+
+    pub(super) async fn submit_task(&self, mut req: SubmitTaskRequest) -> HttpResult<Value> {
+        let is_concurrent_or_batch = req.allow_concurrent || req.batch_id.is_some();
+        if req.batch_id.is_some() && req.depth == 0 {
+            req.depth = 1;
+        }
+        let slot_deadline = if is_concurrent_or_batch && req.wait_for_global_slot {
+            tokio::time::Instant::now() + Duration::from_millis(2_500)
+        } else {
+            tokio::time::Instant::now()
+        };
+        let (_switch, current, bus, batch_checkpoint) = loop {
+            let switch = self.switch_lock.lock().await;
+            let current = self.current_tools();
+            let bus = current.task_bus().ok_or_else(|| {
+                error(
+                    StatusCode::FORBIDDEN,
+                    "delegate_disabled",
+                    "restart with --enable-delegate",
+                )
+            })?;
+            let batch_checkpoint = if let Some(batch_id) = req.batch_id.as_deref() {
+                let batch = self
+                    .runtime()?
+                    .batch_progress(batch_id)
+                    .map_err(internal)?
+                    .ok_or_else(|| workspace_conflict("batch checkpoint not found"))?;
+                if batch.status != "running" || batch.paused_reason.is_some() {
+                    return Err(workspace_conflict(format!(
+                        "batch '{batch_id}' is {}",
+                        batch.status
+                    )));
+                }
+                if batch.max_parallel > 1 && !req.allow_concurrent {
+                    return Err(workspace_conflict(
+                        "parallel batch requires a concurrent worker",
+                    ));
+                }
+                Some(batch)
+            } else {
+                None
+            };
+            if req.allow_concurrent
+                && let Some(runtime) = &self.runtime
+                && runtime.legacy_lease().map_err(internal)?.is_some()
+            {
+                return Err(workspace_conflict(
+                    "legacy single-task lease is active; wait for it to finish or recover before starting swarm mode",
+                ));
+            }
+            if is_concurrent_or_batch {
+                let limit = self
+                    .max_global_workers
+                    .clamp(1, gemlatch::task_bus::MAX_CONCURRENT_TASKS);
+                let active = bus.active_task_count();
+                if active >= limit {
+                    let mut bus_rx = bus.subscribe();
+                    let mut batch_rx = self
+                        .runtime
+                        .as_ref()
+                        .map(|runtime| runtime.subscribe_batch_changes());
+                    drop(switch);
+                    if !req.wait_for_global_slot || tokio::time::Instant::now() >= slot_deadline {
+                        if req.wait_for_global_slot {
+                            return Err((
+                                StatusCode::TOO_MANY_REQUESTS,
+                                Json(json!({
+                                    "error": "global_worker_limit",
+                                    "message": format!("maximum global workers ({limit}) already active"),
+                                    "max_global_workers": limit,
+                                    "active_workers": active,
+                                })),
+                            ));
+                        }
+                        return Err(workspace_conflict(format!(
+                            "maximum global workers ({limit}) already active"
+                        )));
+                    }
+                    tokio::select! {
+                        _ = bus_rx.changed() => {}
+                        _ = async {
+                            match batch_rx.as_mut() {
+                                Some(rx) => {
+                                    let _ = rx.changed().await;
+                                }
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {}
+                        _ = tokio::time::sleep_until(slot_deadline) => {}
+                    }
+                    continue;
+                }
+            }
+            break (switch, current, bus, batch_checkpoint);
+        };
+        let is_read_only = req.template.is_some_and(TaskTemplate::is_read_only);
+        let effective_root = if let Some(expected) = &req.workspace_root {
+            let validated = self.validate_batch_workspace_root(expected, is_read_only)?;
+            if let Some(batch) = &batch_checkpoint {
+                let item_root = req
+                    .batch_index
+                    .and_then(|idx| batch.items.get(idx))
+                    .and_then(|item| item.workspace_root.as_deref())
+                    .and_then(|p| std::fs::canonicalize(p).ok());
+                let batch_root = batch
+                    .workspace_root
+                    .as_deref()
+                    .and_then(|p| std::fs::canonicalize(p).ok());
+                let allowed = item_root.as_deref() == Some(validated.as_path())
+                    || (item_root.is_none() && batch_root.as_deref() == Some(validated.as_path()))
+                    || validated.as_path() == current.root();
+                if !allowed {
+                    return Err(error(
+                        StatusCode::FORBIDDEN,
+                        "workspace_root_mismatch",
+                        "task workspace_root does not match the batch checkpoint workspace_root",
+                    ));
+                }
+            }
+            validated
+        } else {
+            current.root().to_path_buf()
+        };
         let map_bus = |e: gemlatch::task_bus::TaskBusError| {
             // Keep the original task-bus error shape for callers.
             let text = current.redactor().redact(TextKind::Source, &e.to_string());
             (task_bus_status(&e), Json(json!({"error": text})))
         };
 
-        if let Some(batch_id) = req.batch_id.as_deref() {
-            let batch = self
-                .runtime()?
-                .batch_progress(batch_id)
-                .map_err(internal)?
-                .ok_or_else(|| workspace_conflict("batch checkpoint not found"))?;
-            if batch.status != "running" || batch.paused_reason.is_some() {
-                return Err(workspace_conflict(format!(
-                    "batch '{batch_id}' is {}",
-                    batch.status
-                )));
-            }
-            if batch.max_parallel > 1 && !req.allow_concurrent {
-                return Err(workspace_conflict(
-                    "parallel batch requires a concurrent worker",
-                ));
-            }
-        }
         if req.allow_concurrent {
             req.require_task_id = true;
             if req.force {
@@ -176,20 +361,6 @@ impl WorkspaceManager {
                     "force cannot be combined with allow_concurrent",
                 ));
             }
-            if let Some(runtime) = &self.runtime
-                && runtime.legacy_lease().map_err(internal)?.is_some()
-            {
-                return Err(workspace_conflict(
-                    "legacy single-task lease is active; wait for it to finish or recover before starting swarm mode",
-                ));
-            }
-            if bus.active_task_count() >= gemlatch::task_bus::MAX_CONCURRENT_TASKS {
-                return Err(workspace_conflict(format!(
-                    "maximum concurrent tasks ({}) already active",
-                    gemlatch::task_bus::MAX_CONCURRENT_TASKS
-                )));
-            }
-            let is_read_only = req.template.is_some_and(TaskTemplate::is_read_only);
             if !is_read_only && !req.managed.as_ref().is_some_and(|m| m.isolate) {
                 return Err(error(
                     StatusCode::BAD_REQUEST,
@@ -228,7 +399,9 @@ impl WorkspaceManager {
                 };
                 let root = review_lease
                     .as_ref()
-                    .map_or(current.root(), |lease| lease.active_root.as_path());
+                    .map_or(effective_root.as_path(), |lease| {
+                        lease.active_root.as_path()
+                    });
                 let mut tools = self
                     .build_tools(root)
                     .map_err(internal)?
@@ -280,7 +453,7 @@ impl WorkspaceManager {
                 .map_err(internal)?
                 .map_err(internal)?;
             let id = new_managed_id();
-            let lease = worktree::prepare(current.root(), &id, &request)
+            let lease = worktree::prepare(&effective_root, &id, &request)
                 .await
                 .map_err(|e| error(StatusCode::BAD_REQUEST, "invalid_isolation", e))?;
             runtime.set_lease_for(&lease).map_err(internal)?;
@@ -306,7 +479,7 @@ impl WorkspaceManager {
                 }
                 req.base_head = match &lease.isolation {
                     Some(isolation) => Some(isolation.base.clone()),
-                    None => resolve_git_head(current.root()).await,
+                    None => resolve_git_head(&effective_root).await,
                 };
                 let sandbox = tools.sandbox();
                 let branch = lease.isolation.as_ref().map(|iso| iso.branch.clone());
@@ -351,6 +524,7 @@ impl WorkspaceManager {
             return prepared;
         }
 
+        let cross_workspace = effective_root != current.root();
         let leases = self.all_managed_leases()?;
         match leases.as_slice() {
             [lease]
@@ -374,18 +548,35 @@ impl WorkspaceManager {
         }
         let Some(request) = req.managed.clone() else {
             if req.base_head.is_none() {
-                req.base_head = resolve_git_head(current.root()).await;
+                req.base_head = resolve_git_head(&effective_root).await;
             }
             let runtime = req
                 .lease_owner
                 .as_ref()
                 .map(|_| self.runtime())
                 .transpose()?;
-            let record = bus
-                .submit_checked(req, current.sandbox(), None, None, |record| {
+            let record = if cross_workspace {
+                let mut tools = self.build_tools(&effective_root).map_err(internal)?;
+                if is_read_only {
+                    tools = tools.with_shell_exec(false);
+                }
+                let record = bus
+                    .submit_checked(req, tools.sandbox(), None, None, |record| {
+                        tools.task_payload(record, false).map(drop)
+                    })
+                    .map_err(map_bus)?;
+                let tools = tools.with_bound_task(record.task_id.clone());
+                self.task_tools
+                    .write()
+                    .expect("task_tools lock")
+                    .insert(record.task_id.clone(), Arc::new(tools));
+                record
+            } else {
+                bus.submit_checked(req, current.sandbox(), None, None, |record| {
                     current.task_payload(record, false).map(drop)
                 })
-                .map_err(map_bus)?;
+                .map_err(map_bus)?
+            };
             let mut response = json!({
                 "task_id": record.task_id,"prompt_truncated_bytes":record.prompt_truncated_bytes,
                 "status": record.status,
@@ -419,30 +610,78 @@ impl WorkspaceManager {
             .map_err(internal)?
             .map_err(internal)?;
         let id = new_managed_id();
-        let lease = worktree::prepare(current.root(), &id, &request)
+        let lease = worktree::prepare(&effective_root, &id, &request)
             .await
             .map_err(|e| error(StatusCode::BAD_REQUEST, "invalid_isolation", e))?;
-        runtime.set_lease(&lease).map_err(internal)?;
+        if cross_workspace {
+            runtime.set_lease_for(&lease).map_err(internal)?;
+        } else {
+            runtime.set_lease(&lease).map_err(internal)?;
+        }
         let mut created = false;
         let prepared = async {
             worktree::create(&lease, runtime).await.map_err(internal)?;
-            created=true;
+            created = true;
             worktree::validate_checkout(&lease).map_err(internal)?;
             self.claim_workspace(&lease.original_root).map_err(internal)?;
             self.claim_workspace(&lease.active_root).map_err(internal)?;
-            let tools = match &lease.isolation {
-                Some(isolation) => Some(
-                    self.build_tools(&lease.active_root).map_err(internal)?
-                        .with_isolation(isolation.branch.clone(), isolation.cargo_target_dir.clone()),
-                ),
-                None => None,
+            let tools = if cross_workspace {
+                let mut tools = self
+                    .build_tools(&lease.active_root)
+                    .map_err(internal)?
+                    .with_bound_task(id.clone());
+                if let Some(isolation) = &lease.isolation {
+                    tools = tools.with_isolation(
+                        isolation.branch.clone(),
+                        isolation.cargo_target_dir.clone(),
+                    );
+                }
+                if is_read_only {
+                    tools = tools.with_shell_exec(false);
+                }
+                Some(tools)
+            } else {
+                match &lease.isolation {
+                    Some(isolation) => Some(
+                        self.build_tools(&lease.active_root)
+                            .map_err(internal)?
+                            .with_isolation(
+                                isolation.branch.clone(),
+                                isolation.cargo_target_dir.clone(),
+                            ),
+                    ),
+                    None => None,
+                }
             };
-            req.base_head=match &lease.isolation{Some(isolation)=>Some(isolation.base.clone()),None=>resolve_git_head(current.root()).await};
-            let sandbox = tools.as_ref().map_or(current.sandbox(), |tools| tools.sandbox());
-            let branch = lease.isolation.as_ref().map(|isolation| isolation.branch.clone());
-            let record = bus.submit_checked(req, sandbox, Some(id.clone()), branch,|record|current.task_payload(record,false).map(drop)).map_err(map_bus)?;
+            req.base_head = match &lease.isolation {
+                Some(isolation) => Some(isolation.base.clone()),
+                None => resolve_git_head(&effective_root).await,
+            };
+            let sandbox = tools
+                .as_ref()
+                .map_or(current.sandbox(), |tools| tools.sandbox());
+            let branch = lease
+                .isolation
+                .as_ref()
+                .map(|isolation| isolation.branch.clone());
+            let record = bus
+                .submit_checked(req, sandbox, Some(id.clone()), branch, |record| {
+                    if let Some(t) = &tools {
+                        t.task_payload(record, false).map(drop)
+                    } else {
+                        current.task_payload(record, false).map(drop)
+                    }
+                })
+                .map_err(map_bus)?;
             if let Some(tools) = tools {
-                self.replace_tools(tools);
+                if cross_workspace {
+                    self.task_tools
+                        .write()
+                        .expect("task_tools lock")
+                        .insert(id.clone(), Arc::new(tools));
+                } else {
+                    self.replace_tools(tools);
+                }
             }
             Ok(json!({
                 "task_id": record.task_id,"prompt_truncated_bytes":record.prompt_truncated_bytes, "status": record.status, "seq": record.seq, "base_head": record.base_head,
@@ -450,7 +689,8 @@ impl WorkspaceManager {
                 "root": strip_verbatim_prefix(&lease.active_root),
                 "isolation_branch": record.isolation_branch,
             }))
-        }.await;
+        }
+        .await;
         if prepared.is_err() {
             // Keep the lease on disk if Git is temporarily unable to remove
             // the checkout. The recovery loop will retry once it expires.
@@ -460,13 +700,21 @@ impl WorkspaceManager {
                 {
                     eprintln!("isolation setup failed, branch retained: {error}");
                 }
-                runtime.clear_lease().map_err(internal)?;
+                if cross_workspace {
+                    runtime.clear_lease_for(&id).map_err(internal)?;
+                } else {
+                    runtime.clear_lease().map_err(internal)?;
+                }
                 self.sync_workspace_locks().map_err(internal)?;
             } else {
                 let mut lease = lease;
                 lease.worker_pid = None;
                 lease.expires_at = gemlatch::clock::Utc::now();
-                runtime.set_lease(&lease).map_err(internal)?;
+                if cross_workspace {
+                    runtime.set_lease_for(&lease).map_err(internal)?;
+                } else {
+                    runtime.set_lease(&lease).map_err(internal)?;
+                }
             }
         }
         prepared
@@ -1023,7 +1271,7 @@ struct BatchQuery {
 
 #[derive(Deserialize)]
 struct BatchSubmitRequest {
-    manifest: BatchManifest,
+    manifest: Value,
     #[serde(default)]
     max_parallel: Option<usize>,
     #[serde(default)]
@@ -1034,6 +1282,23 @@ struct BatchSubmitRequest {
     cdp_port: Option<u16>,
     #[serde(default)]
     idempotency_key: Option<String>,
+    #[serde(default)]
+    origin: BatchOrigin,
+    #[serde(default)]
+    workspace_root: Option<PathBuf>,
+    #[serde(default)]
+    caller_task_id: Option<String>,
+    #[serde(default)]
+    depth: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchCancelRequest {
+    #[serde(default)]
+    abort_inflight: bool,
+    #[serde(default)]
+    cancelled_by: Option<BatchOrigin>,
 }
 
 #[derive(Deserialize)]
@@ -1322,7 +1587,108 @@ pub(super) fn routes() -> Router<LocalAppState> {
                 |State(state): State<LocalAppState>,
                  Json(request): Json<BatchSubmitRequest>| async move {
                     let runtime = state.manager.runtime()?.clone();
-                    let root = state.manager.current_tools().root().to_path_buf();
+                    let current_tools = state.manager.current_tools();
+                    let root = current_tools.root().to_path_buf();
+                    // 1. Anti-recursion depth & active worker guard.
+                    let manifest_depth = request
+                        .manifest
+                        .as_object()
+                        .and_then(|obj| obj.get("depth"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    if request.depth.unwrap_or(0) >= 1 || manifest_depth >= 1 {
+                        return Err(error(
+                            StatusCode::FORBIDDEN,
+                            "recursion_depth_exceeded",
+                            "nested batch submission is forbidden (depth >= 1)",
+                        ));
+                    }
+                    let mut candidate_callers: Vec<&str> = Vec::new();
+                    if let Some(caller_id) = request.caller_task_id.as_deref() {
+                        candidate_callers.push(caller_id);
+                    }
+                    if let Some(obj) = request.manifest.as_object() {
+                        if let Some(caller_id) = obj.get("caller_task_id").and_then(Value::as_str) {
+                            candidate_callers.push(caller_id);
+                        }
+                        if let Some(task_id) = obj.get("task_id").and_then(Value::as_str) {
+                            candidate_callers.push(task_id);
+                        }
+                    }
+                    if !candidate_callers.is_empty() {
+                        let active_ids = current_tools
+                            .task_bus()
+                            .map(|bus| bus.active_task_ids())
+                            .unwrap_or_default();
+                        let task_tools_guard =
+                            state.manager.task_tools.read().expect("task_tools lock");
+                        for caller_id in candidate_callers {
+                            if active_ids.iter().any(|id| id == caller_id)
+                                || task_tools_guard.contains_key(caller_id)
+                            {
+                                return Err(error(
+                                    StatusCode::FORBIDDEN,
+                                    "worker_recursion_blocked",
+                                    format!(
+                                        "active worker task '{caller_id}' cannot submit nested batches"
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    let manifest: BatchManifest = serde_json::from_value(request.manifest)
+                        .map_err(|err| {
+                            error(
+                                StatusCode::BAD_REQUEST,
+                                "invalid_batch_manifest",
+                                format!("invalid batch manifest: {err}"),
+                            )
+                        })?;
+                    // 2. Cross-project workspace_root authorization (without mutating gateway root).
+                    let all_read_only = !manifest.tasks.is_empty()
+                        && manifest.tasks.iter().all(|task| {
+                            task.access == Some(TaskAccess::ReadOnly)
+                                || (task.access.is_none()
+                                    && task.template.is_some_and(TaskTemplate::is_read_only))
+                        });
+                    let top_level_root = if let Some(raw) = request
+                        .workspace_root
+                        .as_deref()
+                        .or(manifest.workspace_root.as_deref())
+                        .or(manifest.defaults.workspace.as_deref())
+                    {
+                        let candidate = if raw.is_absolute() {
+                            raw.to_path_buf()
+                        } else {
+                            root.join(raw)
+                        };
+                        state
+                            .manager
+                            .validate_batch_workspace_root(&candidate, all_read_only)?
+                    } else {
+                        root.clone()
+                    };
+                    for task in &manifest.tasks {
+                        let is_read_only = task.access == Some(TaskAccess::ReadOnly)
+                            || (task.access.is_none()
+                                && task.template.is_some_and(TaskTemplate::is_read_only));
+                        if let Some(raw) = task
+                            .workspace
+                            .as_deref()
+                            .or(manifest.defaults.workspace.as_deref())
+                            .or(manifest.workspace_root.as_deref())
+                            .or(request.workspace_root.as_deref())
+                        {
+                            let candidate = if raw.is_absolute() {
+                                raw.to_path_buf()
+                            } else {
+                                root.join(raw)
+                            };
+                            state
+                                .manager
+                                .validate_batch_workspace_root(&candidate, is_read_only)?;
+                        }
+                    }
                     let idempotency = request.idempotency_key.as_deref().map(|key| {
                         let key = key.trim();
                         if key.is_empty() || key.len() > 256 || key.chars().any(char::is_control) {
@@ -1333,11 +1699,12 @@ pub(super) fn routes() -> Router<LocalAppState> {
                                 Sha256::digest(key.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect::<String>()
                             };
                             let request_hash = serde_json::to_vec(&json!({
-                                "manifest": &request.manifest,
+                                "manifest": &manifest,
                                 "max_parallel": request.max_parallel,
                                 "base_ref": &request.base_ref,
                                 "stop_on_error": request.stop_on_error,
                                 "cdp_port": request.cdp_port,
+                                "workspace_root": strip_verbatim_prefix(&top_level_root),
                             })).map(|bytes| {
                                 use sha2::{Digest, Sha256};
                                 Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect::<String>()
@@ -1346,13 +1713,16 @@ pub(super) fn routes() -> Router<LocalAppState> {
                             Ok((key_hash, request_hash))
                         }
                     }).transpose()?;
+                    let ws_override = request.workspace_root.clone();
                     let prepared = tokio::task::spawn_blocking(move || {
                         prepare_batch_submission(
-                            request.manifest,
+                            manifest,
                             request.max_parallel,
                             request.base_ref.as_deref(),
                             request.stop_on_error.unwrap_or(false),
                             &root,
+                            ws_override.as_deref(),
+                            true,
                         )
                     })
                     .await
@@ -1364,7 +1734,6 @@ pub(super) fn routes() -> Router<LocalAppState> {
                             message,
                         )
                     })?;
-                    let current_tools = state.manager.current_tools();
                     for task in &prepared.manifest.tasks {
                         for command in &task.acceptance {
                             current_tools
@@ -1393,6 +1762,7 @@ pub(super) fn routes() -> Router<LocalAppState> {
                         return Ok(Json(json!({
                             "batch_id": checkpoint.batch_id,
                             "status": checkpoint.status,
+                            "origin": checkpoint.origin,
                             "max_parallel": checkpoint.max_parallel,
                             "revision": checkpoint.revision,
                             "checkpoint_path": strip_verbatim_prefix(checkpoint_path),
@@ -1412,6 +1782,7 @@ pub(super) fn routes() -> Router<LocalAppState> {
                         )));
                     }
                     let mut checkpoint = prepared.checkpoint;
+                    checkpoint.origin = request.origin;
                     if let Some(manifest) = checkpoint.manifest_json.as_mut() {
                         state.manager.current_tools().redactor().redact_value(manifest);
                     }
@@ -1477,6 +1848,7 @@ pub(super) fn routes() -> Router<LocalAppState> {
                     Ok::<_, HttpError>(Json(json!({
                         "batch_id": batch_id,
                         "status": "queued",
+                        "origin": checkpoint.origin,
                         "max_parallel": checkpoint.max_parallel,
                         "revision": checkpoint.revision,
                         "checkpoint_path": strip_verbatim_prefix(checkpoint_path),
@@ -1510,7 +1882,7 @@ pub(super) fn routes() -> Router<LocalAppState> {
                     let runtime = state.manager.runtime()?.clone();
                     let checkpoint_path = runtime.batch_checkpoint_path(&batch_id).map_err(internal)?;
                     let timeout =
-                        Duration::from_millis(query.timeout_ms.unwrap_or(10_000).min(15_000));
+                        Duration::from_millis(query.timeout_ms.unwrap_or(15_000).min(25_000));
                     let deadline = tokio::time::Instant::now() + timeout;
                     let mut changes = runtime.subscribe_batch_changes();
                     let mut baseline = after_token;
@@ -1689,6 +2061,7 @@ pub(super) fn routes() -> Router<LocalAppState> {
                             checkpoint.manifest_external = existing.manifest_external;
                             checkpoint.manifest_json = existing.manifest_json;
                         }
+                        checkpoint.origin = existing.origin;
                         if existing.status == "cancelled" {
                             checkpoint.status = "cancelled".into();
                             checkpoint.paused_reason = None;
@@ -1698,6 +2071,12 @@ pub(super) fn routes() -> Router<LocalAppState> {
                         {
                             if incoming.id != prev.id {
                                 return Err(workspace_conflict("batch task identity changed"));
+                            }
+                            if incoming.workspace_root.is_none() {
+                                incoming.workspace_root = prev.workspace_root.clone();
+                            }
+                            if incoming.base_head.is_none() {
+                                incoming.base_head = prev.base_head.clone();
                             }
                             if resuming {
                                 continue;
@@ -1848,7 +2227,7 @@ pub(super) fn routes() -> Router<LocalAppState> {
             post(
                 |State(state): State<LocalAppState>,
                  AxumPath(batch_id): AxumPath<String>,
-                 body: Option<Json<CancelTaskRequest>>| async move {
+                 body: Option<Json<BatchCancelRequest>>| async move {
                     validate_batch_id(&batch_id)
                         .map_err(|e| error(StatusCode::BAD_REQUEST, "invalid_batch_id", e))?;
                     let runtime = state.manager.runtime()?;
@@ -1901,6 +2280,8 @@ pub(super) fn routes() -> Router<LocalAppState> {
                     }
                     Ok::<_, HttpError>(Json(json!({
                         "batch_id": batch_id,
+                        "origin": checkpoint.origin,
+                        "cancelled_by": req.cancelled_by.unwrap_or(BatchOrigin::LocalHost),
                         "cancelled_task_ids": cancelled_task_ids,
                         "aborted_inflight": aborted_inflight,
                     })))
@@ -2734,5 +3115,288 @@ mod recovery_tests {
 
         shutdown.cancel();
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn batch_submit_anti_recursion_depth_and_active_worker_guard() {
+        use gemlatch::local_http::{LocalHttpError, post_json};
+        use gemlatch::tools::{McpServer, ToolOptions};
+
+        let (temp, manager, _) = fixture();
+        let key_file = temp.path().join("secret.key");
+        let key = crate::auth::load_key(&key_file, false).unwrap();
+        let server = McpServer::from_shared_with_registry(
+            manager.current.clone(),
+            manager.task_tools.clone(),
+            ExecutionGuard::new(),
+            ToolOptions {
+                allow_shell_exec: false,
+                enable_delegate: true,
+                allow_read_image: false,
+            },
+        );
+        let manager = Arc::new(manager);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let shutdown = CancellationToken::new();
+        let router = crate::server::app(server, manager.clone(), key, None, port, shutdown.clone());
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        let timeout = Duration::from_secs(5);
+        // 1. Top-level depth >= 1 rejected with 403.
+        let err = post_json::<Value>(
+            port,
+            "/local/batches:submit",
+            &json!({
+                "depth": 1,
+                "manifest": {
+                    "tasks": [{ "id": "t1", "prompt": "recon", "template": "recon" }]
+                }
+            }),
+            timeout,
+        )
+        .await
+        .unwrap_err();
+        match err {
+            LocalHttpError::HttpStatus { status, body } => {
+                assert_eq!(status, 403);
+                assert!(body.contains("recursion_depth_exceeded"), "{body}");
+            }
+            other => panic!("expected 403 HttpStatus, got {other:?}"),
+        }
+
+        // 2. Manifest-embedded depth >= 1 rejected with 403.
+        let err = post_json::<Value>(
+            port,
+            "/local/batches:submit",
+            &json!({
+                "manifest": {
+                    "depth": 2,
+                    "tasks": [{ "id": "t1", "prompt": "recon", "template": "recon" }]
+                }
+            }),
+            timeout,
+        )
+        .await
+        .unwrap_err();
+        match err {
+            LocalHttpError::HttpStatus { status, body } => {
+                assert_eq!(status, 403);
+                assert!(body.contains("recursion_depth_exceeded"), "{body}");
+            }
+            other => panic!("expected 403 HttpStatus, got {other:?}"),
+        }
+
+        // 3. Active worker task submitting via caller_task_id or manifest.task_id rejected with 403.
+        let req: SubmitTaskRequest = serde_json::from_value(json!({
+            "prompt": "active worker",
+            "template": "recon",
+            "allow_concurrent": true,
+        }))
+        .unwrap();
+        let submitted = manager.submit_task(req).await.unwrap();
+        let active_id = submitted["task_id"].as_str().unwrap().to_owned();
+
+        let err = post_json::<Value>(
+            port,
+            "/local/batches:submit",
+            &json!({
+                "caller_task_id": active_id,
+                "manifest": {
+                    "tasks": [{ "id": "t1", "prompt": "recon", "template": "recon" }]
+                }
+            }),
+            timeout,
+        )
+        .await
+        .unwrap_err();
+        match err {
+            LocalHttpError::HttpStatus { status, body } => {
+                assert_eq!(status, 403);
+                assert!(body.contains("worker_recursion_blocked"), "{body}");
+            }
+            other => panic!("expected 403 HttpStatus, got {other:?}"),
+        }
+
+        let err = post_json::<Value>(
+            port,
+            "/local/batches:submit",
+            &json!({
+                "manifest": {
+                    "task_id": active_id,
+                    "tasks": [{ "id": "t1", "prompt": "recon", "template": "recon" }]
+                }
+            }),
+            timeout,
+        )
+        .await
+        .unwrap_err();
+        match err {
+            LocalHttpError::HttpStatus { status, body } => {
+                assert_eq!(status, 403);
+                assert!(body.contains("worker_recursion_blocked"), "{body}");
+            }
+            other => panic!("expected 403 HttpStatus, got {other:?}"),
+        }
+
+        shutdown.cancel();
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn batch_origin_persists_across_upsert_and_cancel() {
+        use gemlatch::local_http::{get_json, post_json};
+        use gemlatch::tools::{McpServer, ToolOptions};
+
+        let (temp, manager, _) = fixture();
+        let key_file = temp.path().join("secret.key");
+        let key = crate::auth::load_key(&key_file, false).unwrap();
+        let server = McpServer::from_shared_with_registry(
+            manager.current.clone(),
+            manager.task_tools.clone(),
+            ExecutionGuard::new(),
+            ToolOptions {
+                allow_shell_exec: false,
+                enable_delegate: true,
+                allow_read_image: false,
+            },
+        );
+        let manager = Arc::new(manager);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let shutdown = CancellationToken::new();
+        let router = crate::server::app(server, manager.clone(), key, None, port, shutdown.clone());
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        let timeout = Duration::from_secs(5);
+        let batch_id = "batch_origin_01";
+        let cp = BatchCheckpoint {
+            schema_version: 2,
+            batch_id: batch_id.into(),
+            status: "running".into(),
+            origin: BatchOrigin::WebLead,
+            max_parallel: 2,
+            scheduler_id: Some("sched_1".into()),
+            ..Default::default()
+        };
+        let saved: Value = post_json(
+            port,
+            &format!("/local/batches/{batch_id}"),
+            &serde_json::to_value(&cp).unwrap(),
+            timeout,
+        )
+        .await
+        .unwrap();
+        let rev = saved["revision"].as_u64().unwrap();
+
+        // Scheduler upsert sending default LocalHost origin must NOT overwrite WebLead.
+        let mut updated = cp.clone();
+        updated.origin = BatchOrigin::LocalHost;
+        updated.revision = rev;
+        post_json::<Value>(
+            port,
+            &format!("/local/batches/{batch_id}"),
+            &serde_json::to_value(&updated).unwrap(),
+            timeout,
+        )
+        .await
+        .unwrap();
+
+        let fetched: BatchCheckpoint =
+            get_json(port, &format!("/local/batches/{batch_id}"), timeout)
+                .await
+                .unwrap();
+        assert_eq!(fetched.origin, BatchOrigin::WebLead);
+
+        // Cross-lead cancel returns both original origin and cancelled_by.
+        let cancelled: Value = post_json(
+            port,
+            &format!("/local/batches/{batch_id}/cancel"),
+            &json!({ "abort_inflight": true, "cancelled_by": "local_host" }),
+            timeout,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cancelled["origin"], "web_lead");
+        assert_eq!(cancelled["cancelled_by"], "local_host");
+
+        shutdown.cancel();
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn global_worker_limit_caps_active_workers_and_wakes_waiter_on_completion() {
+        let (_temp, mut manager, _) = fixture();
+        manager.max_global_workers = 2;
+        let manager = Arc::new(manager);
+        let bus = manager.current_tools().task_bus().unwrap();
+
+        let mut task_ids = Vec::new();
+        for idx in 0..2 {
+            let req: SubmitTaskRequest = serde_json::from_value(json!({
+                "prompt": format!("worker {idx}"),
+                "template": "recon",
+                "allow_concurrent": true,
+            }))
+            .unwrap();
+            let resp = manager.submit_task(req).await.unwrap();
+            task_ids.push(resp["task_id"].as_str().unwrap().to_owned());
+        }
+        assert_eq!(bus.active_task_count(), 2);
+
+        // Immediate non-waiting submit fails with 409 conflict.
+        let immediate_req: SubmitTaskRequest = serde_json::from_value(json!({
+            "prompt": "worker immediate",
+            "template": "recon",
+            "allow_concurrent": true,
+            "wait_for_global_slot": false,
+        }))
+        .unwrap();
+        let (status, _) = manager.submit_task(immediate_req).await.unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // Waiting submit blocks until an active worker completes, then succeeds immediately.
+        let wait_manager = Arc::clone(&manager);
+        let waiter = tokio::spawn(async move {
+            let wait_req: SubmitTaskRequest = serde_json::from_value(json!({
+                "prompt": "worker waiting",
+                "template": "recon",
+                "allow_concurrent": true,
+                "wait_for_global_slot": true,
+            }))
+            .unwrap();
+            wait_manager.submit_task(wait_req).await
+        });
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(bus.active_task_count(), 2);
+        assert!(!waiter.is_finished(), "waiter must stay blocked at cap");
+
+        let started = std::time::Instant::now();
+        bus.cancel_with_transition(&task_ids[0]).unwrap();
+        let waited_resp = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("waiter should wake immediately when slot frees")
+            .unwrap()
+            .unwrap();
+        assert!(waited_resp["task_id"].as_str().is_some());
+        assert!(
+            started.elapsed() < Duration::from_millis(1_000),
+            "expected prompt wakeup, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(bus.active_task_count(), 2);
     }
 }

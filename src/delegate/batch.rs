@@ -47,6 +47,8 @@ struct BatchHealthResponse {
     #[serde(default)]
     root: Option<String>,
     #[serde(default)]
+    fs_mode: Option<String>,
+    #[serde(default)]
     legacy_lease_active: Option<bool>,
 }
 
@@ -147,6 +149,7 @@ impl StringOrVec {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct BatchDefaults {
+    #[serde(default, alias = "workspace_root")]
     pub workspace: Option<PathBuf>,
     pub ui_mode: Option<String>,
     pub task_reasoning: Option<TaskReasoning>,
@@ -181,6 +184,7 @@ pub struct BatchTaskItem {
     pub task_file: Option<PathBuf>,
     pub template: Option<TaskTemplate>,
     pub mode: Option<String>,
+    #[serde(default, alias = "workspace_root")]
     pub workspace: Option<PathBuf>,
     #[serde(default, alias = "constraints")]
     pub constraint: Vec<String>,
@@ -234,6 +238,8 @@ pub struct BatchManifest {
     pub max_parallel: Option<usize>,
     #[serde(default)]
     pub base_ref: Option<String>,
+    #[serde(default)]
+    pub workspace_root: Option<PathBuf>,
     #[serde(default)]
     pub defaults: BatchDefaults,
     pub tasks: Vec<BatchTaskItem>,
@@ -291,6 +297,8 @@ pub fn prepare_batch_submission(
     base_ref: Option<&str>,
     stop_on_error: bool,
     workspace_root: &Path,
+    workspace_root_override: Option<&Path>,
+    allow_cross_workspace: bool,
 ) -> Result<PreparedBatchSubmission, String> {
     if manifest.defaults.attach_any == Some(true) {
         return Err(
@@ -330,8 +338,43 @@ pub fn prepare_batch_submission(
         }
         task.acceptance = acceptance;
     }
-    let root = fs::canonicalize(workspace_root)
+    let default_root = fs::canonicalize(workspace_root)
         .map_err(|error| format!("cannot resolve batch workspace: {error}"))?;
+    let resolve_root = |raw: &Path, label: &str| -> Result<PathBuf, String> {
+        let candidate = if raw.is_absolute() {
+            raw.to_path_buf()
+        } else {
+            default_root.join(raw)
+        };
+        let canonical = fs::canonicalize(&candidate).map_err(|error| {
+            format!(
+                "{label}: cannot resolve workspace {}: {error}",
+                candidate.display()
+            )
+        })?;
+        if !canonical.is_dir() {
+            return Err(format!(
+                "{label}: workspace is not a directory: {}",
+                canonical.display()
+            ));
+        }
+        if !allow_cross_workspace && canonical != default_root {
+            return Err(format!(
+                "{label}: batch_submit workspace must match the gateway workspace"
+            ));
+        }
+        Ok(canonical)
+    };
+    let top_level_root = if let Some(raw) = manifest
+        .workspace_root
+        .as_deref()
+        .or(manifest.defaults.workspace.as_deref())
+        .or(workspace_root_override)
+    {
+        resolve_root(raw, "batch")?
+    } else {
+        default_root.clone()
+    };
     let mut plan = validate_and_plan_manifest(
         manifest,
         max_parallel,
@@ -339,44 +382,39 @@ pub fn prepare_batch_submission(
         false,
         false,
         stop_on_error,
-        &root,
+        &top_level_root,
         0,
     )?;
-    for task in &plan.tasks {
-        if let Some(workspace) = task
+    let mut item_roots = Vec::with_capacity(plan.tasks.len());
+    for idx in 0..plan.tasks.len() {
+        let label = format!("task '{}'", plan.tasks[idx].id);
+        let raw = plan.tasks[idx]
             .item
             .workspace
             .as_deref()
             .or(plan.defaults.workspace.as_deref())
-        {
-            let candidate = if workspace.is_absolute() {
-                workspace.to_path_buf()
-            } else {
-                root.join(workspace)
-            };
-            let candidate = fs::canonicalize(&candidate).map_err(|error| {
-                format!(
-                    "task '{}': cannot resolve workspace {}: {error}",
-                    task.id,
-                    candidate.display()
-                )
-            })?;
-            if candidate != root {
-                return Err(format!(
-                    "task '{}': batch_submit workspace must match the gateway workspace",
-                    task.id
-                ));
-            }
+            .or(plan.workspace_root.as_deref())
+            .or(workspace_root_override);
+        let resolved = if let Some(raw) = raw {
+            resolve_root(raw, &label)?
+        } else {
+            default_root.clone()
+        };
+        plan.tasks[idx].item.workspace = Some(resolved.clone());
+        if let Some(inlined) = plan.inlined_manifest.tasks.get_mut(idx) {
+            inlined.workspace = Some(resolved.clone());
         }
+        item_roots.push(resolved);
     }
-    validate_batch_context_files(&mut plan, &root, Some(&root))?;
+    plan.inlined_manifest.workspace_root = Some(top_level_root.clone());
+    validate_batch_context_files(&mut plan, &top_level_root, Some(&top_level_root))?;
     let now = Utc::now().to_rfc3339();
     let checkpoint = BatchCheckpoint {
         schema_version: BATCH_CHECKPOINT_SCHEMA_VERSION,
         batch_id: plan.batch_id.clone(),
         status: "queued".into(),
         max_parallel: plan.max_parallel,
-        workspace_root: Some(root),
+        workspace_root: Some(top_level_root),
         manifest_json: Some(
             serde_json::to_value(&plan.inlined_manifest)
                 .map_err(|error| format!("cannot encode batch manifest: {error}"))?,
@@ -386,11 +424,13 @@ pub fn prepare_batch_submission(
         items: plan
             .tasks
             .iter()
-            .map(|task| BatchCheckpointItem {
+            .enumerate()
+            .map(|(idx, task)| BatchCheckpointItem {
                 id: task.id.clone(),
                 index: task.index,
                 status: "queued".into(),
                 send_phase: "not_sent".into(),
+                workspace_root: item_roots.get(idx).cloned(),
                 updated_at: now.clone(),
                 ..Default::default()
             })
@@ -889,6 +929,7 @@ pub(super) struct BatchPlan {
     pub(super) needs_base_head: bool,
     pub(super) has_dag_or_isolation: bool,
     pub(super) stop_on_error: bool,
+    pub(super) workspace_root: Option<PathBuf>,
     pub(super) defaults: BatchDefaults,
     pub(super) tasks: Vec<PlannedBatchTask>,
     pub(super) inlined_manifest: BatchManifest,
@@ -1174,25 +1215,6 @@ pub(super) fn validate_and_plan_manifest(
 
     // Concurrent-mode cross-task checks.
     if max_parallel > 1 {
-        let mut common_workspace: Option<Option<&Path>> = None;
-        for task in &planned {
-            let eff_ws = task
-                .item
-                .workspace
-                .as_deref()
-                .or(manifest.defaults.workspace.as_deref());
-            match common_workspace {
-                None => common_workspace = Some(eff_ws),
-                Some(prev) if prev != eff_ws => {
-                    return Err(format!(
-                        "task '{}' overrides workspace in a concurrent batch; all concurrent tasks must share one workspace",
-                        task.id
-                    ));
-                }
-                _ => {}
-            }
-        }
-
         // Reachability matrix: reachable[u][v] == true iff v transitively depends on u.
         let mut reachable = vec![vec![false; n]; n];
         for start in 0..n {
@@ -1274,6 +1296,7 @@ pub(super) fn validate_and_plan_manifest(
         stop_on_error: Some(stop_on_error),
         max_parallel: Some(max_parallel),
         base_ref: Some(base_ref.clone()),
+        workspace_root: manifest.workspace_root.clone(),
         defaults: manifest.defaults.clone(),
         tasks: inlined_tasks,
     };
@@ -1286,6 +1309,7 @@ pub(super) fn validate_and_plan_manifest(
         needs_base_head,
         has_dag_or_isolation,
         stop_on_error,
+        workspace_root: manifest.workspace_root,
         defaults: manifest.defaults,
         tasks: planned,
         inlined_manifest,
@@ -1342,7 +1366,8 @@ fn validate_batch_context_files(
             .item
             .workspace
             .clone()
-            .or_else(|| plan.defaults.workspace.clone());
+            .or_else(|| plan.defaults.workspace.clone())
+            .or_else(|| plan.workspace_root.clone());
         let context_files = plan.tasks[index]
             .item
             .context_files
@@ -1809,7 +1834,8 @@ fn build_item_delegate_options(
             .item
             .workspace
             .clone()
-            .or_else(|| plan.defaults.workspace.clone()),
+            .or_else(|| plan.defaults.workspace.clone())
+            .or_else(|| plan.workspace_root.clone()),
         report_path: None,
         max_stdout_bytes: cli.max_stdout_bytes,
         cross_review,
@@ -2306,15 +2332,22 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
             );
         }
     }
+    let unrestricted_fs =
+        health_res.as_ref().ok().and_then(|h| h.fs_mode.as_deref()) == Some("unrestricted");
     let health_root = health_res.ok().and_then(|h| h.root).map(PathBuf::from);
     if let Err(message) =
         validate_batch_context_files(&mut plan, &manifest_dir, health_root.as_deref())
     {
         return invalid(message);
     }
+    let health_canonical = health_root
+        .as_ref()
+        .and_then(|root| fs::canonicalize(root).ok())
+        .map(strip_verbatim_prefix);
     let mut report_workspace_root = checkpoint
         .workspace_root
         .clone()
+        .or_else(|| plan.workspace_root.clone())
         .or_else(|| {
             plan.tasks
                 .first()
@@ -2323,23 +2356,12 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
         })
         .or_else(|| plan.defaults.workspace.clone())
         .or_else(|| health_root.clone());
-    if plan.swarm
-        && let Some(root) = &report_workspace_root
-    {
+    if let Some(root) = &report_workspace_root {
         let original = match fs::canonicalize(root) {
             Ok(root) => strip_verbatim_prefix(root),
             Err(e) => return invalid(format!("cannot resolve batch workspace: {e}")),
         };
-        for task in &mut plan.tasks {
-            task.item.workspace = Some(original.clone());
-        }
-        if health_root
-            .as_ref()
-            .and_then(|root| fs::canonicalize(root).ok())
-            .map(strip_verbatim_prefix)
-            .as_ref()
-            != Some(&original)
-        {
+        if plan.swarm && !unrestricted_fs && health_canonical.as_ref() != Some(&original) {
             return batch_error(
                 &cli,
                 DelegateError::new(
@@ -2350,27 +2372,94 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
         }
         report_workspace_root = Some(original);
     }
+    for (idx, task) in plan.tasks.iter_mut().enumerate() {
+        let item_raw = checkpoint
+            .items
+            .get(idx)
+            .and_then(|item| item.workspace_root.clone())
+            .or_else(|| task.item.workspace.clone())
+            .or_else(|| plan.defaults.workspace.clone())
+            .or_else(|| plan.workspace_root.clone())
+            .or_else(|| report_workspace_root.clone());
+        if let Some(raw) = item_raw {
+            let resolved = match fs::canonicalize(&raw) {
+                Ok(root) => strip_verbatim_prefix(root),
+                Err(e) => {
+                    return invalid(format!(
+                        "task '{}': cannot resolve workspace {}: {e}",
+                        task.id,
+                        raw.display()
+                    ));
+                }
+            };
+            if plan.swarm && !unrestricted_fs && health_canonical.as_ref() != Some(&resolved) {
+                return batch_error(
+                    &cli,
+                    DelegateError::new(
+                        DelegateErrorKind::WorkspaceConflict,
+                        "gateway workspace differs from the batch workspace",
+                    ),
+                );
+            }
+            task.item.workspace = Some(resolved.clone());
+            if let Some(cp_item) = checkpoint.items.get_mut(idx) {
+                cp_item.workspace_root = Some(resolved);
+            }
+        }
+    }
     if checkpoint.workspace_root.is_none() {
         checkpoint.workspace_root = report_workspace_root.clone();
     }
 
-    // Resolve one pinned shared base_head before dispatching any worker when isolation is used.
-    let pinned_base_head: Option<String> = if let Some(ref existing) = checkpoint.base_head {
-        Some(existing.clone())
-    } else if plan.needs_base_head {
-        let git_root = report_workspace_root
-            .as_deref()
-            .unwrap_or_else(|| Path::new("."));
-        match resolve_pinned_base_head(git_root, &plan.base_ref).await {
-            Ok(sha) => {
-                checkpoint.base_head = Some(sha.clone());
-                Some(sha)
+    // Resolve pinned base_head per unique canonical repo root before dispatching any worker when isolation is used.
+    let mut pinned_heads_by_root: HashMap<PathBuf, Option<String>> = HashMap::new();
+    let mut pinned_base_head: Option<String> = checkpoint.base_head.clone();
+    if plan.needs_base_head {
+        for (idx, task) in plan.tasks.iter().enumerate() {
+            if !task.isolate_effective {
+                continue;
             }
-            Err(msg) => return invalid(msg),
+            if let Some(existing) = checkpoint
+                .items
+                .get(idx)
+                .and_then(|item| item.base_head.clone())
+            {
+                if pinned_base_head.is_none() {
+                    pinned_base_head = Some(existing);
+                }
+                continue;
+            }
+            let git_root = task
+                .item
+                .workspace
+                .clone()
+                .or_else(|| report_workspace_root.clone())
+                .unwrap_or_else(|| PathBuf::from("."));
+            let canonical_git_root = fs::canonicalize(&git_root)
+                .map(strip_verbatim_prefix)
+                .unwrap_or(git_root);
+            let sha = if let Some(cached) = pinned_heads_by_root.get(&canonical_git_root) {
+                cached.clone()
+            } else {
+                match resolve_pinned_base_head(&canonical_git_root, &plan.base_ref).await {
+                    Ok(sha) => {
+                        pinned_heads_by_root.insert(canonical_git_root, Some(sha.clone()));
+                        Some(sha)
+                    }
+                    Err(msg) => return invalid(msg),
+                }
+            };
+            if let Some(cp_item) = checkpoint.items.get_mut(idx) {
+                cp_item.base_head = sha.clone();
+            }
+            if pinned_base_head.is_none() {
+                pinned_base_head = sha;
+            }
         }
-    } else {
-        None
-    };
+        if checkpoint.base_head.is_none() {
+            checkpoint.base_head = pinned_base_head.clone();
+        }
+    }
 
     checkpoint.scheduler_pid = Some(std::process::id());
     checkpoint.scheduler_identity = process_identity(std::process::id());
@@ -2540,6 +2629,11 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                 }
                 for idx in ready {
                     let task = &plan.tasks[idx];
+                    let item_pinned_base_head = checkpoint
+                        .items
+                        .get(idx)
+                        .and_then(|item| item.base_head.as_deref())
+                        .or(pinned_base_head.as_deref());
                     let (mut item_opts, prompt_truncated_bytes, model_source) =
                         build_item_delegate_options(
                             task,
@@ -2550,7 +2644,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                             &default_review_models,
                             &environment_models,
                             environment_ui_mode.as_deref(),
-                            pinned_base_head.as_deref(),
+                            item_pinned_base_head,
                             Some(cancel_token.child_token()),
                         );
                     item_opts.dispatch_paused = Some(dispatch_paused.clone());
