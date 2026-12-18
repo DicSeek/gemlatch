@@ -6,6 +6,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
+use crate::clock::DateTime;
 use crate::guard::truncate_utf8;
 use crate::metrics::TaskMetrics;
 use crate::redact::TextKind;
@@ -357,6 +358,12 @@ pub(super) fn has_partial_output(status: TaskStatus) -> bool {
     )
 }
 
+fn timestamp_span_ms(start: &str, end: Option<&str>) -> Option<u64> {
+    let start = DateTime::parse_from_rfc3339(start).ok()?;
+    let end = DateTime::parse_from_rfc3339(end?).ok()?;
+    (end >= start).then(|| (end - start).num_milliseconds() as u64)
+}
+
 pub(super) fn assemble_and_persist_reports(
     ctx: &ReportContext<'_>,
     status: TaskStatus,
@@ -408,10 +415,44 @@ pub(super) fn assemble_and_persist_reports(
     let acceptance_ms = acceptance_history.iter().fold(0u64, |sum, attempt| {
         sum.saturating_add(attempt.total_duration_ms)
     });
+    let verification_preset_attempts = acceptance_history
+        .iter()
+        .flat_map(|attempt| &attempt.results)
+        .filter(|result| result.verification.is_some())
+        .count() as u64;
+    let verification_cache_hits = acceptance_history
+        .iter()
+        .flat_map(|attempt| &attempt.results)
+        .filter(|result| {
+            result
+                .verification
+                .as_ref()
+                .is_some_and(|receipt| receipt.cache_hit)
+        })
+        .count() as u64;
     let metrics = TaskMetrics {
         mcp_tool_calls,
         mcp_tool_time_ms,
+        mcp_request_bytes: ctx
+            .envelope
+            .map_or(0, |e| e.mcp_heartbeat.mcp_request_bytes),
+        mcp_response_bytes: ctx
+            .envelope
+            .map_or(0, |e| e.mcp_heartbeat.mcp_response_bytes),
+        task_submit_to_claim_ms: ctx.envelope.and_then(|env| {
+            timestamp_span_ms(&env.task.created_at, env.task.claimed_at.as_deref())
+        }),
+        task_submit_to_first_successful_tool_ms: ctx.envelope.and_then(|env| {
+            timestamp_span_ms(
+                &env.task.created_at,
+                env.mcp_heartbeat
+                    .first_successful_business_tool_at
+                    .as_deref(),
+            )
+        }),
         acceptance_ms,
+        verification_preset_attempts,
+        verification_cache_hits,
         total_ms: duration_ms,
         ..Default::default()
     };
@@ -1112,13 +1153,68 @@ async fn workspace_changes(root: &Path, base: Option<&str>) -> io::Result<String
 mod artifact_receipt_tests {
     use super::*;
     use crate::runtime_state::IsolationResult;
+    use crate::task_bus::{McpHeartbeat, SubmitTaskRequest, TaskBus};
+
+    #[test]
+    fn final_reports_preserve_measured_heartbeat_io_and_timings() {
+        let root = tempfile::tempdir().unwrap();
+        let bus = TaskBus::load(root.path()).unwrap();
+        let request: SubmitTaskRequest =
+            serde_json::from_value(serde_json::json!({"prompt": "Read project fixture"})).unwrap();
+        let mut task = bus.submit_task(request).unwrap();
+        task.created_at = "2026-01-02T03:04:05.000Z".into();
+        task.claimed_at = Some("2026-01-02T03:04:05.100Z".into());
+        let envelope = TaskEnvelope {
+            task,
+            mcp_heartbeat: McpHeartbeat {
+                total_calls_for_task: 3,
+                total_tool_duration_ms: 450,
+                mcp_request_bytes: 210,
+                mcp_response_bytes: 1300,
+                first_successful_business_tool_at: Some("2026-01-02T03:04:05.500Z".into()),
+                ..Default::default()
+            },
+            seq: 1,
+            delegate_report: None,
+            ledger_summary: None,
+        };
+        let ctx = ReportContext {
+            task_id: &envelope.task.task_id,
+            started: Instant::now(),
+            chat_url: None,
+            web_meta: &WebSessionMeta::default(),
+            requested_models: &[],
+            envelope: Some(&envelope),
+            workspace_root: Some(root.path()),
+            report_path_override: None,
+            redactor: &crate::redact::Redactor::default(),
+        };
+        let result = assemble_and_persist_reports(
+            &ctx,
+            TaskStatus::Completed,
+            ReportAssemblyInput::default(),
+        );
+        assert!(result.saved_to_requested_path);
+        let compact = result.report;
+        let full: FullDelegateReport =
+            serde_json::from_slice(&fs::read(compact.report_path.as_ref().unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(compact.metrics, full.metrics);
+        assert_eq!(compact.metrics.mcp_request_bytes, 210);
+        assert_eq!(compact.metrics.mcp_response_bytes, 1300);
+        assert_eq!(compact.metrics.task_submit_to_claim_ms, Some(100));
+        assert_eq!(
+            compact.metrics.task_submit_to_first_successful_tool_ms,
+            Some(500)
+        );
+    }
 
     #[tokio::test]
     async fn review_detects_untracked_staged_and_already_committed_changes() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let git = |args: &[&str]| {
-            let output = std::process::Command::new("git")
+            let output = crate::process::background_git()
                 .current_dir(root)
                 .args([
                     "-c",

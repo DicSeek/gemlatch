@@ -6,7 +6,15 @@
 [![Latest Release](https://img.shields.io/github/v/release/DicSeek/gemlatch?sort=semver)](https://github.com/DicSeek/gemlatch/releases/latest)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-Let Claude Code, Cursor, or Antigravity delegate heavy repo work to **up to 8 concurrent Gemini Web subagents (Swarm Mode)** while spending `0` host tokens waiting — or use Gemini Web directly as your local Coding Agent via official MCP Developer Mode.
+Use Gemini Web to read, edit and test a local project through MCP. Claude Code, Cursor, Codex and Antigravity can also delegate work to up to eight concurrent Gemini Web workers.
+
+## What’s new in v0.8.0
+
+- **Web Lead** lets you dispatch tasks from Gemini Web and review worker results. It is off by default. To opt in, enable both `--enable-delegate` and `--enable-web-lead` and configure separate Lead and Worker endpoints.
+- **Precise code context** lets you request a method such as `src/service.rs#Client::run` or a range such as `src/service.rs:20-60`. File previews flag omitted lines so you know when to continue reading.
+- **Batch coordination** supports idempotent submission, incremental waits and paginated results. Merge checks flag conflicts that appear only when multiple changes are combined.
+
+Upgrading from v0.7.x? Refresh the tools in your MCP client. If a saved cursor expires, restart that query. [Downloads and release notes](https://github.com/DicSeek/gemlatch/releases/tag/v0.8.0) · [Tool reference](docs/reference.md) · [Changelog](CHANGELOG.md)
 
 <p align="center">
   <img src="docs/images/demo-2-subagent-split.gif" alt="GemLatch subagent delegation demo" width="820">
@@ -43,15 +51,15 @@ For Windows PowerShell scripts (`start.ps1` / `stop.ps1` / `rotate-key.ps1`), bu
 
 1. **Expose the gateway over HTTPS**: start `gemlatch` (port `3006`) and run `ngrok http 127.0.0.1:3006` (or `cloudflared tunnel --url http://127.0.0.1:3006`), then combine your domain with the auto-generated 43-char key in `./secret.key` (or `.runtime/secret.key` when using Windows `start.bat` / `scripts/start.ps1`): `https://<your-domain>/mcp/<key>`.
 2. **Open Developer Mode in Gemini Web**: switch your Google account language to English (US), open [gemini.google.com](https://gemini.google.com), and click `</> Developer Mode` in the sidebar under **Preferences**.
-3. **Register the Custom MCP App**: paste your full `https://.../mcp/<key>` URL, select `Streamable HTTP`, and save — in the **Gemini Web** view, confirm **8 tools** by default (`9` with `--enable-shell-exec`, `10` with `--enable-delegate`, and up to `12` when delegation worker tools plus shell/read-image flags are enabled). A verified loopback **host** additionally sees the four host-only batch orchestration tools: **14 tools** with `--enable-delegate`, up to **16** with `--enable-shell-exec` and `--enable-read-image` as well.
+3. **Register the Custom MCP App**: paste your full `https://.../mcp/<key>` URL, select `Streamable HTTP`, and save — in the **Worker (Gemini Web)** view, confirm **9 tools** by default (`10` with `--enable-shell-exec`, `11` with `--enable-delegate`, and up to `13` with `--enable-shell-exec` and `--enable-read-image`). With `--enable-delegate`, a **Web Lead** endpoint (`/mcp/lead/<lead_key>`, opt-in via `--enable-web-lead`) exposes **16/17/18 tools** (orchestration + lead tools, worker claim tools hidden), and a verified loopback **LocalHost** (`http://127.0.0.1:3006/mcp/<key>`) sees all **18/19/20 tools** (worker + orchestration + lead).
 4. **Run your first local Coding Agent task**: open a new Gemini Web chat, mention `@<Your App Name>` once (not needed on follow-up turns in the same chat), and ask Gemini to inspect your repo with `workspace_snapshot` or `code_outline`. Mutating tools trigger Gemini's native **Allow / Deny** card.
 5. **Run your first subagent task (optional)**: start with `--enable-delegate`, launch Chrome with `--remote-debugging-port=9222 --user-data-dir=<dir>` (signed in to Gemini), and run `gemlatch delegate --task-file task.md --mention <AppName> --new-chat --format json`.
-6. **Wire up your host agent for automatic delegation**: run `gemlatch install-rule --agent antigravity --mention <AppName>` (also supports `claude` / `cursor` — writes the rule file with resolved absolute paths and app name), then **start a new chat** in your host agent so it loads the rule automatically. On Windows, double-click `start-delegate.bat` to start Mode 2 and auto-launch debug Chrome (after switching modes, refresh/save the app once in Developer Mode so its tool schemas are current).
+6. **Wire up your host agent for automatic delegation**: run `gemlatch install-rule --agent antigravity --mention <AppName>` (also supports `claude` / `cursor` / `codex`). Hybrid mode is the default: it writes a concise resident routing rule plus the full on-demand `gemlatch-delegation` skill. Codex installs also merge `[mcp_servers.gemlatch]` into `~/.codex/config.toml` (or `.codex/config.toml` for project scope) using `url = "http://127.0.0.1:3006/mcp"` and `bearer_token_env_var = "GEMLATCH_MCP_KEY"`. Then **start a new chat** in your host agent. Use `--mode always_on` for the legacy full rule or `--mode skill` for skill-only installs.
 
 > [!IMPORTANT]
 > - **You must mention `@<Your App Name>` to invoke MCP tools**: in Gemini Web, include `@<Your App Name>` (the exact Custom MCP App name you registered in Developer Mode) in the **first message of every new chat** to activate GemLatch tools; follow-up turns in the same chat do not need `@`. In `delegate` / `install-rule`, pass the same name without `@` via `--mention <AppName>`.
 > - **Host-agent auto-delegation requires installing the rule + opening a new chat**: after running Step 6 (`gemlatch install-rule`), open a new conversation in Antigravity, Claude Code, or Cursor for automatic delegation to take effect.
-> - **Prefer on-demand delegation?** Add `--mode skill` to `gemlatch install-rule` to write a `SKILL.md` (Claude Code / Antigravity / `~/.agents/skills`) instead of an always-on rule. It costs no context in ordinary chats and only triggers when you explicitly ask for GemLatch delegation (for example "use gemlatch" or "delegate to gemini").
+> - **Minimal resident context:** default `--mode hybrid` keeps only when-to-use, shortest-path, and safety guidance always loaded, with the full dispatch/recovery manual in an on-demand `SKILL.md`. `--mode always_on` keeps the legacy full rule and `--mode skill` installs only the on-demand skill.
 
 > **Troubleshooting**: For Mode 1 (Local Coding Agent), run `gemlatch doctor --skip-cdp` to check the local gateway (on Windows, run `.\scripts\verify-public.ps1 -FullSmoke` to verify the public HTTPS tunnel); for Mode 2 (`--enable-delegate`), run `gemlatch doctor` for an end-to-end check.
 
@@ -59,7 +67,7 @@ For Windows PowerShell scripts (`start.ps1` / `stop.ps1` / `rotate-key.ps1`), bu
 
 ### Local Coding Agent (Default Safe Mode)
 
-Chat with Gemini Web about your local repo over official Streamable HTTP MCP with zero browser automation. The default mode exposes **8 sandboxed tools** under `--root`, including file creation with `safe_patch` (`create: true`), allowlisted commands with `scoped_exec`, and atomic snapshot restoration with `rollback_last`. Use `gemlatch workspace set <dir>` to switch projects without a restart. See [docs/reference.md](docs/reference.md).
+Chat with Gemini Web about your local repo over official Streamable HTTP MCP with zero browser automation. The default mode exposes **9 sandboxed tools** under `--root`, including `code_context`, file creation with `safe_patch` (`create: true`), allowlisted commands with `scoped_exec`, and atomic snapshot restoration with `rollback_last`. Use `gemlatch workspace set <dir>` to switch projects without a restart. See [docs/reference.md](docs/reference.md).
 
 - **Protocol-safe secret redaction** runs by default in v0.6.0 and is configured under `[redaction]` in `allowlist.toml`. Read tools refuse to open sensitive files such as `.env*`, `id_rsa*`, `*.pem`, and `*.key` by default. `safe_patch` rejects writes that introduce `[REDACTED` placeholders.
 - **Write fences** in `safe_patch` enforce `allowed_write_globs` and `forbidden_paths`. For **optimistic concurrency**, pass the 16 hex digits from a `batch_read` `sha256:<16hex>` header as `expected_sha256` to reject stale edits before the batch writes.
@@ -85,8 +93,8 @@ Scale a **single local GemLatch gateway and one `/mcp/<key>` endpoint** into a b
 
 - **Incremental standalone concurrency (`gemlatch delegate --concurrent`)**: launch multiple independent background delegations from Antigravity / Claude Code / Cursor in parallel and **react immediately as soon as any single task finishes** while remaining workers keep running (concurrent writes require `--isolate`; incompatible with `--force`, `--continue`, and `--tab-url`).
 - **Declarative DAG batch swarm (`gemlatch delegate-batch --max-parallel 1..=8`)**: Manifest v2 supports `depends_on` DAG scheduling, `exclusive_group` mutual exclusion, `access: "read_only" | "write"` separation, `allow_write` overlap preflight, and a pinned shared `base_head` SHA across isolated write worktrees.
-- **Bounded batch context and stage metrics**: `defaults.context_files` and per-item `context_files` are resolved and boundary-checked in each task workspace, then sent through the existing redacted preview budget. Reports and checkpoints record queue, CDP dispatch, generation, MCP tool count/time, acceptance, and total durations.
-- **Host-only MCP batch orchestration**: local host agents can submit an inline manifest, long-poll state changes with `batch_wait`, inspect bounded completed results, and cancel without exposing these tools to Gemini Web origins. MCP-originated acceptance commands must use operator-configured `preset:` entries.
+- **Bounded batch context and stage metrics**: `defaults.context_files` and per-item `context_files` are resolved and boundary-checked in each task workspace. The default context budget is 24 KiB (`GEMLATCH_CONTEXT_FILES_BYTES` overrides it within the global response cap), supports `path:start-end` and `path#symbol` anchors, and adds opt-in `auto_context` for associated tests and key configuration. Reports/checkpoints record queue, CDP dispatch, generation, MCP count/time and bytes, worktree preparation, acceptance, verification-cache hits, rate-limit retries, merge-preflight time, and wall time.
+- **Host-only MCP batch orchestration**: local host agents can submit an inline manifest with `idempotency_key`, wait with `batch_wait` (`wake_on="terminal"` by default or `"any_change"`), inspect bounded completed results, request read-only `batch_concurrency_advice`, and cancel without exposing these tools to Gemini Web origins. With MCP Progress support `batch_wait` sends 10-second heartbeats and permits 60–90 second waits; hosts without Progress automatically fall back to 14 seconds. Terminal results include compact handoffs, report/patch handles, and a `merge_readiness` conflict matrix.
 - **Zero-bleed isolation across every layer**:
   - **Per-task MCP routing**: worker tool schemas accept optional `task_id` (required in concurrent mode; host batch tools deliberately do not) to bind every tool call, heartbeat, write fence, and cancellation fail-closed to its own `AgentTools` context.
   - **Enforced worktree write-root containment**: isolated workers cannot write outside their assigned worktree even when the gateway runs with `--unrestricted-fs`.
@@ -108,15 +116,35 @@ gemlatch task batch-cancel <batch-id> --abort-inflight
 
 > [!IMPORTANT]
 > - **Refresh Custom App once for Swarm Mode**: because worker tool schemas advertise optional `task_id`, existing Gemini Web Custom MCP App users must refresh and re-save their Custom App once in Developer Mode before using `--concurrent` or `--max-parallel > 1`.
-> - **Reproducible efficiency evidence**: use `scripts/swarm_benchmark.py --provider real-gemini` for a fixed four-task 1/2/4-way run. The repository's mock-CDP result validates the measurement pipeline only and is never reported as real Gemini concurrency or speedup.
+> - **Reproducible efficiency evidence**: use `scripts/swarm_benchmark.py --provider real-gemini` for a fixed four-task 1/2/4-way run, or `scripts/paired_benchmark.py` for the 15 frozen paired fixtures with ABAB/ABBA interleaving and raw versus externally-unblocked speedups. `scripts/metrics_harness.py` merges only allowlisted numeric Layer A/B metrics and never exports prompts, source, paths, or credentials. Mock-CDP results validate the measurement pipeline only and are never reported as real Gemini speedup.
 > - **Platform Concurrency & Risk Notice**: `1..=8` (default `1`) is GemLatch's local engineering cap (recommended `4–6` for read-only Hydrogen tasks, `2–4` for isolated writes, `2–3` for Neon). Google does not guarantee or permit any specific multi-tab concurrency number; platform limits vary dynamically, and any rate limit (`15`), CAPTCHA, login prompt, or Allow/Deny card (`4`) immediately pauses new batch dispatches for human handling.
+
+### Web Lead Mode (`v0.8.0` — Dual-Lead Coexistence, Opt-in)
+
+Let Gemini Web itself (e.g. `@MY-Lead` in your regular browser) act as an independent **Lead orchestrator** that reads/edits the repo and schedules Swarm batches alongside local hosts (Antigravity / Claude Code / Codex) with **zero config breakage**.
+
+- **Safe-by-default**: disabled unless you explicitly pass `--enable-web-lead` (requires `--enable-delegate`). When disabled, `/mcp/lead/*` always returns HTTP `404` and behavior matches `v0.7.2`.
+- **Three-role physical isolation (Dual Endpoint + Dual 256-bit Keys)**:
+  - **`LocalHost`** (`http://127.0.0.1:3006/mcp/{secret_key}`): loopback + local-header verified. All tools including worker + orchestration + lead (**18/19/20 tools**). Zero config changes.
+  - **`WebLead`** (`https://<tunnel>/mcp/lead/{lead_key}`, regular browser `@MY-Lead`): separate 256-bit `lead.key` (URL saved to `.runtime/current-lead-mcp-url.txt`). Read-only tools work without `task_id` during active swarms (or pass an active `task_id` for read-only worktree passthrough); write/exec tools run on the main repo when all active workers are isolated; includes `batch_submit`, `batch_status`, `batch_concurrency_advice`, `batch_wait` (`wake_on="terminal"` by default; 90s maximum with Progress heartbeats, 14s fallback), `batch_cancel`, `batch_list`, and `workspace_switch` (**16/17/18 tools**). Worker claim/report tools (`get_pending_task`, `report_task_done`) are hidden and hard-rejected.
+  - **`Worker`** (`https://<tunnel>/mcp/{secret_key}`, `Chrome-GemLatch` CDP 9222 `@MY`): strictly restricted to read/write + `get_pending_task` / `report_task_done` (**11/12/13 tools**). All `batch_*` and `workspace_switch` tools are hidden and hard-rejected, and an anti-recursion guard rejects `depth >= 1` or active worker `task_id` on `batch_submit`.
+- **Shared global concurrency & cross-project scheduling**: `--max-global-workers <1..=8>` (default `4`) bounds active workers across `LocalHost` batches, `WebLead` batches, and standalone `--concurrent` tasks. `batch_submit` supports optional top-level/per-item `workspace_root` (requires `--unrestricted-fs` or allowed root policy) and stamps `origin` (`local_host` | `web_lead`).
+
+```powershell
+# Windows: enable both delegate and Web Lead mode (writes .runtime/current-lead-mcp-url.txt)
+.\scripts\start.ps1 -Workspace "D:\path\to\your\project" -EnableDelegate -EnableWebLead -MaxGlobalWorkers 4
+# Or manual CLI:
+gemlatch --root /path/to/your/project --enable-delegate --enable-web-lead --max-global-workers 4
+```
+
+See [docs/delegate-guide.md](docs/delegate-guide.md) for browser isolation setup (`@MY-Lead` vs `@MY`), `batch_list`, `workspace_switch`, and `gemlatch doctor` Web Lead diagnostics.
 
 ## Documentation
 
 | Document | Description |
 |---|---|
 | [docs/setup.md](docs/setup.md) | Prebuilt archives, source builds, Windows scripts, ngrok/cloudflared, Gemini Web connection, testing, and troubleshooting |
-| [docs/reference.md](docs/reference.md) | Dual-mode architecture, 8 default and 4 opt-in tools, `allowlist.toml` and `extra_read_roots`, secret redaction, write fences, compare-and-swap (CAS), symbol summaries, and preflight |
+| [docs/reference.md](docs/reference.md) | Dual-mode architecture, 9 default and 10 opt-in tools, `allowlist.toml` and `extra_read_roots`, secret redaction, write fences, compare-and-swap (CAS), symbol summaries, and preflight |
 | [docs/delegate-guide.md](docs/delegate-guide.md) | Chrome 136 CDP setup, `--ui-mode` and `--web-model` gates, acceptance, cross-review, batch queues, `--isolate`, `--detach` and `wait`, exit codes including `15`, and `selectors.toml` |
 | [docs/internal/cdp-findings.md](docs/internal/cdp-findings.md) | Internal developer reference: Chrome CDP contract and DOM selector baseline |
 | [examples/README.md](examples/README.md) | Multi-language `allowlist` variants, host-agent rules, and dispatch script templates |

@@ -18,7 +18,7 @@ use crate::write_fence::{WriteFence, normalize_relative};
 
 impl AgentTools {
     pub async fn safe_patch(&self, args: SafePatchArgs, cancel: CancellationToken) -> String {
-        self.bounded_mutation_text(self.safe_patch_inner(args, cancel).await)
+        self.bounded_mutation_text(self.safe_patch_inner(args, cancel, false).await)
             .text
     }
 
@@ -26,9 +26,10 @@ impl AgentTools {
         &self,
         args: SafePatchArgs,
         cancel: CancellationToken,
+        lead_main_repo: bool,
     ) -> ToolResult<ToolText> {
         let _operation = self.mutation.lock().await;
-        self.check_mutation()?;
+        self.check_mutation_with_lead(lead_main_repo)?;
         if cancel.is_cancelled() {
             return Err(problem("patch cancelled; no files changed"));
         }
@@ -37,14 +38,17 @@ impl AgentTools {
         }
         // No await inside preflight/commit: dropping a cancelled MCP future
         // cannot strand a partially applied batch between rename operations.
-        let task_fence = self
-            .task_bus
-            .as_ref()
-            .map(|bus| match self.bound_task_id.as_deref() {
-                Some(id) => bus.write_fence_for_task(id),
-                None => bus.active_write_fence(),
-            })
-            .transpose()?;
+        let task_fence = if lead_main_repo && self.bound_task_id.is_none() {
+            None
+        } else {
+            self.task_bus
+                .as_ref()
+                .map(|bus| match self.bound_task_id.as_deref() {
+                    Some(id) => bus.write_fence_for_task(id),
+                    None => bus.active_write_fence(),
+                })
+                .transpose()?
+        };
         let mut fences = vec![&self.fence];
         if let Some(fence) = &task_fence {
             fences.push(fence);
@@ -59,12 +63,57 @@ impl AgentTools {
         let mut verify_failed = false;
         let mut suffix = String::new();
         if let Some(preset) = &args.verify {
-            let result = self.executor.execute(preset, &[], None, cancel).await;
+            let cache_context = self
+                .executor
+                .readonly_preset_identity(preset, &[])
+                .and_then(|identity| {
+                    crate::verification_cache::prepare(
+                        self.sandbox.root(),
+                        ".",
+                        preset,
+                        identity.preset_version,
+                        &identity.definition_fingerprint,
+                        &[],
+                    )
+                });
+            let cached = cache_context
+                .as_ref()
+                .and_then(crate::verification_cache::VerificationCacheContext::lookup);
+            let result = match &cached {
+                Some(receipt) => Ok(crate::exec::ExecResult {
+                    status: crate::exec::ExecStatus::Pass,
+                    exit_code: Some(0),
+                    output: format!(
+                        "verification cache hit; original_duration_ms={}",
+                        receipt.original_duration_ms.unwrap_or(receipt.duration_ms)
+                    ),
+                    redacted: 0,
+                    elapsed_ms: receipt.duration_ms as u128,
+                }),
+                None => {
+                    self.executor
+                        .execute(preset, &[], None, cancel.clone())
+                        .await
+                }
+            };
             suffix.push_str(&format!("\n[VERIFY RESULT] {preset}\n"));
             match result {
                 Ok(result) => {
                     redacted += result.redacted;
-                    let rendered = result.render();
+                    let mut rendered = result.render();
+                    if let Some(context) = &cache_context {
+                        let receipt = if let Some(receipt) = cached.clone() {
+                            receipt
+                        } else if result.passed() {
+                            let receipt = context.miss_receipt(true, result.elapsed_ms as u64);
+                            context.store(&receipt);
+                            receipt
+                        } else {
+                            context.miss_receipt(false, result.elapsed_ms as u64)
+                        };
+                        let receipt_json = serde_json::to_string(&receipt).unwrap_or_default();
+                        rendered.push_str(&format!("\n[VERIFICATION RECEIPT] {receipt_json}\n"));
+                    }
                     if let Err(error) = self.ledger.lock().map_err(poisoned)?.record_verification(
                         preset,
                         result.passed(),
@@ -437,14 +486,26 @@ impl AgentTools {
     }
 
     pub async fn rollback_last(&self, args: RollbackLastArgs) -> String {
-        let output = self.rollback_last_inner(args).await;
+        self.rollback_last_with_lead(args, false).await
+    }
+
+    pub(super) async fn rollback_last_with_lead(
+        &self,
+        args: RollbackLastArgs,
+        lead_main_repo: bool,
+    ) -> String {
+        let output = self.rollback_last_inner(args, lead_main_repo).await;
         let output = output.map(|text| self.redactor.redact(TextKind::Source, &text));
         bounded(output)
     }
 
-    pub(super) async fn rollback_last_inner(&self, args: RollbackLastArgs) -> ToolResult<String> {
+    pub(super) async fn rollback_last_inner(
+        &self,
+        args: RollbackLastArgs,
+        lead_main_repo: bool,
+    ) -> ToolResult<String> {
         let _operation = self.mutation.lock().await;
-        self.check_mutation_for_restore()?;
+        self.check_mutation_for_restore_with_lead(lead_main_repo)?;
         let id = match args.snapshot_id {
             Some(id) => id,
             None => self.snapshots.most_recent_id()?,

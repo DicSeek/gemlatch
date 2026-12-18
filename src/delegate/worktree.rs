@@ -1,6 +1,6 @@
 use std::env;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -88,12 +88,18 @@ pub async fn prepare(root: &Path, id: &str, request: &ManagedTaskRequest) -> io:
     if fs::symlink_metadata(&worktree_path).is_ok() {
         return Err(io::Error::other("isolation worktree path already exists"));
     }
-    let cargo_target_dir = Some(if request.share_cargo_target {
+    let (cargo_target_dir, cargo_target_lock, pooled_cargo_target) = if request.share_cargo_target {
         let configured = env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
-        repo_root.join(configured.unwrap_or_else(|| PathBuf::from("target")))
+        (
+            Some(repo_root.join(configured.unwrap_or_else(|| PathBuf::from("target")))),
+            None,
+            false,
+        )
+    } else if let Some((target, lock)) = acquire_target_pool(&parent, &base, id)? {
+        (Some(target), Some(lock), true)
     } else {
-        parent.join(format!("{id}-target"))
-    });
+        (Some(parent.join(format!("{id}-target"))), None, false)
+    };
     lease.active_root = worktree_path.join(scope);
     lease.isolation = Some(Isolation {
         repo_root,
@@ -102,9 +108,93 @@ pub async fn prepare(root: &Path, id: &str, request: &ManagedTaskRequest) -> io:
         base,
         export_patch_only: request.export_patch_only,
         cargo_target_dir,
-        private_cargo_target: !request.share_cargo_target,
+        private_cargo_target: !request.share_cargo_target && !pooled_cargo_target,
+        pooled_cargo_target,
+        cargo_target_lock,
+        worktree_prepare_ms: 0,
     });
     Ok(lease)
+}
+
+fn acquire_target_pool(
+    parent: &Path,
+    base: &str,
+    task_id: &str,
+) -> io::Result<Option<(PathBuf, PathBuf)>> {
+    let size = env::var("GEMLATCH_CARGO_TARGET_POOL_SIZE")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(8);
+    acquire_target_pool_slots(parent, base, task_id, size)
+}
+
+fn acquire_target_pool_slots(
+    parent: &Path,
+    base: &str,
+    task_id: &str,
+    size: usize,
+) -> io::Result<Option<(PathBuf, PathBuf)>> {
+    if size == 0 {
+        return Ok(None);
+    }
+    let pool = parent.join(format!("target-pool-{}", &base[..12.min(base.len())]));
+    fs::create_dir_all(&pool)?;
+    for slot in 0..size {
+        let lock = pool.join(format!("slot-{slot}.lock"));
+        match OpenOptions::new().write(true).create_new(true).open(&lock) {
+            Ok(mut file) => {
+                writeln!(file, "{task_id}")?;
+                writeln!(file, "{}", std::process::id())?;
+                writeln!(file, "{}", crate::runtime_state::unix_now())?;
+                return Ok(Some((pool.join(format!("slot-{slot}")), lock)));
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if target_lock_reclaimable(&lock) {
+                    let _ = fs::remove_file(&lock);
+                    if let Ok(mut file) =
+                        OpenOptions::new().write(true).create_new(true).open(&lock)
+                    {
+                        writeln!(file, "{task_id}")?;
+                        writeln!(file, "{}", std::process::id())?;
+                        writeln!(file, "{}", crate::runtime_state::unix_now())?;
+                        return Ok(Some((pool.join(format!("slot-{slot}")), lock)));
+                    }
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
+fn target_lock_is_stale(path: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    let mut lines = text.lines();
+    let _task_id = lines.next();
+    let pid = lines.next().and_then(|value| value.parse::<u32>().ok());
+    if let Some(pid) = pid {
+        return !crate::runtime_state::process_alive(pid);
+    }
+    fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age > Duration::from_secs(60))
+}
+
+fn target_lock_reclaimable(path: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    let mut lines = text.lines();
+    let _task_id = lines.next();
+    match lines.next().and_then(|value| value.parse::<u32>().ok()) {
+        Some(pid) => !crate::runtime_state::process_alive(pid),
+        None => target_lock_is_stale(path),
+    }
 }
 
 #[cfg(windows)]
@@ -204,6 +294,10 @@ pub fn validate_checkout(lease: &Lease) -> io::Result<()> {
             .expect("private Cargo target");
         fs::create_dir(target)?;
         fs::write(target.join(".gemlatch-owner"), &lease.task_id)?;
+    } else if isolation.pooled_cargo_target
+        && let Some(target) = &isolation.cargo_target_dir
+    {
+        fs::create_dir_all(target)?;
     }
     Ok(())
 }
@@ -238,6 +332,7 @@ pub async fn collect(
     };
     let mut result = IsolationResult {
         isolation_branch: isolation.branch.clone(),
+        worktree_prepare_ms: isolation.worktree_prepare_ms,
         ..Default::default()
     };
     if !isolation.worktree_path.exists() {
@@ -749,6 +844,16 @@ pub async fn remove(lease: &Lease, runtime: &RuntimeState) -> io::Result<()> {
             );
         }
     }
+    if isolation.pooled_cargo_target
+        && let Some(lock) = &isolation.cargo_target_lock
+        && fs::read_to_string(lock)
+            .ok()
+            .and_then(|text| text.lines().next().map(str::to_owned))
+            .as_deref()
+            == Some(lease.task_id.as_str())
+    {
+        let _ = fs::remove_file(lock);
+    }
     Ok(())
 }
 
@@ -811,4 +916,46 @@ async fn checked(cmd: &mut Command, label: &str, limit: usize) -> io::Result<Str
         )));
     }
     Ok(result.stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_pool_bounds_slots_and_reuses_released_slot() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = "a".repeat(40);
+        let (first_target, first_lock) =
+            acquire_target_pool_slots(temp.path(), &base, "task_one", 2)
+                .unwrap()
+                .expect("first slot");
+        let (second_target, second_lock) =
+            acquire_target_pool_slots(temp.path(), &base, "task_two", 2)
+                .unwrap()
+                .expect("second slot");
+        assert_ne!(first_target, second_target);
+        assert_ne!(first_lock, second_lock);
+        assert!(
+            acquire_target_pool_slots(temp.path(), &base, "task_three", 2)
+                .unwrap()
+                .is_none()
+        );
+        let contents = fs::read_to_string(&first_lock).unwrap();
+        assert!(contents.starts_with("task_one\n"));
+        assert!(contents.lines().nth(1).unwrap().parse::<u32>().is_ok());
+
+        fs::remove_file(&first_lock).unwrap();
+        let (reused_target, reused_lock) =
+            acquire_target_pool_slots(temp.path(), &base, "task_three", 2)
+                .unwrap()
+                .expect("released slot");
+        assert_eq!(reused_target, first_target);
+        assert_eq!(reused_lock, first_lock);
+        assert!(
+            fs::read_to_string(reused_lock)
+                .unwrap()
+                .starts_with("task_three\n")
+        );
+    }
 }

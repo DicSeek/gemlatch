@@ -70,7 +70,8 @@ echo.
 echo 正在以 Mode 2 (--enable-delegate) 启动 GemLatch，工作区:
 echo     %WORKSPACE%
 echo.
-echo 启动成功后，完整私密 MCP URL 会写入 .runtime\current-mcp-url.txt 并复制到剪贴板。
+echo 启动成功后，Worker 私密 MCP URL 会写入 .runtime\current-mcp-url.txt 并复制到剪贴板。
+echo 可选：传入 -EnableWebLead 启用 Web Lead 模式，Lead URL 会额外写入 .runtime\current-lead-mcp-url.txt。
 echo.
 
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\start.ps1" -Workspace "%WORKSPACE%" -EnableDelegate %*
@@ -90,7 +91,8 @@ if not "%RC%"=="0" (
         )
     )
     echo.
-    echo [提示] 首次从模式一（8 工具）切换到模式二（10 工具）时，请回 Gemini 网页端 Developer Mode 点一次编辑/保存刷新，确认工具数变为 10 个后再派单。
+    echo [提示] 首次从模式一（9 工具）切换到模式二（17 工具；含可选工具最多 19 工具）时，请回 Gemini 网页端 Developer Mode 点一次编辑/保存刷新。
+    echo [提示] 如传入 -EnableWebLead，请将 .runtime\current-lead-mcp-url.txt 配置到独立 Lead 会话，勿与 Worker URL 混用。
     echo [提示] 可运行 .\gemlatch.exe doctor 一键核验全链路。
 )
 pause

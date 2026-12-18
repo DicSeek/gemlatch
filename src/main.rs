@@ -1,5 +1,6 @@
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::Parser;
@@ -10,6 +11,7 @@ use gemlatch::delegate::{
     run_doctor, run_probe_cdp, run_task_cancel, run_task_status, run_task_submit, run_wait,
     run_workspace_get, run_workspace_set,
 };
+use gemlatch::exec::AllowlistExecutor;
 use gemlatch::guard::ExecutionGuard;
 use gemlatch::install_rule::{InstallRuleOptions, run_install_rule};
 use gemlatch::tools::{AgentTools, McpServer, ToolOptions, tool_definitions_with_options};
@@ -35,7 +37,57 @@ type AppResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const KEY_LENGTH: usize = 43;
 const MAX_MCP_BODY_BYTES: usize = 16 * 1024 * 1024;
 
+fn normalize_key_path(path: &Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| {
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+            && let Ok(canon_parent) = std::fs::canonicalize(parent)
+        {
+            return canon_parent.join(name);
+        }
+        std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+    });
+    gemlatch::sandbox::strip_verbatim_prefix(&resolved)
+}
+
+fn same_key_path(a: &Path, b: &Path) -> bool {
+    let a = normalize_key_path(a);
+    let b = normalize_key_path(b);
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn ensure_path_outside_root(root: &Path, target: &Path) -> AppResult<()> {
+    if target.exists() {
+        AllowlistExecutor::ensure_outside_root(root, target)?;
+        return Ok(());
+    }
+    for ancestor in target.ancestors().skip(1) {
+        if ancestor.exists() {
+            AllowlistExecutor::ensure_outside_root(root, ancestor)?;
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
 async fn run(cli: Cli) -> AppResult<()> {
+    if !(1..=gemlatch::task_bus::MAX_CONCURRENT_TASKS).contains(&cli.max_global_workers) {
+        return Err(io::Error::other(format!(
+            "--max-global-workers must be between 1 and {}",
+            gemlatch::task_bus::MAX_CONCURRENT_TASKS
+        ))
+        .into());
+    }
+    if cli.enable_web_lead && !cli.enable_delegate {
+        return Err(io::Error::other("--enable-web-lead requires --enable-delegate").into());
+    }
     let root = match cli.root {
         Some(path) => {
             if path.as_os_str().is_empty() || !path.is_dir() {
@@ -65,16 +117,32 @@ async fn run(cli: Cli) -> AppResult<()> {
         Some(path) => path,
         None => exe_dir.join("secret.key"),
     })?;
+    let lead_key_file = std::path::absolute(match cli.lead_key_file {
+        Some(path) => path,
+        None => key_file.parent().unwrap_or(&exe_dir).join("lead.key"),
+    })?;
+    if cli.enable_web_lead || cli.rotate_lead_key {
+        if same_key_path(&lead_key_file, &key_file) {
+            return Err(io::Error::other(
+                "--lead-key-file must not point to the same path as --key-file",
+            )
+            .into());
+        }
+        if !cli.unrestricted_fs {
+            ensure_path_outside_root(&root, &lead_key_file)?;
+        }
+    }
     let cli_read_roots = cli
         .read_roots
         .iter()
         .map(|raw| parse_read_root_arg(raw))
         .collect::<Result<Vec<_>, _>>()
         .map_err(io::Error::other)?;
-    let mut protected_paths = vec![allowlist.clone(), key_file.clone()];
-    for base in [&allowlist, &key_file] {
+    let mut protected_paths = vec![allowlist.clone(), key_file.clone(), lead_key_file.clone()];
+    for base in [&allowlist, &key_file, &lead_key_file] {
         if let Some(parent) = base.parent() {
             protected_paths.push(parent.join("current-mcp-url.txt"));
+            protected_paths.push(parent.join("current-lead-mcp-url.txt"));
             protected_paths.push(parent.join(".runtime"));
         }
     }
@@ -103,7 +171,31 @@ async fn run(cli: Cli) -> AppResult<()> {
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, cli.port)).await?;
     let address = listener.local_addr()?;
     let key = load_key(&key_file, cli.rotate_key)?;
-    let tools = tools.with_redaction(cli.no_redact, Some(key.as_str()))?;
+    let mut redaction_keys = vec![key.as_str().to_owned()];
+    let lead_key = if cli.enable_web_lead {
+        let lead = load_key(&lead_key_file, cli.rotate_lead_key)?;
+        if lead.matches(key.as_str()) {
+            return Err(
+                io::Error::other("lead.key must not have the same value as secret.key").into(),
+            );
+        }
+        redaction_keys.push(lead.as_str().to_owned());
+        Some(lead)
+    } else if cli.rotate_lead_key {
+        let rotated = load_key(&lead_key_file, true)?;
+        if rotated.matches(key.as_str()) {
+            return Err(io::Error::other(
+                "rotated lead.key must not have the same value as secret.key",
+            )
+            .into());
+        }
+        redaction_keys.push(rotated.as_str().to_owned());
+        None
+    } else {
+        None
+    };
+    let redaction_refs: Vec<&str> = redaction_keys.iter().map(String::as_str).collect();
+    let tools = tools.with_redaction_secrets(cli.no_redact, &redaction_refs)?;
     let runtime = if enable_delegate {
         let parent = allowlist.parent().expect("absolute allowlist path");
         Some(Arc::new(gemlatch::runtime_state::RuntimeState::open(
@@ -135,15 +227,18 @@ async fn run(cli: Cli) -> AppResult<()> {
         switch_lock: tokio::sync::Mutex::new(()),
         allowlist_path: allowlist,
         key_file_path: key_file,
+        lead_key_file_path: lead_key_file,
         allow_shell_exec,
         enable_delegate,
+        enable_web_lead: cli.enable_web_lead,
+        max_global_workers: cli.max_global_workers,
         allow_read_image,
         unrestricted_fs,
         protected_paths,
         cli_read_roots,
         allow_broad_read_root: cli.allow_broad_read_root,
         no_redact: cli.no_redact,
-        redaction_key: Some(key.as_str().to_owned()),
+        redaction_keys,
         runtime,
     });
     let server =
@@ -151,7 +246,14 @@ async fn run(cli: Cli) -> AppResult<()> {
             .with_local_port(address.port());
     manager.resume_managed_workspace().await?;
     manager.monitor_managed_tasks(guard.clone(), shutdown.clone());
-    let router = app(server, manager, key, address.port(), shutdown.clone());
+    let router = app(
+        server,
+        manager,
+        key,
+        lead_key,
+        address.port(),
+        shutdown.clone(),
+    );
     if unrestricted_fs {
         eprintln!(
             "WARNING: gemlatch --unrestricted-fs is ENABLED (absolute/cross-directory filesystem access; allowlist.toml and secret.key remain protected)"
@@ -286,6 +388,7 @@ async fn main() {
                 max_acceptance_retries: args.max_acceptance_retries,
                 template: args.template,
                 context_files: args.context_files,
+                auto_context: false,
                 attachments: args.attachments,
                 attach_any: args.attach_any,
                 review_feedback: args.review_feedback,
@@ -395,6 +498,7 @@ async fn main() {
                 ui_mode: args.ui_mode,
                 web_model: args.web_model,
                 output: args.output,
+                skill_output: args.skill_output,
                 dry_run: args.dry_run,
                 force: args.force,
             });

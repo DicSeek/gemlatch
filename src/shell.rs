@@ -120,6 +120,10 @@ pub(crate) async fn execute_configured(
     let cwd = resolve_cwd_with_sandbox(sandbox, subpath)?;
     let mut invocation = build_command(command, shell)?;
     invocation.current_dir(strip_verbatim_prefix(cwd));
+    invocation.env_remove("RUSTC_WRAPPER");
+    if let Some(wrapper) = crate::exec::validated_rustc_wrapper() {
+        invocation.env("RUSTC_WRAPPER", wrapper);
+    }
     if let Some(path) = cargo_target_dir {
         invocation.env("CARGO_TARGET_DIR", strip_verbatim_prefix(path));
     }

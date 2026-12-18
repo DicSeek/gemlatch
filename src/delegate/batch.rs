@@ -15,8 +15,9 @@ use crate::guard::truncate_utf8;
 use crate::local_http::{LocalHttpError, get_json, post_json};
 use crate::metrics::{BatchMetrics, TaskMetrics};
 use crate::runtime_state::{
-    BATCH_CHECKPOINT_SCHEMA_VERSION, BatchCheckpoint, BatchCheckpointItem, ManagedTaskRequest,
-    WorkspaceLock, new_managed_id, process_identity, unix_now, validate_batch_id,
+    BATCH_CHECKPOINT_SCHEMA_VERSION, BatchCheckpoint, BatchCheckpointItem, BatchOrigin,
+    ManagedTaskRequest, WorkspaceLock, new_managed_id, process_identity, unix_now,
+    validate_batch_id,
 };
 use crate::sandbox::{SandboxPath, strip_verbatim_prefix};
 use crate::task_bus::{McpHeartbeat, TaskTemplate};
@@ -46,6 +47,8 @@ struct BatchHealthResponse {
     delegate: Option<bool>,
     #[serde(default)]
     root: Option<String>,
+    #[serde(default)]
+    fs_mode: Option<String>,
     #[serde(default)]
     legacy_lease_active: Option<bool>,
 }
@@ -98,6 +101,94 @@ fn default_one() -> usize {
     1
 }
 
+fn order_ready_candidates(
+    candidates: &mut [usize],
+    estimates: &[Option<u64>],
+    dependents: &[Vec<usize>],
+) {
+    if !estimates.iter().any(Option::is_some) {
+        candidates.sort_unstable();
+        return;
+    }
+    fn critical_path_ms(
+        index: usize,
+        estimates: &[Option<u64>],
+        dependents: &[Vec<usize>],
+        memo: &mut [Option<u64>],
+    ) -> u64 {
+        if let Some(value) = memo[index] {
+            return value;
+        }
+        let downstream = dependents[index]
+            .iter()
+            .map(|child| critical_path_ms(*child, estimates, dependents, memo))
+            .max()
+            .unwrap_or(0);
+        let value = estimates[index].unwrap_or(0).saturating_add(downstream);
+        memo[index] = Some(value);
+        value
+    }
+    let mut memo = vec![None; estimates.len()];
+    let mut priorities = candidates
+        .iter()
+        .map(|index| {
+            (
+                *index,
+                critical_path_ms(*index, estimates, dependents, &mut memo),
+                dependents.get(*index).map_or(0, Vec::len),
+            )
+        })
+        .collect::<Vec<_>>();
+    priorities.sort_by(|left, right| {
+        right
+            .1
+            .cmp(&left.1)
+            .then_with(|| right.2.cmp(&left.2))
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    for (slot, (index, _, _)) in candidates.iter_mut().zip(priorities) {
+        *slot = index;
+    }
+}
+
+#[cfg(test)]
+mod ready_queue_tests {
+    use super::order_ready_candidates;
+
+    #[test]
+    fn explicit_longer_estimates_start_first_with_manifest_order_ties() {
+        let estimates = [None, Some(20), Some(80), Some(80), Some(0)];
+        let dependents = vec![Vec::new(); estimates.len()];
+        let mut candidates = vec![0, 1, 2, 3, 4];
+
+        order_ready_candidates(&mut candidates, &estimates, &dependents);
+
+        assert_eq!(candidates, [2, 3, 1, 0, 4]);
+    }
+
+    #[test]
+    fn critical_path_and_downstream_fanout_break_equal_duration_ties() {
+        let estimates = [Some(10), Some(10), Some(80), None];
+        let dependents = vec![vec![2], vec![3], Vec::new(), Vec::new()];
+        let mut candidates = vec![0, 1, 2, 3];
+
+        order_ready_candidates(&mut candidates, &estimates, &dependents);
+
+        assert_eq!(candidates[0], 0);
+        assert_eq!(candidates[1], 2);
+        assert_eq!(candidates[2], 1);
+    }
+
+    #[test]
+    fn no_duration_samples_preserve_manifest_order_even_with_fanout() {
+        let estimates = [None, None, None];
+        let dependents = vec![vec![1, 2], Vec::new(), Vec::new()];
+        let mut candidates = vec![0, 1, 2];
+        order_ready_candidates(&mut candidates, &estimates, &dependents);
+        assert_eq!(candidates, [0, 1, 2]);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskAccess {
@@ -123,6 +214,7 @@ impl StringOrVec {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct BatchDefaults {
+    #[serde(default, alias = "workspace_root")]
     pub workspace: Option<PathBuf>,
     pub ui_mode: Option<String>,
     pub task_reasoning: Option<TaskReasoning>,
@@ -148,6 +240,8 @@ pub struct BatchDefaults {
     pub share_cargo_target: Option<bool>,
     #[serde(default)]
     pub context_files: Vec<String>,
+    #[serde(default)]
+    pub auto_context: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -157,6 +251,7 @@ pub struct BatchTaskItem {
     pub task_file: Option<PathBuf>,
     pub template: Option<TaskTemplate>,
     pub mode: Option<String>,
+    #[serde(default, alias = "workspace_root")]
     pub workspace: Option<PathBuf>,
     #[serde(default, alias = "constraints")]
     pub constraint: Vec<String>,
@@ -198,6 +293,10 @@ pub struct BatchTaskItem {
     pub exclusive_group: Option<String>,
     #[serde(default)]
     pub context_files: Option<Vec<String>>,
+    #[serde(default)]
+    pub auto_context: Option<bool>,
+    #[serde(default)]
+    pub estimated_duration_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -208,6 +307,8 @@ pub struct BatchManifest {
     pub max_parallel: Option<usize>,
     #[serde(default)]
     pub base_ref: Option<String>,
+    #[serde(default)]
+    pub workspace_root: Option<PathBuf>,
     #[serde(default)]
     pub defaults: BatchDefaults,
     pub tasks: Vec<BatchTaskItem>,
@@ -265,6 +366,8 @@ pub fn prepare_batch_submission(
     base_ref: Option<&str>,
     stop_on_error: bool,
     workspace_root: &Path,
+    workspace_root_override: Option<&Path>,
+    allow_cross_workspace: bool,
 ) -> Result<PreparedBatchSubmission, String> {
     if manifest.defaults.attach_any == Some(true) {
         return Err(
@@ -304,8 +407,41 @@ pub fn prepare_batch_submission(
         }
         task.acceptance = acceptance;
     }
-    let root = fs::canonicalize(workspace_root)
+    let default_root = fs::canonicalize(workspace_root)
         .map_err(|error| format!("cannot resolve batch workspace: {error}"))?;
+    let resolve_root = |raw: &Path, label: &str| -> Result<PathBuf, String> {
+        let candidate = if raw.is_absolute() {
+            raw.to_path_buf()
+        } else {
+            default_root.join(raw)
+        };
+        let canonical = fs::canonicalize(&candidate).map_err(|error| {
+            format!(
+                "{label}: cannot resolve workspace {}: {error}",
+                candidate.display()
+            )
+        })?;
+        if !canonical.is_dir() {
+            return Err(format!(
+                "{label}: workspace is not a directory: {}",
+                canonical.display()
+            ));
+        }
+        if !allow_cross_workspace && canonical != default_root {
+            return Err(format!(
+                "{label}: batch_submit workspace must match the gateway workspace"
+            ));
+        }
+        Ok(canonical)
+    };
+    let top_level_root = if let Some(raw) = workspace_root_override
+        .or(manifest.workspace_root.as_deref())
+        .or(manifest.defaults.workspace.as_deref())
+    {
+        resolve_root(raw, "batch")?
+    } else {
+        default_root.clone()
+    };
     let mut plan = validate_and_plan_manifest(
         manifest,
         max_parallel,
@@ -313,44 +449,39 @@ pub fn prepare_batch_submission(
         false,
         false,
         stop_on_error,
-        &root,
+        &top_level_root,
         0,
     )?;
-    for task in &plan.tasks {
-        if let Some(workspace) = task
+    let mut item_roots = Vec::with_capacity(plan.tasks.len());
+    for idx in 0..plan.tasks.len() {
+        let label = format!("task '{}'", plan.tasks[idx].id);
+        let raw = plan.tasks[idx]
             .item
             .workspace
             .as_deref()
             .or(plan.defaults.workspace.as_deref())
-        {
-            let candidate = if workspace.is_absolute() {
-                workspace.to_path_buf()
-            } else {
-                root.join(workspace)
-            };
-            let candidate = fs::canonicalize(&candidate).map_err(|error| {
-                format!(
-                    "task '{}': cannot resolve workspace {}: {error}",
-                    task.id,
-                    candidate.display()
-                )
-            })?;
-            if candidate != root {
-                return Err(format!(
-                    "task '{}': batch_submit workspace must match the gateway workspace",
-                    task.id
-                ));
-            }
+            .or(workspace_root_override)
+            .or(plan.workspace_root.as_deref());
+        let resolved = if let Some(raw) = raw {
+            resolve_root(raw, &label)?
+        } else {
+            default_root.clone()
+        };
+        plan.tasks[idx].item.workspace = Some(resolved.clone());
+        if let Some(inlined) = plan.inlined_manifest.tasks.get_mut(idx) {
+            inlined.workspace = Some(resolved.clone());
         }
+        item_roots.push(resolved);
     }
-    validate_batch_context_files(&mut plan, &root, Some(&root))?;
+    plan.inlined_manifest.workspace_root = Some(top_level_root.clone());
+    validate_batch_context_files(&mut plan, &top_level_root, Some(&top_level_root))?;
     let now = Utc::now().to_rfc3339();
     let checkpoint = BatchCheckpoint {
         schema_version: BATCH_CHECKPOINT_SCHEMA_VERSION,
         batch_id: plan.batch_id.clone(),
         status: "queued".into(),
         max_parallel: plan.max_parallel,
-        workspace_root: Some(root),
+        workspace_root: Some(top_level_root),
         manifest_json: Some(
             serde_json::to_value(&plan.inlined_manifest)
                 .map_err(|error| format!("cannot encode batch manifest: {error}"))?,
@@ -360,11 +491,13 @@ pub fn prepare_batch_submission(
         items: plan
             .tasks
             .iter()
-            .map(|task| BatchCheckpointItem {
+            .enumerate()
+            .map(|(idx, task)| BatchCheckpointItem {
                 id: task.id.clone(),
                 index: task.index,
                 status: "queued".into(),
                 send_phase: "not_sent".into(),
+                workspace_root: item_roots.get(idx).cloned(),
                 updated_at: now.clone(),
                 ..Default::default()
             })
@@ -456,6 +589,8 @@ pub struct BatchDelegateReport {
     pub checkpoint_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_readiness: Option<crate::delegate::merge::MergeReadiness>,
     pub items: Vec<BatchItemCompact>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_sec: Option<u64>,
@@ -529,6 +664,25 @@ pub fn serialize_bounded_batch_json(report: &BatchDelegateReport, max_bytes: usi
         && compact.len() <= max_bytes
     {
         return compact;
+    }
+    // Drop optional merge preflight detail before any lossy item trimming.
+    if trimmed.merge_readiness.take().is_some()
+        && let Ok(compact) = serde_json::to_string(&trimmed)
+        && compact.len() <= max_bytes
+    {
+        return compact;
+    }
+    // Detailed timings remain in the saved report. Keep item IDs, evidence
+    // links and aggregate counters in stdout ahead of per-item telemetry.
+    if trimmed.items.iter().any(|item| !item.metrics.is_zero()) {
+        for item in &mut trimmed.items {
+            item.metrics = TaskMetrics::default();
+        }
+        if let Ok(compact) = serde_json::to_string(&trimmed)
+            && compact.len() <= max_bytes
+        {
+            return compact;
+        }
     }
     // Step 2a: shrink summaries on ordinary completed items first.
     for cap in [128usize, 48, 0] {
@@ -638,6 +792,40 @@ pub fn serialize_bounded_batch_json(report: &BatchDelegateReport, max_bytes: usi
         "{}".into()
     } else {
         String::new()
+    }
+}
+
+#[cfg(test)]
+mod bounded_batch_metrics_tests {
+    use super::*;
+
+    #[test]
+    fn stdout_retains_item_ids_evidence_links_and_totals_under_metrics_pressure() {
+        let report: BatchDelegateReport = serde_json::from_value(serde_json::json!({
+            "batch_id": "batch_fixture", "status": "paused", "exit_code": 4,
+            "exit_reason": "needs_human", "total": 2, "succeeded": 1, "failed": 1,
+            "skipped": 0, "duration_ms": 100, "report_path": "reports/batch.json",
+            "metrics": {"mcp_tool_calls": 3},
+            "items": [
+                {"id": "done", "index": 0, "status": "completed", "exit_code": 0,
+                 "exit_reason": "completed", "duration_ms": 40, "report_path": "reports/done.json",
+                 "metrics": {"mcp_tool_calls": 2, "post_send_observation_ms": 20}},
+                {"id": "paused", "index": 1, "status": "needs_human", "exit_code": 4,
+                 "exit_reason": "needs_human", "duration_ms": 60, "report_path": "reports/paused.json",
+                 "metrics": {"mcp_tool_calls": 1, "post_send_observation_ms": 30}}
+            ]
+        }))
+        .unwrap();
+        let mut identity_first = report.clone();
+        for item in &mut identity_first.items {
+            item.metrics = TaskMetrics::default();
+        }
+        let limit = serde_json::to_string(&identity_first).unwrap().len();
+        let compact = serialize_bounded_batch_json(&report, limit);
+        assert!(compact.len() <= limit);
+        let output: serde_json::Value = serde_json::from_str(&compact).unwrap();
+        assert_eq!(output, serde_json::to_value(identity_first).unwrap());
+        assert_eq!(report.items[0].metrics.mcp_tool_calls, 2);
     }
 }
 
@@ -863,6 +1051,7 @@ pub(super) struct BatchPlan {
     pub(super) needs_base_head: bool,
     pub(super) has_dag_or_isolation: bool,
     pub(super) stop_on_error: bool,
+    pub(super) workspace_root: Option<PathBuf>,
     pub(super) defaults: BatchDefaults,
     pub(super) tasks: Vec<PlannedBatchTask>,
     pub(super) inlined_manifest: BatchManifest,
@@ -1070,6 +1259,11 @@ pub(super) fn validate_and_plan_manifest(
             }
         }
         item.context_files = Some(context_files);
+        let auto_context = item
+            .auto_context
+            .or(manifest.defaults.auto_context)
+            .unwrap_or(false);
+        item.auto_context = Some(auto_context);
 
         let mut inlined_item = item.clone();
         inlined_item.id = Some(label.clone());
@@ -1148,25 +1342,6 @@ pub(super) fn validate_and_plan_manifest(
 
     // Concurrent-mode cross-task checks.
     if max_parallel > 1 {
-        let mut common_workspace: Option<Option<&Path>> = None;
-        for task in &planned {
-            let eff_ws = task
-                .item
-                .workspace
-                .as_deref()
-                .or(manifest.defaults.workspace.as_deref());
-            match common_workspace {
-                None => common_workspace = Some(eff_ws),
-                Some(prev) if prev != eff_ws => {
-                    return Err(format!(
-                        "task '{}' overrides workspace in a concurrent batch; all concurrent tasks must share one workspace",
-                        task.id
-                    ));
-                }
-                _ => {}
-            }
-        }
-
         // Reachability matrix: reachable[u][v] == true iff v transitively depends on u.
         let mut reachable = vec![vec![false; n]; n];
         for start in 0..n {
@@ -1248,6 +1423,7 @@ pub(super) fn validate_and_plan_manifest(
         stop_on_error: Some(stop_on_error),
         max_parallel: Some(max_parallel),
         base_ref: Some(base_ref.clone()),
+        workspace_root: manifest.workspace_root.clone(),
         defaults: manifest.defaults.clone(),
         tasks: inlined_tasks,
     };
@@ -1260,6 +1436,7 @@ pub(super) fn validate_and_plan_manifest(
         needs_base_head,
         has_dag_or_isolation,
         stop_on_error,
+        workspace_root: manifest.workspace_root,
         defaults: manifest.defaults,
         tasks: planned,
         inlined_manifest,
@@ -1316,7 +1493,8 @@ fn validate_batch_context_files(
             .item
             .workspace
             .clone()
-            .or_else(|| plan.defaults.workspace.clone());
+            .or_else(|| plan.defaults.workspace.clone())
+            .or_else(|| plan.workspace_root.clone());
         let context_files = plan.tasks[index]
             .item
             .context_files
@@ -1359,7 +1537,10 @@ fn validate_batch_context_files(
             .map_err(|error| format!("task '{task_id}': invalid context workspace: {error}"))?;
         let mut normalized = Vec::with_capacity(context_files.len());
         for context in &context_files {
-            let resolved = sandbox.resolve_existing_readable(context).map_err(|error| {
+            let anchor = crate::context_files::parse_context_anchor(context).map_err(|error| {
+                format!("task '{task_id}': invalid context_files entry '{context}': {error}")
+            })?;
+            let resolved = sandbox.resolve_existing_readable(&anchor.path).map_err(|error| {
                 format!(
                     "task '{}': context_files entry '{context}' is outside or unavailable from workspace {}: {error}",
                     task_id,
@@ -1391,7 +1572,7 @@ fn validate_batch_context_files(
                 })?
                 .to_string_lossy()
                 .replace('\\', "/");
-            normalized.push(relative);
+            normalized.push(anchor.normalized(&relative));
         }
         plan.tasks[index].item.context_files = Some(normalized.clone());
         if let Some(task) = plan.inlined_manifest.tasks.get_mut(index) {
@@ -1622,6 +1803,7 @@ fn build_item_delegate_options(
     environment_models: &[String],
     environment_ui_mode: Option<&str>,
     pinned_base_head: Option<&str>,
+    force_concurrent: bool,
     cancel_token: Option<CancellationToken>,
 ) -> (super::DelegateOptions, usize, String) {
     let explicit_models = task
@@ -1719,7 +1901,7 @@ fn build_item_delegate_options(
             )
         };
 
-    let allow_concurrent = plan.swarm;
+    let allow_concurrent = plan.swarm || force_concurrent;
     let launch_stagger_ms = if allow_concurrent {
         std::env::var("GEMLATCH_SWARM_STAGGER_MS")
             .ok()
@@ -1747,6 +1929,7 @@ fn build_item_delegate_options(
             .unwrap_or(3),
         template,
         context_files: task.item.context_files.clone().unwrap_or_default(),
+        auto_context: task.item.auto_context.unwrap_or(false),
         attachments,
         attach_any,
         review_feedback: None,
@@ -1783,7 +1966,8 @@ fn build_item_delegate_options(
             .item
             .workspace
             .clone()
-            .or_else(|| plan.defaults.workspace.clone()),
+            .or_else(|| plan.defaults.workspace.clone())
+            .or_else(|| plan.workspace_root.clone()),
         report_path: None,
         max_stdout_bytes: cli.max_stdout_bytes,
         cross_review,
@@ -1964,7 +2148,9 @@ async fn reconcile_resume_checkpoint(
 
 pub(super) fn report_from_envelope(env: &TaskEnvelope) -> DelegateReport {
     if let Some(report) = env.delegate_report.as_ref() {
-        return report.clone();
+        let mut report = report.clone();
+        copy_heartbeat_metrics(&mut report, &env.mcp_heartbeat);
+        return report;
     }
     let mut report = DelegateReport::from_task(&env.task);
     copy_heartbeat_metrics(&mut report, &env.mcp_heartbeat);
@@ -1975,6 +2161,8 @@ pub(super) fn copy_heartbeat_metrics(report: &mut DelegateReport, heartbeat: &Mc
     report.mcp_tool_calls = heartbeat.total_calls_for_task;
     report.metrics.mcp_tool_calls = heartbeat.total_calls_for_task;
     report.metrics.mcp_tool_time_ms = heartbeat.total_tool_duration_ms;
+    report.metrics.mcp_request_bytes = heartbeat.mcp_request_bytes;
+    report.metrics.mcp_response_bytes = heartbeat.mcp_response_bytes;
 }
 
 pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
@@ -1999,8 +2187,6 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
     }
 
     let is_resume = cli.resume.is_some();
-    // Hold this across checkpoint reads, dispatch and the final report, including on resume.
-    let _scheduler_lock;
     let acquire_scheduler = |id: &str| {
         WorkspaceLock::acquire_batch(cli.port, id).map_err(|e| {
             batch_error(
@@ -2012,16 +2198,17 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
             )
         })
     };
-    let (mut plan, manifest_dir, mut checkpoint, mut precompleted): (
+    let (mut plan, manifest_dir, mut checkpoint, mut precompleted, _scheduler_lock): (
         BatchPlan,
         PathBuf,
         BatchCheckpoint,
         HashMap<usize, BatchItemCompact>,
+        WorkspaceLock,
     ) = if let Some(resume_id) = cli.resume.as_deref() {
         if let Err(err) = validate_batch_id(resume_id) {
             return invalid(format!("invalid --resume batch_id '{resume_id}': {err}"));
         }
-        _scheduler_lock = match acquire_scheduler(resume_id) {
+        let scheduler_lock = match acquire_scheduler(resume_id) {
             Ok(lock) => lock,
             Err(code) => return code,
         };
@@ -2173,7 +2360,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
             .workspace_root
             .clone()
             .unwrap_or_else(|| PathBuf::from("."));
-        (plan, dir, cp, precompleted_map)
+        (plan, dir, cp, precompleted_map, scheduler_lock)
     } else {
         let batch_file = cli.batch_file.as_ref().expect("checked batch_file");
         let raw = match read_input(batch_file, BATCH_BYTES) {
@@ -2210,7 +2397,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
             Err(msg) => return invalid(msg),
         };
         let now = Utc::now().to_rfc3339();
-        _scheduler_lock = match acquire_scheduler(&plan.batch_id) {
+        let scheduler_lock = match acquire_scheduler(&plan.batch_id) {
             Ok(lock) => lock,
             Err(code) => return code,
         };
@@ -2245,7 +2432,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
             items: cp_items,
             ..Default::default()
         };
-        (plan, manifest_dir, cp, HashMap::new())
+        (plan, manifest_dir, cp, HashMap::new(), scheduler_lock)
     };
 
     // Gateway health preflight.
@@ -2280,15 +2467,22 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
             );
         }
     }
+    let unrestricted_fs =
+        health_res.as_ref().ok().and_then(|h| h.fs_mode.as_deref()) == Some("unrestricted");
     let health_root = health_res.ok().and_then(|h| h.root).map(PathBuf::from);
     if let Err(message) =
         validate_batch_context_files(&mut plan, &manifest_dir, health_root.as_deref())
     {
         return invalid(message);
     }
+    let health_canonical = health_root
+        .as_ref()
+        .and_then(|root| fs::canonicalize(root).ok())
+        .map(strip_verbatim_prefix);
     let mut report_workspace_root = checkpoint
         .workspace_root
         .clone()
+        .or_else(|| plan.workspace_root.clone())
         .or_else(|| {
             plan.tasks
                 .first()
@@ -2297,22 +2491,20 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
         })
         .or_else(|| plan.defaults.workspace.clone())
         .or_else(|| health_root.clone());
-    if plan.swarm
-        && let Some(root) = &report_workspace_root
-    {
+    let all_read_only = !plan.tasks.is_empty()
+        && plan
+            .tasks
+            .iter()
+            .all(|task| task.effective_access == TaskAccess::ReadOnly);
+    if let Some(root) = &report_workspace_root {
         let original = match fs::canonicalize(root) {
             Ok(root) => strip_verbatim_prefix(root),
             Err(e) => return invalid(format!("cannot resolve batch workspace: {e}")),
         };
-        for task in &mut plan.tasks {
-            task.item.workspace = Some(original.clone());
-        }
-        if health_root
-            .as_ref()
-            .and_then(|root| fs::canonicalize(root).ok())
-            .map(strip_verbatim_prefix)
-            .as_ref()
-            != Some(&original)
+        if plan.swarm
+            && !unrestricted_fs
+            && !all_read_only
+            && health_canonical.as_ref() != Some(&original)
         {
             return batch_error(
                 &cli,
@@ -2324,27 +2516,109 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
         }
         report_workspace_root = Some(original);
     }
+    for (idx, task) in plan.tasks.iter_mut().enumerate() {
+        let item_raw = checkpoint
+            .items
+            .get(idx)
+            .and_then(|item| item.workspace_root.clone())
+            .or_else(|| task.item.workspace.clone())
+            .or_else(|| plan.defaults.workspace.clone())
+            .or_else(|| plan.workspace_root.clone())
+            .or_else(|| report_workspace_root.clone());
+        if let Some(raw) = item_raw {
+            let resolved = match fs::canonicalize(&raw) {
+                Ok(root) => strip_verbatim_prefix(root),
+                Err(e) => {
+                    return invalid(format!(
+                        "task '{}': cannot resolve workspace {}: {e}",
+                        task.id,
+                        raw.display()
+                    ));
+                }
+            };
+            if plan.swarm
+                && !unrestricted_fs
+                && task.effective_access != TaskAccess::ReadOnly
+                && health_canonical.as_ref() != Some(&resolved)
+            {
+                return batch_error(
+                    &cli,
+                    DelegateError::new(
+                        DelegateErrorKind::WorkspaceConflict,
+                        "gateway workspace differs from the batch workspace",
+                    ),
+                );
+            }
+            task.item.workspace = Some(resolved.clone());
+            if let Some(cp_item) = checkpoint.items.get_mut(idx) {
+                cp_item.workspace_root = Some(resolved);
+            }
+        }
+        let item_is_cross_workspace =
+            match (task.item.workspace.as_deref(), health_canonical.as_deref()) {
+                (Some(item_ws), Some(gw_ws)) => item_ws != gw_ws,
+                _ => false,
+            };
+        if (checkpoint.origin == BatchOrigin::WebLead || item_is_cross_workspace)
+            && task.effective_access == TaskAccess::Write
+        {
+            task.isolate_effective = true;
+            plan.needs_base_head = true;
+        }
+    }
     if checkpoint.workspace_root.is_none() {
         checkpoint.workspace_root = report_workspace_root.clone();
     }
 
-    // Resolve one pinned shared base_head before dispatching any worker when isolation is used.
-    let pinned_base_head: Option<String> = if let Some(ref existing) = checkpoint.base_head {
-        Some(existing.clone())
-    } else if plan.needs_base_head {
-        let git_root = report_workspace_root
-            .as_deref()
-            .unwrap_or_else(|| Path::new("."));
-        match resolve_pinned_base_head(git_root, &plan.base_ref).await {
-            Ok(sha) => {
-                checkpoint.base_head = Some(sha.clone());
-                Some(sha)
+    // Resolve pinned base_head per unique canonical repo root before dispatching any worker when isolation is used.
+    let mut pinned_heads_by_root: HashMap<PathBuf, Option<String>> = HashMap::new();
+    let mut pinned_base_head: Option<String> = checkpoint.base_head.clone();
+    if plan.needs_base_head {
+        for (idx, task) in plan.tasks.iter().enumerate() {
+            if !task.isolate_effective {
+                continue;
             }
-            Err(msg) => return invalid(msg),
+            if let Some(existing) = checkpoint
+                .items
+                .get(idx)
+                .and_then(|item| item.base_head.clone())
+            {
+                if pinned_base_head.is_none() {
+                    pinned_base_head = Some(existing);
+                }
+                continue;
+            }
+            let git_root = task
+                .item
+                .workspace
+                .clone()
+                .or_else(|| report_workspace_root.clone())
+                .unwrap_or_else(|| PathBuf::from("."));
+            let canonical_git_root = fs::canonicalize(&git_root)
+                .map(strip_verbatim_prefix)
+                .unwrap_or(git_root);
+            let sha = if let Some(cached) = pinned_heads_by_root.get(&canonical_git_root) {
+                cached.clone()
+            } else {
+                match resolve_pinned_base_head(&canonical_git_root, &plan.base_ref).await {
+                    Ok(sha) => {
+                        pinned_heads_by_root.insert(canonical_git_root, Some(sha.clone()));
+                        Some(sha)
+                    }
+                    Err(msg) => return invalid(msg),
+                }
+            };
+            if let Some(cp_item) = checkpoint.items.get_mut(idx) {
+                cp_item.base_head = sha.clone();
+            }
+            if pinned_base_head.is_none() {
+                pinned_base_head = sha;
+            }
         }
-    } else {
-        None
-    };
+        if checkpoint.base_head.is_none() {
+            checkpoint.base_head = pinned_base_head.clone();
+        }
+    }
 
     checkpoint.scheduler_pid = Some(std::process::id());
     checkpoint.scheduler_identity = process_identity(std::process::id());
@@ -2417,6 +2691,19 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
         let mut stop_launching_reason: Option<String> = None;
         let mut active_groups: HashSet<String> = HashSet::new();
         let mut join_set: LocalJoinSet<WorkerJoinOutput> = LocalJoinSet::new();
+        let estimates = plan
+            .tasks
+            .iter()
+            .map(|task| task.item.estimated_duration_ms)
+            .collect::<Vec<_>>();
+        let mut dependents = vec![Vec::new(); plan.tasks.len()];
+        for (index, task) in plan.tasks.iter().enumerate() {
+            for dependency in &task.dep_indices {
+                if let Some(children) = dependents.get_mut(*dependency) {
+                    children.push(index);
+                }
+            }
+        }
 
         loop {
             // Propagate dependency failures to pending tasks (fixed-point for chains).
@@ -2458,11 +2745,8 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                 && !cancelled_by_user
             {
                 let slots = plan.max_parallel - join_set.len();
-                let mut ready = Vec::with_capacity(slots);
+                let mut candidates = Vec::new();
                 for (idx, task) in plan.tasks.iter().enumerate() {
-                    if ready.len() == slots {
-                        break;
-                    }
                     if !matches!(states[idx], SlotState::Pending)
                         || task
                             .exclusive_group
@@ -2475,7 +2759,22 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                     {
                         continue;
                     }
-                    ready.push(idx);
+                    candidates.push(idx);
+                }
+                order_ready_candidates(&mut candidates, &estimates, &dependents);
+                let mut ready = Vec::with_capacity(slots);
+                for idx in candidates {
+                    if ready.len() == slots {
+                        break;
+                    }
+                    let task = &plan.tasks[idx];
+                    if task
+                        .exclusive_group
+                        .as_ref()
+                        .is_some_and(|g| active_groups.contains(g))
+                    {
+                        continue;
+                    }
                     states[idx] = SlotState::Running;
                     if let Some(ref group) = task.exclusive_group {
                         active_groups.insert(group.clone());
@@ -2485,6 +2784,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                         cp_item.send_phase = "not_sent".into();
                         cp_item.updated_at = Utc::now().to_rfc3339();
                     }
+                    ready.push(idx);
                 }
                 // Reserve the entire wave atomically before polling any new worker.
                 // Workers still checkpoint their individual send transitions.
@@ -2507,6 +2807,18 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                 }
                 for idx in ready {
                     let task = &plan.tasks[idx];
+                    let item_pinned_base_head = checkpoint
+                        .items
+                        .get(idx)
+                        .and_then(|item| item.base_head.as_deref())
+                        .or(pinned_base_head.as_deref());
+                    let item_is_cross_workspace =
+                        match (task.item.workspace.as_deref(), health_canonical.as_deref()) {
+                            (Some(item_ws), Some(gw_ws)) => item_ws != gw_ws,
+                            _ => false,
+                        };
+                    let force_concurrent =
+                        checkpoint.origin == BatchOrigin::WebLead || item_is_cross_workspace;
                     let (mut item_opts, prompt_truncated_bytes, model_source) =
                         build_item_delegate_options(
                             task,
@@ -2517,7 +2829,8 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                             &default_review_models,
                             &environment_models,
                             environment_ui_mode.as_deref(),
-                            pinned_base_head.as_deref(),
+                            item_pinned_base_head,
+                            force_concurrent,
                             Some(cancel_token.child_token()),
                         );
                     item_opts.dispatch_paused = Some(dispatch_paused.clone());
@@ -2738,6 +3051,14 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
         .iter()
         .filter_map(|item| item.retry_after_sec)
         .max();
+    let merge_readiness = crate::delegate::merge::from_checkpoint_items(
+        report_workspace_root
+            .as_deref()
+            .or(checkpoint.workspace_root.as_deref()),
+        &checkpoint.items,
+    );
+    let merge_preflight_ms = merge_readiness.merge_preflight_ms;
+    checkpoint.merge_readiness = Some(merge_readiness.clone());
     checkpoint.status = batch_status.clone();
     checkpoint.paused_reason = paused_reason.clone();
     checkpoint.retry_after_sec = retry_after_sec;
@@ -2767,6 +3088,8 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
     }
     let elapsed_ms = started.elapsed().as_millis() as u64;
     metrics.wall_total_ms = elapsed_ms;
+    metrics.merge_preflight_ms = merge_preflight_ms;
+    let merge_readiness_for_output = merge_readiness.clone();
     let mut report = BatchDelegateReport {
         batch_id: plan.batch_id,
         status: batch_status,
@@ -2782,6 +3105,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
         paused_reason,
         checkpoint_path,
         report_path: None,
+        merge_readiness: Some(merge_readiness_for_output),
         retry_after_sec,
         items: items_out,
         report_error: None,

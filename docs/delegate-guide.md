@@ -39,7 +39,7 @@ google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.gemlatch-chro
 gemlatch --root D:\path\to\your\project --allowlist .\allowlist.toml --key-file .\secret.key --enable-delegate
 ```
 
-默认不加 `--enable-delegate` 时仍保持 **8 工具（安全模式）/ 9 工具（`--enable-shell-exec`）**；开启后增加 worker 工具 `get_pending_task`、`report_task_done`，以及仅本机宿主可见的 `batch_submit`、`batch_status`、`batch_wait`、`batch_cancel`（共 14 工具；shell 与 `read_image` 分别额外增加）。也可在 `allowlist.toml` 中设置 `enable_delegate = true`。JSON 对象结果会同时保留原有文本块并设置 MCP `structuredContent`，方便宿主直接读取状态、失败原因与产物字段。
+默认不加 `--enable-delegate` 时仍保持 **9 工具（安全模式）/ 10 工具（`--enable-shell-exec`）**；开启后增加 worker 工具 `get_pending_task`、`report_task_done`，以及仅本机宿主/Web Lead 可见的 `batch_submit`、`batch_status`、`batch_concurrency_advice`、`batch_wait`、`batch_cancel`、`batch_list`、`workspace_switch`（LocalHost 共 18 工具，Worker 11 工具，Web Lead 16 工具；shell 与 `read_image` 分别额外增加 1 个，LocalHost 最高 20 个）。也可在 `allowlist.toml` 中设置 `enable_delegate = true`。JSON 对象结果会同时保留原有文本块并设置 MCP `structuredContent`，方便宿主直接读取状态、失败原因与产物字段。
 
 > **重要提示**：
 > - **首次切换委派模式时刷新 MCP App**：Gemini Web Developer Mode 会缓存旧工具列表，请刷新并重新保存一次 Custom App。Gemini Web 来源只看到 worker 工具，4 个批次编排工具会在列表与调用两层同时拒绝。
@@ -55,18 +55,27 @@ gemlatch install-rule --agent antigravity --mention <YourAppName>
 
 | 参数 | 说明 |
 |---|---|
-| `--agent antigravity\|claude\|cursor` | 目标宿主 Agent（必填） |
+| `--agent antigravity\|claude\|cursor\|codex` | 目标宿主 Agent（必填） |
 | `--mention <name>` | Gemini Web 中绑定的 Custom MCP App 名称（默认 `gemlatch`） |
 | `--lang zh\|en` | 规则语言（默认 `zh`） |
-| `--scope global\|project` | 写入全局配置或当前项目配置（Antigravity / Claude 默认 `global`，Cursor 默认 `project` 且不支持 `global`，除非显式指定 `--output`） |
+| `--scope global\|project` | 写入全局配置或当前项目配置（Antigravity / Claude / Codex 默认 `global`，Cursor 默认 `project` 且不支持 `global`，除非显式指定 `--output`） |
+| `--mode hybrid\|always_on\|skill` | 默认 `hybrid`：精简常驻规则 + 按需完整 `SKILL.md`；`always_on` 为旧版完整常驻规则；`skill` 仅安装按需 Skill |
+| `--project-dir <path>` | `--scope project` 时使用的项目目录（默认当前目录） |
+| `--dispatch-script <path>` | 可选，派发脚本路径（默认在可执行文件旁或源码树中自动查找） |
+| `--output <path>` | 可选，覆盖规则/Skill 输出路径；Hybrid 同时覆盖规则路径时须提供 `--skill-output` |
+| `--skill-output <path>` | 可选，覆盖按需 `SKILL.md` 的输出路径 |
 | `--ui-mode <mode>` | 可选，预设默认 `-UiMode` / `--ui-mode` 门禁（如 `task`） |
 | `--web-model <models>` | 可选，预设默认 `-WebModel` / `--web-model` 门禁（如 `"Pro,Thinking"`） |
+| `--force` | 覆盖已有 Antigravity/Cursor 规则文件 |
 | `--dry-run` | 仅预览写入路径与内容，不实际落盘 |
 
 各 Agent 默认写入路径：
 - **Antigravity**：`~/.gemini/config/rules/gemlatch-delegation.md`（保留 `trigger: always_on` frontmatter）。
 - **Claude Code**：global 为 `~/.claude/CLAUDE.md`，project 为当前目录 `CLAUDE.md`（使用幂等标记块更新，不破坏已有内容）。
 - **Cursor**：当前项目 `.cursor/rules/gemlatch-delegation.mdc`（Cursor `.mdc` frontmatter 格式）。
+- **Codex**：global 为 `~/.codex/AGENTS.md`，project 为项目根 `AGENTS.md`（使用幂等标记块更新）。Codex 安装还会把 `[mcp_servers.gemlatch]` 合并进 `~/.codex/config.toml` 或项目 `.codex/config.toml`，使用 `url = "http://127.0.0.1:3006/mcp"` 与 `bearer_token_env_var = "GEMLATCH_MCP_KEY"`，并筛选常用工具；已有其他配置表保持不变。
+
+Hybrid/Skill 的按需文件默认写入宿主对应 skills 目录下的 `gemlatch-delegation/SKILL.md`（例如 Claude 为 `~/.claude/skills/`，Antigravity 为 `~/.gemini/config/skills/`，Codex/Cursor 为 `~/.agents/skills/`）。旧版完整规则可用 `--mode always_on` 安装。
 
 ## 2. 诊断与常用命令
 
@@ -122,7 +131,7 @@ gemlatch delegate --task-file .gemlatch/task.md --task-reasoning deep --new-chat
 当 Chrome 136+ 未以独立 `--user-data-dir` 开启 CDP `9222` 端口时，运行 `gemlatch doctor` 会定位到 `cdp_connection` 失败并给出可直接复制的启动 `Hint`：
 
 ```text
-[PASS] gateway: reachable on 127.0.0.1:3006 (version=0.6.6, tools=10, fs_mode=sandbox, root=D:\path\to\your\project)
+[PASS] gateway: reachable on 127.0.0.1:3006 (version=0.6.6, tools=11, fs_mode=sandbox, root=D:\path\to\your\project)
 [PASS] tunnel: active (ngrok, https://your-domain.ngrok-free.app)
 [PASS] delegate_mode: enable_delegate=true (get_pending_task & report_task_done active)
 [FAIL] cdp_connection: cannot connect to 127.0.0.1:9222: connection refused
@@ -137,7 +146,7 @@ Summary: 1 check(s) failed; resolve the Hint(s) above and re-run `gemlatch docto
 全部就绪时，`gemlatch doctor` 会输出完整 `[PASS]` 状态以及当前观测到的 `ui_mode`、`web_model`，并附带 `tunnel`（本地隧道轻量检测，未检测到时输出 `[WARN]` 而不阻塞退出码）与 `gemini_language`（检测页面 `lang` 属性，非 `en*` 时输出 `[WARN]` 提示切至 English (US)）两项检查：
 
 ```text
-[PASS] gateway: reachable on 127.0.0.1:3006 (version=0.6.6, tools=10, fs_mode=sandbox, root=D:\path\to\your\project)
+[PASS] gateway: reachable on 127.0.0.1:3006 (version=0.6.6, tools=11, fs_mode=sandbox, root=D:\path\to\your\project)
 [PASS] tunnel: active (ngrok, https://your-domain.ngrok-free.app)
 [PASS] delegate_mode: enable_delegate=true (get_pending_task & report_task_done active)
 [PASS] cdp_connection: connected to 127.0.0.1:9222 (2 page tab(s))
@@ -148,7 +157,7 @@ Summary: 1 check(s) failed; resolve the Hint(s) above and re-run `gemlatch docto
 Summary: all active checks passed (port=3006, cdp_port=9222, skip_cdp=false).
 ```
 
-上述示例启用 delegate、关闭 shell_exec/read_image，因此提供 10 个工具；实际数量随配置变化。
+上述示例启用 delegate、关闭 shell_exec/read_image，因此提供 11 个工具；实际数量随配置变化。
 
 ### 2.1 `--ui-mode` 与 `--web-model` 硬性门禁（Fail-Closed）
 
@@ -229,11 +238,11 @@ gemlatch delegate --task-file .gemlatch/task.md --mention gemlatch --ui-mode tas
 - **终端与文件报告**　`--max-stdout-bytes` 默认 `3072`，按 UTF-8 字节计算并包含末尾换行，最低 `40`，`--detach` 最低 `112`。小预算会省略部分字段。通过 `report_path` 读取持久化报告。普通单任务用 `--report-path` 指定主报告路径。托管任务用它指定额外副本，`report_copy_error` 记录复制失败原因。
 - **第二会话交叉审查（`--cross-review` / `--review-model` / `--review-timeout-sec` / `--fail-on-review-blocker`）**：任务完成后另开独立只读会话审查 `git diff`，不污染主任务会话；若发现 `BLOCKER` 或 `CHANGES_REQUESTED` 且开启 `--fail-on-review-blocker`，返回退出码 `14`。
 - **批量队列与 Swarm Mode（并发编排）**：`gemlatch delegate-batch --batch-file ... --max-parallel <1..=8>`（默认 `1`）先校验整份清单，再按依赖与并发上限派单；也可用单任务 `gemlatch delegate --concurrent` 并行起多个独立后台委派，实现任意一个任务完成即唤醒主 Agent 推进下一步（并发写任务须配合 `--isolate`，且不可与 `--force`、`--continue` 或 `--tab-url` 同用）。每条提示最多 `1 MiB`，清单与引用的任务文件合计最多 `16 MiB`。超过存储预算的提示会在 `prompt_truncated_bytes` 中记录省略的字节数。支持 `--resume <batch-id>`、`--base-ref <ref>`、`--export-patch-only`、`--share-cargo-target` 与 `--stop-on-error`。可用 `gemlatch task batch-status [<batch-id>]` 查看断点进度，用 `gemlatch task batch-cancel <batch-id> [--abort-inflight]` 取消批次。遇到模型限流（`15`）、登录拦截、CAPTCHA 或 Allow/Deny 确认卡片（`4`）时，新任务派发会立即暂停以等待人工处理。批报告写入指定路径失败时会尝试默认目录，`report_error` 保留原因，`report_path` 指向成功保存的文件。
-- **批次上下文与分阶段指标**：`defaults.context_files` 为整批提供路径列表，单项 `context_files` 可覆盖（显式空数组可禁用默认值）。路径按任务实际工作区做遍历、规范路径和符号链接越界检查，再复用单任务的脱敏预览与字节预算。报告和 checkpoint 记录 `queue_wait_ms`、`cdp_dispatch_wait_ms`、`generation_ms`、`mcp_tool_calls`、`mcp_tool_time_ms`、`acceptance_ms`、`total_ms`；批报告另含汇总与墙钟时间。
-- **宿主 MCP 编排**：本机宿主可用 `batch_submit` 持久化清单并启动后台调度器，然后用 `batch_wait` 以 `next_token` 长轮询状态变化，一次读取摘要、逐项状态和预算内的已完成结果；`batch_status` 用于即时读取，`batch_cancel` 复用持久取消路径。该入口固定在 loopback，不支持由 Gemini Web 来源发现或调用；为保持 safe-by-default，走 MCP 提交的验收命令只允许 `preset:<name>`，任意 shell 验收仍须由操作者通过 CLI 清单配置。
+- **批次上下文与分阶段指标**：`defaults.context_files` 为整批提供路径列表，单项 `context_files` 可覆盖（显式空数组可禁用默认值）。默认上下文预算已从 4 KiB 提升为 24 KiB（`GEMLATCH_CONTEXT_FILES_BYTES` 可配置并受全局响应上限约束），支持 `path:start-end` 与 `path#symbol` 锚点以及默认关闭的 `auto_context` 自动补充关联测试和关键配置。路径仍按任务实际工作区做规范路径与符号链接越界检查，并复用脱敏。报告和 checkpoint 记录队列、CDP 派发、生成、MCP 次数/耗时/字节、worktree 准备、验收、验证缓存命中、限流重试、合并预检和墙钟时间。
+- **宿主 MCP 编排**：本机宿主可用 `batch_submit`（支持持久化 `idempotency_key`）提交清单并启动后台调度器，再用 `batch_wait` 的 `wake_on="terminal"`（默认，仅终态/人工介入/暂停/整批完成唤醒）或 `"any_change"` 长轮询；支持 MCP Progress 时每 10 秒心跳保活并允许 60–90 秒等待，不支持时自动回退 14 秒。终态返回紧凑 handoff、报告/补丁句柄与 `merge_readiness` 冲突矩阵；`batch_status` 即时读取，`batch_concurrency_advice` 只读给出 DAG 宽度、互斥组、写入重叠、模型档位和冷却约束建议，不修改并发。该入口固定在 loopback，不支持由 Gemini Web 来源发现或调用；MCP 提交的验收命令只允许 `preset:<name>`。
 
 - **批次摘要与归档**　`gemlatch task batch-status [<batch-id>] --summary` 输出状态、任务总数、各状态数量和暂停原因。完整历史超过 16 MiB 时，可先看摘要，再按批次查看详情。脱敏并编码后达到 64 KiB 的 v2 清单存放在 `.runtime/<port>/batches/<sha256>.manifest`。归档时保留整个目录，恢复时网关与调度器会校验清单哈希。
-- **可复现效率基准**　真实 Gemini Web 使用 `python scripts/swarm_benchmark.py --gemlatch <bin> --provider real-gemini --gateway-port 3006 --mention <AppName> --parallel 1 2 4 --repetitions 3`：脚本挂载已登录并接通隧道的运行中网关，临时通过 `/local/workspace` 切到固定基准仓库，结束后在 `finally` 恢复原工作区，并把 `--mention` 透传给 `delegate-batch`；`real-gemini` 必须显式提供 `--gateway-port` 与 `--mention`。只有 `--provider mock-cdp` 才可自启临时隔离网关，仅用于验证测量管线；输出 4 项固定任务、最近秩中位数/P95、成功率、人工介入（退出码 `3`/`4`、`send_state_unknown`、批次或单项暂停）与仅统计成功任务的每成功任务 MCP 调用数。Mock 结果不能证明真实 Gemini 的并发收益。
+- **可复现效率基准**　真实 Gemini Web 使用 `python scripts/swarm_benchmark.py --gemlatch <bin> --provider real-gemini --gateway-port 3006 --mention <AppName> --parallel 1 2 4 --repetitions 3`；分层配对实验使用 `python scripts/paired_benchmark.py --runner <真实执行器> --blocks 2`，内置 15 个冻结 fixture，按 ABAB/ABBA 交错并分别报告“含外部阻塞”和“扣除已确认外部阻塞”的配对中位数倍率。`scripts/metrics_harness.py` 只聚合白名单数值 Layer A/B 指标，不输出 prompt、源码、路径或凭证。只有 `--provider mock-cdp` 或模拟 runner 才可验证测量管线，不能冒充真实 Gemini 提速证据。
 
 #### Swarm Mode 清单 v2 字段与隔离保障
 
@@ -249,6 +258,41 @@ gemlatch delegate --task-file .gemlatch/task.md --mention gemlatch --ui-mode tas
   - 若登录或审批在发送前中断，人工处理后可恢复网关确认已结束且未发送的任务。保留了工作树的任务需单独处理。新版会校验保存清单的哈希，旧版检查点在续跑时自动升级。
   - **`send_state_unknown` 防重放保护**：若某任务在发送阶段中断导致发送状态不确定，网关会将其标记为 `send_state_unknown` 并禁止自动重放，避免重复提交副作用。
 - **平台并发风险声明**：`--max-parallel`（默认 `1`，总上限 `8`）与 `--concurrent` 仅为 GemLatch 本地的工程并发上限（建议只读 Hydrogen 用 `4–6`、隔离写任务用 `2–4`、Neon 用 `2–3`）；**Google 并不保证或允许任何特定的多标签页并发数**，平台限流与风控阈值会动态变化。任何限流（`15`）、CAPTCHA、登录提示或 Allow/Deny 确认卡片（`4`）都会立即暂停新批次派发，交由人工处理。
+
+### 2.7 Web Lead 模式与双主控共存（`v0.8.0`，默认关闭）
+
+Web Lead 模式允许日常浏览器中的 Gemini 网页端（如 `@MY-Lead`）作为独立主控直接调用本地代码工具并编排 Swarm 批次，与本机宿主（Antigravity / Claude Code / Codex）**零配置改动共存**。默认关闭，需显式传入 `--enable-web-lead`（且同时开启 `--enable-delegate`）；未开启时 `/mcp/lead/*` 始终返回 HTTP `404`。
+
+#### 一次性绑定与浏览器物理隔离（`@MY-Lead` + `@MY`）
+
+1. **启动网关**：
+   ```powershell
+   # Windows（写入 .runtime/current-mcp-url.txt 与 .runtime/current-lead-mcp-url.txt）
+   .\scripts\start.ps1 -Workspace "D:\path\to\your\project" -EnableDelegate -EnableWebLead -MaxGlobalWorkers 4
+   # 或使用 bat 透传参数
+   .\scripts\start-delegate.bat -EnableWebLead
+   # 手动 CLI（可选 --lead-key-file <PATH> / --rotate-lead-key）
+   gemlatch --root D:\path\to\your\project --allowlist .\allowlist.toml --enable-delegate --enable-web-lead --max-global-workers 4
+   ```
+2. **注册两个独立 Custom MCP App**：
+   - **`@MY`（Worker）**：绑定 `https://<tunnel>/mcp/{secret_key}`（`.runtime/current-mcp-url.txt`），仅暴露 **11/12/13 个工具**（含 `get_pending_task` 与 `report_task_done`；隐藏并硬拒绝所有 `batch_*` 与 `workspace_switch`）。
+  - **`@MY-Lead`（Web Lead）**：绑定 `https://<tunnel>/mcp/lead/{lead_key}`（`.runtime/current-lead-mcp-url.txt`，使用独立 256-bit `lead.key`），暴露 **16/17/18 个工具**（含 `batch_submit`、`batch_status`、`batch_concurrency_advice`、`batch_wait`、`batch_cancel`、`batch_list`、`workspace_switch`；Web Lead 上调用 `workspace_switch` 需开启 `--unrestricted-fs`；隐藏并硬拒绝 `get_pending_task` 与 `report_task_done`）。
+3. **浏览器物理隔离最佳实践**：
+   - **日常浏览器（无 CDP 9222）**：仅使用 `@MY-Lead` 发起规划与批次编排。
+   - **`Chrome-GemLatch`（独立 `--user-data-dir`，CDP 9222）**：仅运行 `@MY` worker，禁止在此浏览器中直接调用 `@MY-Lead`。同时网关内置防递归守卫，在 `batch_submit` 上拒绝 `depth >= 1` 或活跃 Worker `task_id`。
+
+#### 关键能力与共存规则
+
+- **活跃蜂群期间的主仓访问**：Web Lead 在活跃蜂群期间可不带 `task_id` 直接使用只读工具（或显式传入活跃 `task_id` 透传只读查看指定隔离 worktree）。当全部活跃 worker 均处于隔离模式（`--isolate`）时，Web Lead 仍可在主仓库执行写/命令操作；若存在非隔离 worker 持有主仓租约，写/命令操作会返回结构化冲突错误。
+- **跨项目 `workspace_root` 与 `workspace_switch`**：
+  - `batch_submit` 支持可选顶层与单项 `workspace_root`（需开启 `--unrestricted-fs` 或满足允许根策略），在不切换网关默认根目录的情况下跨项目派单，并自动记录 `origin`（`local_host` | `web_lead`）。跨主控 `batch_cancel` 会记录原 `origin` 与 `cancelled_by`。
+  - `workspace_switch`（破坏性操作，触发原生 Allow/Deny 确认卡）复用 `WorkspaceManager::switch_root`，仅在网关空闲时允许切换，并完整继承所有锁/租约/飞行中请求保护。
+- **全局并发上限（`--max-global-workers`）**：默认 `4`，合法范围 `1..=8`，在 `LocalHost` 批次、`WebLead` 批次以及独立 `--concurrent` 任务之间共享。
+- **`batch_list` 与增强 `batch_wait`**：
+  - `batch_list`（只读，免确认卡自动执行）：列出活跃与近期批次，返回 `batch_id`、`origin`（`local_host` | `web_lead`）、`status`、`completed/total`、时间戳与 `workspace_root`。
+  - `batch_wait`：默认 `wake_on="terminal"`；Progress 下每 10 秒心跳并允许最长 **90s**（默认 60s），无 Progress 回退 14s。返回 `changed_items`、`next_token`、`timed_out`、`resync_required`、`recommended_next_action` 与终态 `merge_readiness`/结果句柄。
+- **`gemlatch doctor` Web Lead 检查**：启用 Web Lead 时，`gemlatch doctor` 会额外检查 Web Lead 端点可达性与双密钥隔离（`lead.key != secret.key`）。`/health` 会返回 `"web_lead"` 与 `"max_global_workers"`（永不暴露任何密钥）。
+- **密钥纵深防御**：`lead.key` 与 `.runtime/current-lead-mcp-url.txt` 已加入永久 `protected_paths`（即使 `--unrestricted-fs` 下仍强制禁止访问），且 `lead_key` 已注册到 `Redactor::with_exact_secret`。
 
 ### 2.6 本地图片与文档附件（`--attach` / `--attach-any`）
 

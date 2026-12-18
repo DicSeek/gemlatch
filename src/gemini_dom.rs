@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::cdp::{CdpClient, CdpError};
+use crate::delegate::{gemini_tab_urls_match, is_specific_gemini_chat_url};
 use crate::task_bus::{ReportStatus, result_delimiters};
 
 #[derive(Debug, Error)]
@@ -22,6 +23,8 @@ pub enum DomError {
     MentionNotSelected(String),
     #[error("Gemini Web submission is unconfirmed. Check the conversation before retrying.")]
     SendFailed,
+    #[error("Gemini Web dispatch blocked before sending: {0}")]
+    DispatchBlocked(&'static str),
     #[error("Gemini Web is showing an Allow/Deny approval card.")]
     ApprovalRequired {
         url: String,
@@ -203,13 +206,16 @@ pub struct PageProbe {
     pub rate_limited: bool,
     pub retry_after_sec: Option<u64>,
     pub input_ready: bool,
-    /// Whether the visible input box currently holds no text. Used to clear leftover drafts
-    /// before dispatch without spending an extra CDP round trip.
+    /// Whether the visible input box holds no draft text.
     #[serde(default)]
     pub input_empty: bool,
     pub send_enabled: bool,
     pub generating: bool,
     pub approval_card_visible: bool,
+    #[serde(default)]
+    pub user_message_count: usize,
+    #[serde(default)]
+    pub last_user_task_id: Option<String>,
     pub reply_count: usize,
     pub last_reply_len: usize,
     #[serde(default)]
@@ -364,6 +370,10 @@ async fn probe_page_inner(
             const lastText = readReplyText(replies.at(-1));
             const trimmedText = lastText.trim();
             const replyCount = replies.length;
+            const userMessages = Array.from(document.querySelectorAll('user-query,[data-test-id="user-query"]'))
+                .filter(n => !n.parentElement?.closest('user-query,[data-test-id="user-query"]'));
+            const lastUserText = userMessages.at(-1)?.innerText || '';
+            const lastUserTaskId = lastUserText.match(/task_id="(task_[a-z0-9_]+)"/i)?.[1] || null;
             const modeControls = findModeControls(sel.mode_button, input);
             const activeMode = modeControls.find(control => control.active
                 && (control.sameInputRegion || control.sameMain || control.fallbackPair));
@@ -383,6 +393,8 @@ async fn probe_page_inner(
                 send_enabled: sendEnabled,
                 generating: !!stopBtn,
                 approval_card_visible: approvalVisible,
+                user_message_count: userMessages.length,
+                last_user_task_id: lastUserTaskId,
                 reply_count: replyCount,
                 last_reply_len: trimmedText.length,
                 last_reply_fingerprint: replyFingerprint(lastText),
@@ -448,8 +460,12 @@ pub(crate) async fn send_follow_up(
     cdp: &CdpClient,
     selectors: &DomSelectors,
     text: &str,
+    expected_url: &str,
 ) -> Result<(), DomError> {
-    submit_once(cdp, selectors, None, text).await
+    let prepared = prepare_prompt(cdp, selectors, None, text, Some(expected_url)).await?;
+    submit_prepared_prompt(cdp, selectors, &prepared)
+        .await
+        .map(|_| ())
 }
 
 async fn submit_once(
@@ -458,8 +474,10 @@ async fn submit_once(
     mention: Option<&str>,
     text: &str,
 ) -> Result<(), DomError> {
-    let before = prepare_prompt(cdp, selectors, mention, text).await?;
-    submit_prepared_prompt(cdp, selectors, &before).await
+    let prepared = prepare_prompt(cdp, selectors, mention, text, None).await?;
+    submit_prepared_prompt(cdp, selectors, &prepared)
+        .await
+        .map(|_| ())
 }
 
 pub(crate) async fn prepare_prompt(
@@ -467,17 +485,15 @@ pub(crate) async fn prepare_prompt(
     selectors: &DomSelectors,
     mention: Option<&str>,
     text: &str,
-) -> Result<PageProbe, DomError> {
+    expected_url: Option<&str>,
+) -> Result<PreparedPrompt, DomError> {
     let before = probe_unblocked_page(cdp, selectors).await?;
+    let expected_url = expected_url.unwrap_or(&before.url);
+    guard_prompt_page(&before, expected_url, true)?;
     cdp.bring_to_front().await?;
     focus_input(cdp, selectors).await?;
-    // Gemini Web restores unsent input as a draft in new chats, so a leftover mention or prompt
-    // from an earlier aborted attempt would be sent in front of the new trigger. Clear the
-    // editor before every dispatch, with or without a mention. `input_empty` comes from the
-    // probe above, so the common case costs no extra CDP round trip.
-    if !before.input_empty {
-        clear_input(cdp, selectors).await?;
-    }
+    let focused = probe_unblocked_page(cdp, selectors).await?;
+    guard_prompt_page(&focused, expected_url, true)?;
 
     if let Some(app_name) = mention.filter(|m| !m.trim().is_empty()) {
         let app_name = app_name.trim().trim_start_matches('@');
@@ -491,6 +507,8 @@ pub(crate) async fn prepare_prompt(
         collapse_caret_to_end(cdp, selectors).await?;
         cdp.insert_text("@").await?;
         tokio::time::sleep(Duration::from_millis(250)).await;
+        let mention_editor = probe_unblocked_page(cdp, selectors).await?;
+        guard_prompt_page(&mention_editor, expected_url, false)?;
         collapse_caret_to_end(cdp, selectors).await?;
         cdp.insert_text(app_name).await?;
 
@@ -565,6 +583,8 @@ pub(crate) async fn prepare_prompt(
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
+        let selected_editor = probe_unblocked_page(cdp, selectors).await?;
+        guard_prompt_page(&selected_editor, expected_url, false)?;
         collapse_caret_to_end(cdp, selectors).await?;
         cdp.insert_text(" ").await?;
     }
@@ -579,31 +599,99 @@ pub(crate) async fn prepare_prompt(
         cdp.insert_text(&text[start..end]).await?;
         start = end;
     }
-    let probe = probe_unblocked_page(cdp, selectors).await?;
-    if probe.send_enabled && probe.input_ready && !probe.generating {
-        return Ok(probe);
+    Ok(PreparedPrompt {
+        url: expected_url.to_owned(),
+        text: text.to_owned(),
+        has_mention: mention.is_some_and(|name| !name.trim().is_empty()),
+    })
+}
+
+pub(crate) struct PreparedPrompt {
+    url: String,
+    text: String,
+    has_mention: bool,
+}
+
+fn guard_prompt_page(
+    probe: &PageProbe,
+    expected_url: &str,
+    require_empty: bool,
+) -> Result<(), DomError> {
+    if !gemini_tab_urls_match(&probe.url, expected_url) {
+        return Err(DomError::DispatchBlocked("target conversation changed"));
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    probe_unblocked_page(cdp, selectors).await
+    if probe.generating {
+        return Err(DomError::DispatchBlocked(
+            "a previous reply is still generating",
+        ));
+    }
+    if !probe.input_ready {
+        return Err(DomError::DispatchBlocked("the editor is not ready"));
+    }
+    if require_empty && !probe.input_empty {
+        return Err(DomError::DispatchBlocked(
+            "an unsent draft is present; it was left untouched",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn same_or_created_conversation(before: &str, after: &str) -> bool {
+    gemini_tab_urls_match(after, before)
+        || (!is_specific_gemini_chat_url(before)
+            && is_specific_gemini_chat_url(after)
+            && after.split(['?', '#']).next().is_some_and(|after_path| {
+                let before_path = before
+                    .split(['?', '#'])
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches('/');
+                !before_path.is_empty()
+                    && after_path
+                        .strip_prefix(before_path)
+                        .is_some_and(|tail| tail.starts_with('/') && !tail[1..].contains('/'))
+            }))
+}
+
+fn send_observed(before: &PageProbe, after: &PageProbe, prepared: &PreparedPrompt) -> bool {
+    let same = gemini_tab_urls_match(&after.url, &before.url);
+    let confirmed_new = same_or_created_conversation(&before.url, &after.url)
+        && after
+            .last_user_task_id
+            .as_deref()
+            .is_some_and(|id| prepared.text.contains(&format!("task_id=\"{id}\"")));
+    (same || confirmed_new)
+        && (after.user_message_count > before.user_message_count
+            || after.reply_count > before.reply_count
+            || (after.input_empty && after.generating && !before.generating))
 }
 
 pub(crate) async fn submit_prepared_prompt(
     cdp: &CdpClient,
     selectors: &DomSelectors,
-    before: &PageProbe,
-) -> Result<(), DomError> {
-    if !click_send_button(cdp, selectors).await? {
-        cdp.press_key("Enter", "Enter", 13).await?;
+    prepared: &PreparedPrompt,
+) -> Result<String, DomError> {
+    let mut before = probe_unblocked_page(cdp, selectors).await?;
+    guard_prompt_page(&before, &prepared.url, false)?;
+    if !before.send_enabled {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        before = probe_unblocked_page(cdp, selectors).await?;
+        guard_prompt_page(&before, &prepared.url, false)?;
     }
-    // A slow acknowledgement cannot distinguish a lost submission from a delivered turn.
+    if !before.send_enabled {
+        return Err(DomError::DispatchBlocked("the send button is disabled"));
+    }
+    if !click_send_button(cdp, selectors, prepared).await? {
+        return Err(DomError::DispatchBlocked(
+            "the conversation, editor text, or send readiness changed",
+        ));
+    }
+    // Only convincing new-turn evidence confirms acceptance. Never press Enter or click again.
     let confirm_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     while tokio::time::Instant::now() < confirm_deadline {
         let after = probe_unblocked_page(cdp, selectors).await?;
-        if after.generating
-            || after.reply_count > before.reply_count
-            || input_is_empty(cdp, selectors).await?
-        {
-            return Ok(());
+        if send_observed(&before, &after, prepared) {
+            return Ok(after.url);
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
@@ -829,12 +917,44 @@ async fn mention_selected(
     Ok(cdp.eval_json(&script).await?.as_bool().unwrap_or(false))
 }
 
-async fn click_send_button(cdp: &CdpClient, selectors: &DomSelectors) -> Result<bool, DomError> {
-    let sel_json = serde_json::to_string(&selectors.send_button).unwrap_or_else(|_| "[]".into());
+async fn click_send_button(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    prepared: &PreparedPrompt,
+) -> Result<bool, DomError> {
+    let sel_json = serde_json::json!({
+        "input": selectors.input,
+        "stop_button": selectors.stop_button,
+        "send_button": selectors.send_button,
+    });
+    let expected_url = serde_json::to_string(&prepared.url).expect("URL can be encoded");
+    let expected_text = serde_json::to_string(&prepared.text).expect("prompt can be encoded");
+    let has_mention = prepared.has_mention;
     let script = format!(
         r#"(() => {{
             {VISIBILITY_HELPER}
-            for (const q of {sel_json}) {{
+            const sel = {sel_json};
+            const actual = new URL(location.href);
+            const expected = new URL({expected_url});
+            const path = u => u.pathname.replace(/\/+$/, '');
+            const args = u => JSON.stringify(Array.from(u.searchParams)
+                .filter(([key]) => key.toLowerCase() !== 'hl').map(pair => JSON.stringify(pair)).sort());
+            if (actual.origin !== expected.origin || path(actual) !== path(expected)
+                || (expected.search && args(actual) !== args(expected))) return false;
+            const visible = list => {{
+                for (const q of list) {{
+                    for (const el of document.querySelectorAll(q)) {{ if (isVis(el)) return el; }}
+                }}
+                return null;
+            }};
+            if (visible(sel.stop_button)) return false;
+            const input = visible(sel.input);
+            if (!input) return false;
+            const normal = s => s.replace(/\r\n/g, '\n').replace(/\u00a0/g, ' ').trim();
+            const text = normal(input.innerText || '');
+            const prompt = normal({expected_text});
+            if (!prompt || (text !== prompt && (!{has_mention} || !text.endsWith(' ' + prompt)))) return false;
+            for (const q of sel.send_button) {{
                 for (const btn of document.querySelectorAll(q)) {{
                     if (isVis(btn) && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {{
                         btn.click();
@@ -1490,6 +1610,27 @@ pub async fn attach_files(
     selectors: &DomSelectors,
     files: &[PathBuf],
 ) -> Result<(), DomError> {
+    attach_files_bound(cdp, selectors, files, None).await
+}
+
+async fn check_attachment_target(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    expected_url: Option<&str>,
+) -> Result<(), DomError> {
+    let probe = probe_unblocked_page(cdp, selectors).await?;
+    if let Some(url) = expected_url {
+        guard_prompt_page(&probe, url, false)?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn attach_files_bound(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    files: &[PathBuf],
+    expected_url: Option<&str>,
+) -> Result<(), DomError> {
     if files.is_empty() {
         return Ok(());
     }
@@ -1505,7 +1646,7 @@ pub async fn attach_files(
         file_strings.push(s.to_owned());
     }
 
-    probe_unblocked_page(cdp, selectors).await?;
+    check_attachment_target(cdp, selectors, expected_url).await?;
     cdp.bring_to_front().await?;
     let baseline_preview_count = probe_attachment_status(cdp, selectors).await?.preview_count;
 
@@ -1524,6 +1665,7 @@ pub async fn attach_files(
         let Some((bx, by)) = locate_upload_button_point(cdp, selectors).await? else {
             return Ok(None);
         };
+        check_attachment_target(cdp, selectors, expected_url).await?;
         cdp.click_point(bx, by).await?;
         let mut chooser = cdp
             .wait_for_event(
@@ -1538,6 +1680,7 @@ pub async fn attach_files(
             let mut clicked_menu = false;
             while tokio::time::Instant::now() < menu_deadline {
                 if let Some((mx, my)) = locate_upload_menu_item_point(cdp, selectors).await? {
+                    check_attachment_target(cdp, selectors, expected_url).await?;
                     cdp.click_point(mx, my).await?;
                     clicked_menu = true;
                     break;
@@ -1571,6 +1714,7 @@ pub async fn attach_files(
     let _ = cdp.set_intercept_file_chooser_dialog(false).await;
 
     if let Some(backend_node_id) = primary_res? {
+        check_attachment_target(cdp, selectors, expected_url).await?;
         cdp.set_file_input_files_by_backend_node(backend_node_id, &file_strings)
             .await
             .map_err(|e| {
@@ -1584,6 +1728,7 @@ pub async fn attach_files(
     if !attached {
         for sel in &selectors.file_input {
             if let Some(node_id) = cdp.query_selector_node_id(sel).await? {
+                check_attachment_target(cdp, selectors, expected_url).await?;
                 cdp.set_file_input_files_by_node(node_id, &file_strings)
                     .await
                     .map_err(|e| {
@@ -1634,6 +1779,50 @@ pub async fn attach_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn send_confirmation_requires_new_turn_and_exact_task_on_navigation() {
+        let before = PageProbe {
+            url: "https://gemini.google.com/app".into(),
+            user_message_count: 1,
+            reply_count: 1,
+            ..Default::default()
+        };
+        let mut after = before.clone();
+        let prepared = PreparedPrompt {
+            url: before.url.clone(),
+            text: "Call task_id=\"task_expected\"".into(),
+            has_mention: false,
+        };
+        after.input_empty = true;
+        assert!(
+            !send_observed(&before, &after, &prepared),
+            "cleared input alone is not evidence"
+        );
+        let generating = PageProbe {
+            generating: true,
+            ..before.clone()
+        };
+        after.generating = true;
+        assert!(
+            !send_observed(&generating, &after, &prepared),
+            "old generation cannot confirm a new send"
+        );
+        after.url = "https://gemini.google.com/app/created".into();
+        after.user_message_count += 1;
+        after.last_user_task_id = Some("task_unrelated".into());
+        assert!(!send_observed(&before, &after, &prepared));
+        after.last_user_task_id = Some("task_expected".into());
+        assert!(send_observed(&before, &after, &prepared));
+        let bound = PageProbe {
+            url: "https://gemini.google.com/app/other".into(),
+            ..before
+        };
+        assert!(
+            !send_observed(&bound, &after, &prepared),
+            "a bound chat may not switch to a different chat"
+        );
+    }
 
     #[test]
     fn parses_sentinel_line_from_reply() {

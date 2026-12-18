@@ -16,11 +16,20 @@ param(
     # Keep precheck verification enabled by default; set this only if one
     # region fails precheck while another edge connection is registered.
     [switch]$AllowPartialPrecheck,
-    # Opt into the unrestricted shell_exec tool (9 tools). Off by default:
-    # the gateway then runs in safe mode with 8 tools and rejects shell_exec.
+    # Opt into the unrestricted shell_exec tool (10 tools). Off by default:
+    # the gateway then runs in safe mode with 9 tools and rejects shell_exec.
     [switch]$EnableShellExec,
-    # Opt into delegation task bus tools (get_pending_task, report_task_done).
-    [switch]$EnableDelegate
+    # Opt into delegation task bus tools (get_pending_task, report_task_done, batch_*, workspace_switch).
+    [switch]$EnableDelegate,
+    # Opt into Web Lead Mode (--enable-web-lead; requires -EnableDelegate). Off by default.
+    [switch]$EnableWebLead,
+    # Rotate lead.key atomically during startup (works with -EnableWebLead or standalone while keeping Web Lead off).
+    [switch]$RotateLeadKey,
+    # Optional custom path for lead.key (defaults to .runtime\lead.key).
+    [string]$LeadKeyFile = '',
+    # Maximum global concurrent delegate workers (1..8).
+    [ValidateRange(1, 8)]
+    [int]$MaxGlobalWorkers = 4
 )
 
 Set-StrictMode -Version Latest
@@ -36,6 +45,8 @@ $gatewayExe = $null
 $repoAllowlist = Join-Path $repoRoot 'allowlist.toml'
 $keyFile = Join-Path $runtimeDir 'secret.key'
 $urlFile = Join-Path $runtimeDir 'current-mcp-url.txt'
+$leadKeyFile = if ([string]::IsNullOrWhiteSpace($LeadKeyFile)) { Join-Path $runtimeDir 'lead.key' } else { $LeadKeyFile }
+$leadUrlFile = Join-Path $runtimeDir 'current-lead-mcp-url.txt'
 $stateFile = Join-Path $runtimeDir 'processes.json'
 $lastWorkspaceFile = Join-Path $runtimeDir 'last-workspace.txt'
 $ngrokDomainFile = Join-Path $runtimeDir 'ngrok-domain.txt'
@@ -48,7 +59,13 @@ $locked = $false
 $gatewayProcess = $null
 $tunnelProcess = $null
 $cleanupNeeded = $false
-$state = [ordered]@{ Gateway = $null; Tunnel = $null }
+$state = [ordered]@{
+    Gateway = $null
+    Tunnel = $null
+    enable_delegate = [bool]$EnableDelegate
+    enable_shell_exec = [bool]$EnableShellExec
+    enable_web_lead = [bool]$EnableWebLead
+}
 
 function Save-ProcessState {
     param(
@@ -71,12 +88,40 @@ function Save-ProcessState {
     Move-Item -LiteralPath $temporary -Destination $stateFile -Force
 }
 
+function Get-GatewayReadinessError {
+    param($Health, [bool]$Shell, [bool]$Delegate, [bool]$WebLead)
+    if ($null -eq $Health -or $Health.status -ne 'ok') { return 'status is not ok' }
+
+    foreach ($capability in @{
+        shell_exec = $Shell
+        delegate = $Delegate
+        web_lead = $WebLead
+    }.GetEnumerator()) {
+        $property = $Health.PSObject.Properties[$capability.Key]
+        if ($null -eq $property -or $property.Value -isnot [bool] -or $property.Value -ne $capability.Value) {
+            return "capability $($capability.Key) differs from requested value $($capability.Value)"
+        }
+    }
+    $image = $Health.PSObject.Properties['read_image']
+    $names = $Health.PSObject.Properties['tool_names']
+    if ($null -eq $image -or $image.Value -isnot [bool]) { return 'missing read_image capability' }
+
+    $required = @('workspace_snapshot', 'code_outline', 'code_search', 'code_context', 'batch_read', 'safe_patch', 'git_diff', 'scoped_exec', 'rollback_last')
+    if ($Shell) { $required += 'shell_exec' }
+    if ($Delegate) { $required += @('get_pending_task', 'report_task_done', 'batch_submit', 'batch_status', 'batch_wait', 'batch_cancel', 'batch_list', 'workspace_switch', 'batch_concurrency_advice') }
+    if ($image.Value) { $required += 'read_image' }
+    if ($null -eq $names) { return 'missing tool_names; rebuild or update the gateway binary' }
+    $missing = @($required | Where-Object { $names.Value -cnotcontains $_ })
+    if ($missing.Count -gt 0) { return "missing required tools: $($missing -join ', ')" }
+}
+
 function Get-PrivateKey {
-    $value = [IO.File]::ReadAllText($keyFile).TrimEnd([char[]]"`r`n")
-    if ($value -cnotmatch '^[A-Za-z0-9_-]{43}$') { throw 'secret.key is not a valid 256-bit base64url key.' }
+    param([string]$Path = $keyFile, [string]$Label = 'secret.key')
+    $value = [IO.File]::ReadAllText($Path).TrimEnd([char[]]"`r`n")
+    if ($value -cnotmatch '^[A-Za-z0-9_-]{43}$') { throw "$Label is not a valid 256-bit base64url key." }
     $bytes = [Convert]::FromBase64String($value.Replace('-', '+').Replace('_', '/') + '=')
     $canonical = [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
-    if ($bytes.Length -ne 32 -or $canonical -cne $value) { throw 'secret.key is not canonical base64url.' }
+    if ($bytes.Length -ne 32 -or $canonical -cne $value) { throw "$Label is not canonical base64url." }
     return $value
 }
 
@@ -154,6 +199,9 @@ try {
             "Build it with: cargo build --release`n" +
             "Or download a prebuilt release from https://github.com/DicSeek/gemlatch/releases/latest and unzip it here.")
     }
+    if ($EnableWebLead -and -not $EnableDelegate) {
+        throw '--enable-web-lead requires --enable-delegate'
+    }
     if (-not (Test-Path -LiteralPath $repoAllowlist -PathType Leaf)) {
         throw "Missing allowlist.toml in repository root: $repoAllowlist"
     }
@@ -203,6 +251,7 @@ try {
         Write-Host "Saved static ngrok domain ($cleanDomain) to $ngrokDomainFile for future start.bat / start-delegate.bat runs." -ForegroundColor Cyan
     }
     $previousKey = if (Test-Path -LiteralPath $keyFile -PathType Leaf) { Get-PrivateKey } else { $null }
+    $previousLeadKey = if (($EnableWebLead -or $RotateLeadKey) -and (Test-Path -LiteralPath $leadKeyFile -PathType Leaf)) { Get-PrivateKey -Path $leadKeyFile -Label 'lead.key' } else { $null }
 
     # Stop only this gateway/tunnel pair, never unrelated processes.
     & (Join-Path $PSScriptRoot 'stop.ps1') -Port $Port
@@ -229,6 +278,16 @@ try {
     )
     if ($EnableShellExec) { $arguments += '--enable-shell-exec' }
     if ($EnableDelegate) { $arguments += '--enable-delegate' }
+    if ($EnableWebLead) {
+        $arguments += '--enable-web-lead'
+    }
+    if ($EnableWebLead -or $RotateLeadKey) {
+        $arguments += @('--lead-key-file', ('"{0}"' -f $leadKeyFile))
+        if ($RotateLeadKey) { $arguments += '--rotate-lead-key' }
+    }
+    if ($PSBoundParameters.ContainsKey('MaxGlobalWorkers')) {
+        $arguments += @('--max-global-workers', "$MaxGlobalWorkers")
+    }
     if ($RotateKey) { $arguments += '--rotate-key' }
 
     # Both programs log to stderr. Keep stdout separate because Start-Process cannot merge them.
@@ -239,22 +298,28 @@ try {
 
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $ready = $false
+    $readinessError = 'no health response'
     while ($timer.Elapsed.TotalSeconds -lt 5) {
         if ($gatewayProcess.HasExited) { throw "Gateway exited early. See $gatewayLog" }
         try {
             $health = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 1 -Proxy $null
-            $readImage = $null -ne $health.PSObject.Properties['read_image'] -and [bool]$health.read_image
-            $expectedTools = 8 + [int][bool]$health.shell_exec + (6 * [int][bool]$health.delegate) + [int]$readImage
-            if ($health.status -eq 'ok' -and $health.tools -eq $expectedTools) {
+            $readinessError = Get-GatewayReadinessError $health ([bool]$EnableShellExec) ([bool]$EnableDelegate) ([bool]$EnableWebLead)
+            if ($null -eq $readinessError) {
                 $ready = $true
                 break
             }
-        } catch { }
+        } catch { $readinessError = $_.Exception.Message }
         Start-Sleep -Milliseconds 100
     }
-    if (-not $ready) { throw "Gateway health was not ready within 5 seconds. See $gatewayLog" }
+    if (-not $ready) { throw "Gateway health was not ready within 5 seconds: $readinessError. See $gatewayLog" }
     $key = Get-PrivateKey
     if ($RotateKey -and $null -ne $previousKey -and $key -ceq $previousKey) { throw 'Key rotation did not change the key.' }
+    $leadKey = $null
+    if ($EnableWebLead -or $RotateLeadKey) {
+        $leadKey = Get-PrivateKey -Path $leadKeyFile -Label 'lead.key'
+        if ($leadKey -ceq $key) { throw 'lead.key must be distinct from secret.key.' }
+        if ($RotateLeadKey -and $null -ne $previousLeadKey -and $leadKey -ceq $previousLeadKey) { throw 'Lead key rotation did not change lead.key.' }
+    }
     Write-Host "Gateway ready on 127.0.0.1:$Port (PID $($gatewayProcess.Id))." -ForegroundColor Green
 
     $origin = $null
@@ -365,16 +430,46 @@ try {
     $temporary = "$urlFile.tmp"
     [IO.File]::WriteAllText($temporary, "$endpoint`r`n", $utf8)
     Move-Item -LiteralPath $temporary -Destination $urlFile -Force
+    $leadEndpoint = $null
+    if ($EnableWebLead) {
+        $leadEndpoint = "$origin/mcp/lead/$leadKey"
+        $timer.Restart()
+        $leadHttpsReady = $false
+        while ($timer.Elapsed.TotalSeconds -lt 30) {
+            if ($gatewayProcess.HasExited -or $tunnelProcess.HasExited) { throw 'A gateway/tunnel process exited during Web Lead HTTPS verification.' }
+            try {
+                $reply = Invoke-RestMethod -Uri $leadEndpoint -Method Post -ContentType 'application/json' `
+                    -Headers @{ Accept = 'application/json, text/event-stream' } -Body $initialize -TimeoutSec 5
+                if ($reply.jsonrpc -eq '2.0' -and $reply.id -eq 1 -and
+                    $reply.result.protocolVersion -eq '2025-11-25') { $leadHttpsReady = $true; break }
+            } catch { }
+            Start-Sleep -Milliseconds 250
+        }
+        if (-not $leadHttpsReady) {
+            throw 'Public HTTPS Web Lead MCP initialize did not pass within 30 seconds. Private lead endpoint redacted; no usable lead URL was saved.'
+        }
+        Write-Host 'Public HTTPS Web Lead MCP initialize -> 200; negotiated 2025-11-25.' -ForegroundColor Green
+        $leadTemp = "$leadUrlFile.tmp"
+        [IO.File]::WriteAllText($leadTemp, "$leadEndpoint`r`n", $utf8)
+        Move-Item -LiteralPath $leadTemp -Destination $leadUrlFile -Force
+    } elseif (Test-Path -LiteralPath $leadUrlFile -PathType Leaf) {
+        Remove-Item -LiteralPath $leadUrlFile -Force
+    }
     Write-Host ''
-    Write-Host '=== Private MCP endpoint (treat the complete URL as a password) ===' -ForegroundColor Cyan
-    if ($RedactUrl) { Write-Host "$origin/mcp/<redacted>" -ForegroundColor Yellow }
-    else { Write-Host $endpoint -ForegroundColor Yellow }
+    Write-Host '=== Private MCP endpoints (treat complete URLs as passwords) ===' -ForegroundColor Cyan
+    if ($RedactUrl) { Write-Host "Worker MCP URL: $origin/mcp/<redacted>" -ForegroundColor Yellow }
+    else { Write-Host "Worker MCP URL: $endpoint" -ForegroundColor Yellow }
     Write-Host "Saved locally: $urlFile"
     try {
         Set-Clipboard -Value $endpoint -ErrorAction Stop
-        Write-Host 'Copied to the Windows clipboard.' -ForegroundColor Green
+        Write-Host 'Worker MCP URL copied to the Windows clipboard.' -ForegroundColor Green
     } catch {
-        Write-Warning "Clipboard unavailable. The complete endpoint is saved in $urlFile."
+        Write-Warning "Clipboard unavailable. The complete Worker endpoint is saved in $urlFile."
+    }
+    if ($EnableWebLead) {
+        if ($RedactUrl) { Write-Host "Web Lead MCP URL: $origin/mcp/lead/<redacted>" -ForegroundColor Yellow }
+        else { Write-Host "Web Lead MCP URL: $leadEndpoint" -ForegroundColor Yellow }
+        Write-Host "Saved locally: $leadUrlFile"
     }
     Write-Host "$resolvedTunnel PID: $($tunnelProcess.Id). Public HTTPS MCP handshake verified."
     if ($resolvedTunnel -eq 'cloudflared') { Write-Host 'Quick Tunnel URLs change after restart; use -Tunnel ngrok or a Cloudflare Named Tunnel for a fixed URL.' } elseif ($null -eq $ngrokSpec) { Write-Host 'Tip: free ngrok accounts include 1 permanent static domain. Pass -NgrokDomain <your-domain> once to save it to .runtime\ngrok-domain.txt so restarts reuse the same URL without updating Gemini Web.' }
