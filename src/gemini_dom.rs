@@ -1658,58 +1658,72 @@ pub(crate) async fn attach_files_bound(
         .await;
 
     let mut attached = false;
+    // The ego driver cannot intercept native file choosers across separate
+    // `ego-browser` processes, and clicking the upload button would pop a real
+    // OS dialog over the user's screen. Gemini keeps functional hidden
+    // `input[type=file]` elements in the DOM (documents and image/video
+    // variants), so ego mode goes straight to the static-input path below.
+    let chooser_available = !cdp.is_ego();
     let mut events_rx = cdp.subscribe_events();
-    let _ = cdp.set_intercept_file_chooser_dialog(true).await;
+    let _ = cdp
+        .set_intercept_file_chooser_dialog(chooser_available)
+        .await;
 
-    let primary_res: Result<Option<i64>, DomError> = async {
-        let Some((bx, by)) = locate_upload_button_point(cdp, selectors).await? else {
-            return Ok(None);
-        };
-        check_attachment_target(cdp, selectors, expected_url).await?;
-        cdp.click_point(bx, by).await?;
-        let mut chooser = cdp
-            .wait_for_event(
-                &mut events_rx,
-                "Page.fileChooserOpened",
-                Duration::from_millis(700),
-            )
-            .await
-            .ok();
-        if chooser.is_none() {
-            let menu_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-            let mut clicked_menu = false;
-            while tokio::time::Instant::now() < menu_deadline {
-                if let Some((mx, my)) = locate_upload_menu_item_point(cdp, selectors).await? {
-                    check_attachment_target(cdp, selectors, expected_url).await?;
-                    cdp.click_point(mx, my).await?;
-                    clicked_menu = true;
-                    break;
+    let primary_res: Result<Option<i64>, DomError> = if chooser_available {
+        async {
+            let Some((bx, by)) = locate_upload_button_point(cdp, selectors).await? else {
+                return Ok(None);
+            };
+            check_attachment_target(cdp, selectors, expected_url).await?;
+            cdp.click_point(bx, by).await?;
+            let mut chooser = cdp
+                .wait_for_event(
+                    &mut events_rx,
+                    "Page.fileChooserOpened",
+                    Duration::from_millis(700),
+                )
+                .await
+                .ok();
+            if chooser.is_none() {
+                let menu_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                let mut clicked_menu = false;
+                while tokio::time::Instant::now() < menu_deadline {
+                    if let Some((mx, my)) = locate_upload_menu_item_point(cdp, selectors).await? {
+                        check_attachment_target(cdp, selectors, expected_url).await?;
+                        cdp.click_point(mx, my).await?;
+                        clicked_menu = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(150)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(150)).await;
-            }
-            if clicked_menu {
-                chooser = cdp
-                    .wait_for_event(
-                        &mut events_rx,
-                        "Page.fileChooserOpened",
-                        Duration::from_secs(5),
-                    )
-                    .await
-                    .ok();
-                if chooser.is_none() {
+                if clicked_menu {
+                    chooser = cdp
+                        .wait_for_event(
+                            &mut events_rx,
+                            "Page.fileChooserOpened",
+                            Duration::from_secs(5),
+                        )
+                        .await
+                        .ok();
+                    if chooser.is_none() {
+                        let _ = cdp.press_key("Escape", "Escape", 27).await;
+                    }
+                } else {
                     let _ = cdp.press_key("Escape", "Escape", 27).await;
                 }
-            } else {
-                let _ = cdp.press_key("Escape", "Escape", 27).await;
             }
+            Ok(chooser.and_then(|params| {
+                params
+                    .get("backendNodeId")
+                    .and_then(serde_json::Value::as_i64)
+            }))
         }
-        Ok(chooser.and_then(|params| {
-            params
-                .get("backendNodeId")
-                .and_then(serde_json::Value::as_i64)
-        }))
-    }
-    .await;
+        .await
+    } else {
+        // Static hidden file inputs cover both document and image/video
+        // attachments; the fallback below handles them without any click.
+        Ok(None)
+    };
 
     let _ = cdp.set_intercept_file_chooser_dialog(false).await;
 

@@ -83,7 +83,12 @@ impl GatewayGuard {
         if enable_delegate {
             cmd.arg("--enable-delegate");
         }
-        cmd.env("GEMLATCH_WORKTREE_CACHE", &worktree_cache);
+        // Pin the browser driver to CDP: this whole suite is CDP-mock based
+        // and has no ego-driver cases, so it must not depend on whether an
+        // ego-browser happens to be installed on the host (auto mode would
+        // fall back to ego and change CDP-unavailable expectations).
+        cmd.env("GEMLATCH_WORKTREE_CACHE", &worktree_cache)
+            .env("GEMLATCH_BROWSER_DRIVER", "cdp");
         let mut child = cmd
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -687,6 +692,7 @@ async fn run_cli(args: Vec<String>) -> std::process::Output {
         Command::new(env!("CARGO_BIN_EXE_gemlatch"))
             .args(&args)
             .env("GEMLATCH_NO_NOTIFY", "1")
+            .env("GEMLATCH_BROWSER_DRIVER", "cdp")
             .env_remove("GEMLATCH_MENTION")
             .env_remove("GEMLATCH_UI_MODE")
             .env_remove("GEMLATCH_WEB_MODEL")
