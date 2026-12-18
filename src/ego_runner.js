@@ -151,12 +151,51 @@ async function executeState(page, state, args) {
   }
 }
 
+// Hand the task space back to the user after delegate work ends. Runs without
+// findTask/resolvePage: it must never claim the space back or create a new one.
+// Only releases while the agent still owns the space; a user takeover or an
+// already-released space is reported, never disturbed.
+async function runFinish(args) {
+  const spaces = await listTaskSpaces();
+  const entry = spaces.find((s) => s.name === SPACE);
+  if (!entry) return { released: false, reason: "space_absent" };
+  const ownership = String(entry.ownership || "");
+  if (ownership === "agentDelegatedToUser") {
+    return { released: false, reason: "user_in_control" };
+  }
+  if (ownership === "user") {
+    return { released: false, reason: "already_released" };
+  }
+  const keep = Array.isArray(args.keep)
+    ? args.keep.filter((label) => typeof label === "string")
+    : [];
+  try {
+    const task = await useTaskSpace(SPACE);
+    await task.finish({ keep });
+    return { released: true, keep };
+  } catch (e) {
+    if (takeoverCode(e)) {
+      return { released: false, reason: "user_in_control" };
+    }
+    // A stale keep label can fail finish; close the agent pages instead so the
+    // release still happens (the Gemini tab is disposable).
+    const task = await useTaskSpace(SPACE);
+    await task.finish({ keep: [] });
+    return { released: true, keep: [] };
+  }
+}
+
 async function main() {
+  const state = String(cfg.state || "");
+  if (state === "finish") {
+    writeFileSync(OUT, JSON.stringify({ ok: true, value: await runFinish(cfg.args || {}) }));
+    process.exit(0);
+  }
   const { task, ownership } = await findTask();
   const page = await resolvePage(task, ownership);
   let value;
   try {
-    value = await executeState(page, String(cfg.state || ""), cfg.args || {});
+    value = await executeState(page, state, cfg.args || {});
   } catch (e) {
     // User takeover blocks browser-modifying ops mid-state; surface a stable
     // code so the Rust side can fail fast with a clear reason.

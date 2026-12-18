@@ -3,6 +3,7 @@ pub mod cdp;
 pub mod clock;
 pub mod delegate;
 pub mod ego_bridge;
+pub mod ego_release;
 pub mod exec;
 pub mod gemini_dom;
 pub mod git_diff;

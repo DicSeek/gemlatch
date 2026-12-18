@@ -33,6 +33,8 @@ const STATE_DIR: &str = "gemlatch-ego";
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(30);
 
 pub const DEFAULT_EGO_SPACE: &str = "GemLatch";
+/// The ego task-space page label all CDP traffic is routed through.
+pub const EGO_PAGE_LABEL: &str = "p1";
 /// Synthetic CDP target id used for the ego task-space page. Stable so the
 /// cross-process lease system and delegate session reuse keep working.
 pub const EGO_TARGET_ID: &str = "ego-task-p1";
@@ -52,6 +54,20 @@ pub fn driver_mode() -> String {
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "auto".to_owned())
+}
+
+/// `GEMLATCH_EGO_RELEASE=0` disables handing the ego task space back to the
+/// user after delegate work ends (default enabled).
+pub fn ego_release_enabled() -> bool {
+    std::env::var("GEMLATCH_EGO_RELEASE")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        != Some("0".to_owned())
+}
+
+fn is_user_in_control_error(err: &str) -> bool {
+    err.to_ascii_lowercase().contains("user_in_control")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -274,10 +290,25 @@ pub async fn run_state(state: &str, args: Value, timeout: Duration) -> Result<Va
             }
         }
     };
-    if let Err(err) = &result {
+    if let Err(err) = &result
+        && !is_user_in_control_error(err)
+    {
+        // A user takeover is not an availability problem; it must not poison
+        // the ego negative-availability cache.
         mark_unavailable(err);
     }
     result
+}
+
+/// Hand the ego task space back to the user after delegate work ends
+/// (`task.finish`). Keeps the working page alive for reuse and inspection.
+pub async fn release_space() -> Result<Value, String> {
+    run_state(
+        "finish",
+        json!({ "keep": [EGO_PAGE_LABEL] }),
+        Duration::from_secs(60),
+    )
+    .await
 }
 
 /// Fetch the current page URL of the ego task-space page.
@@ -311,5 +342,15 @@ mod tests {
     #[test]
     fn driver_mode_env_is_sanitized() {
         assert!(["auto", "cdp", "ego"].contains(&driver_mode().as_str()));
+    }
+
+    #[test]
+    fn ego_release_enabled_rejects_only_zero() {
+        // The default (unset) and any non-"0" value keep the release enabled.
+        assert!(ego_release_enabled());
+        assert!(is_user_in_control_error(
+            "EGO_TASK_SPACE_USER_IN_CONTROL: user has the space"
+        ));
+        assert!(!is_user_in_control_error("ego state 'finish' timed out"));
     }
 }

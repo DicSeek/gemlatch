@@ -151,6 +151,9 @@ async fn run(cli: Cli) -> AppResult<()> {
             .with_local_port(address.port());
     manager.resume_managed_workspace().await?;
     manager.monitor_managed_tasks(guard.clone(), shutdown.clone());
+    // Self-heal a task space left agent-owned by a crashed gateway; runs after
+    // managed-task recovery so resumed tasks keep the space they hold.
+    gemlatch::ego_release::spawn_startup_check(address.port());
     let router = app(server, manager, key, address.port(), shutdown.clone());
     if unrestricted_fs {
         eprintln!(
@@ -399,6 +402,17 @@ async fn main() {
                 force: args.force,
             });
             std::process::exit(code);
+        }
+        Some(Commands::EgoRelease(args)) => {
+            std::process::exit(
+                gemlatch::ego_release::run_release_worker(
+                    args.delay_sec,
+                    args.cdp_port,
+                    args.port,
+                    args.log_file.as_deref(),
+                )
+                .await,
+            );
         }
         Some(Commands::Task { action }) => {
             let code = match action {

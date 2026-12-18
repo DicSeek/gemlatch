@@ -119,6 +119,23 @@ pub(super) enum Commands {
     Doctor(DoctorArgs),
     /// Install a GemLatch delegation rule for Antigravity, Claude Code, or Cursor.
     InstallRule(InstallRuleArgs),
+    #[command(hide = true)]
+    EgoRelease(EgoReleaseArgs),
+}
+
+/// One-shot detached worker that hands the ego task space back to the user.
+#[derive(Args)]
+pub(super) struct EgoReleaseArgs {
+    #[arg(long, default_value_t = 0)]
+    pub(super) delay_sec: u64,
+    /// Local Chrome DevTools Protocol (CDP) port; used only for driver probing.
+    #[arg(long, default_value_t = 9222)]
+    pub(super) cdp_port: u16,
+    /// Local gemlatch gateway port (used for the active-task guard).
+    #[arg(long, default_value_t = 3006)]
+    pub(super) port: u16,
+    #[arg(long)]
+    pub(super) log_file: Option<PathBuf>,
 }
 
 #[derive(Args)]

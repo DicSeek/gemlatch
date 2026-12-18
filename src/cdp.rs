@@ -990,13 +990,18 @@ async fn ego_call(
                     })
                     .unwrap_or_default();
                 let node_id = params.get("nodeId").and_then(Value::as_i64);
-                if node_id.is_some_and(|id| id > 0)
-                    && let Some(selector) = ego
-                        .last_selector
+                // Extract the selector before the await below: a MutexGuard
+                // held across an await makes this future !Send (the let-chain
+                // temporary would otherwise live to the end of the if block).
+                let selector = if node_id.is_some_and(|id| id > 0) {
+                    ego.last_selector
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .clone()
-                {
+                } else {
+                    None
+                };
+                if let Some(selector) = selector {
                     crate::ego_bridge::run_state(
                         "setInputFiles",
                         json!({ "selector": selector, "files": files }),
