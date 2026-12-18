@@ -32,7 +32,7 @@ param(
 
     [int]$MaxStdoutBytes = 3072,
 
-    [int]$CleanupAfterSec = 0,
+    [int]$CleanupAfterSec = 120,
 
     [string]$ReportPath = '',
 
@@ -61,7 +61,7 @@ param(
     [string]$WebModel = '',
 
     [ValidateSet('auto', 'everyday', 'deep')]
-    [string]$TaskReasoning,
+    [string]$TaskReasoning = 'deep',
 
     [string]$GemlatchBin = $env:GEMLATCH_BIN,
 
