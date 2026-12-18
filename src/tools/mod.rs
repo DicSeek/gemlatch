@@ -686,7 +686,7 @@ impl McpServer {
         if is_batch_orchestration_tool(name) || is_lead_aux_tool(name) {
             if role == RequestRole::Worker {
                 let output = ToolOutput::failure(
-                    "batch orchestration and lead tools are restricted to local host or Web Lead endpoints",
+                    "batch orchestration and lead tools are host-only or Web Lead-only; worker endpoints cannot use them",
                     true,
                 );
                 return Ok(output.into_result().into());
@@ -985,39 +985,28 @@ impl McpServer {
                         }
                     }
                 } else if is_mutation && requested_task_id.is_none() {
-                    if let Some(branch) = default_core.isolation_branch() {
-                        let out = ToolOutput::json(
-                            serde_json::json!({
-                                "ok": false,
-                                "error": "workspace_lease_conflict",
-                                "message": format!(
-                                    "cannot mutate main workspace while legacy isolated worktree '{branch}' is active"
-                                ),
-                                "conflicting_task_ids": bus
-                                    .as_ref()
-                                    .and_then(|b| b.active_task_id())
-                                    .into_iter()
-                                    .collect::<Vec<_>>(),
-                            })
-                            .to_string(),
-                        );
-                        return Ok(out.into_result().into());
+                    if default_core.isolation_branch().is_some() {
+                        // Loopback callers (including legacy single-task tests) operating while
+                        // default_core is swapped to a legacy isolated worktree follow the normal
+                        // worker path so heartbeats and WriteFence remain enforced.
+                        (default_core, false, false)
+                    } else {
+                        if let Some(bus) = &bus
+                            && let Err(conflicting_ids) = bus.check_web_lead_main_mutation()
+                        {
+                            let out = ToolOutput::json(
+                                serde_json::json!({
+                                    "ok": false,
+                                    "error": "workspace_lease_conflict",
+                                    "message": "cannot mutate main workspace while non-isolated worker task(s) are active",
+                                    "conflicting_task_ids": conflicting_ids,
+                                })
+                                .to_string(),
+                            );
+                            return Ok(out.into_result().into());
+                        }
+                        (default_core, true, true)
                     }
-                    if let Some(bus) = &bus
-                        && let Err(conflicting_ids) = bus.check_web_lead_main_mutation()
-                    {
-                        let out = ToolOutput::json(
-                            serde_json::json!({
-                                "ok": false,
-                                "error": "workspace_lease_conflict",
-                                "message": "cannot mutate main workspace while non-isolated worker task(s) are active",
-                                "conflicting_task_ids": conflicting_ids,
-                            })
-                            .to_string(),
-                        );
-                        return Ok(out.into_result().into());
-                    }
-                    (default_core, true, true)
                 } else {
                     let core = match requested_task_id.as_deref() {
                         Some(tid) => {

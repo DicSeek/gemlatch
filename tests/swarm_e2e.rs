@@ -914,13 +914,17 @@ async fn drive_task(
             // Wait until both concurrent tasks are simultaneously active on the gateway.
             barrier.wait().await;
 
-            // 1. Calling batch_read WITHOUT task_id while 2 tasks are active MUST fail closed.
-            let missing_tid = mcp_call(
+            // 1. Calling batch_read WITHOUT task_id as a Worker while 2 tasks are active MUST fail closed.
+            let missing_tid = mcp_call_path(
                 gw_port,
-                gw_key,
+                &format!("/mcp/{gw_key}"),
                 10,
                 "batch_read",
                 json!({ "items": [{ "path": "file.txt", "start_line": 1, "end_line": 5 }] }),
+                &[
+                    ("X-Forwarded-For", "203.0.113.10"),
+                    ("Origin", "https://gemini.google.com"),
+                ],
             )
             .await;
             let missing_err = missing_tid["result"]["isError"].as_bool() == Some(true);
@@ -1708,9 +1712,13 @@ async fn swarm_four_parallel_mixed_tasks_with_depends_on_and_exclusive_group() {
 
 #[tokio::test]
 async fn swarm_at_capacity_reserves_one_wave_and_routes_each_read_once() {
-    let gw = GatewayGuard::spawn(false).await;
-    init_git_repo(gw.root());
     let count = gemlatch::delegate::MAX_PARALLEL_LIMIT;
+    let gw = GatewayGuard::spawn_with_options(GatewayOptions {
+        max_global_workers: Some(count),
+        ..Default::default()
+    })
+    .await;
+    init_git_repo(gw.root());
     let peak = Arc::new(AtomicUsize::new(0));
     let cdp = MockSwarmCdp::spawn(
         gw.port,

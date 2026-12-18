@@ -2619,9 +2619,19 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                     .map(|task| task.item.estimated_duration_ms)
                     .collect();
                 order_ready_candidates(&mut candidates, &estimates);
-                let mut ready: Vec<_> = candidates.into_iter().take(slots).collect();
-                for &idx in &ready {
+                let mut ready = Vec::with_capacity(slots);
+                for idx in candidates {
+                    if ready.len() == slots {
+                        break;
+                    }
                     let task = &plan.tasks[idx];
+                    if task
+                        .exclusive_group
+                        .as_ref()
+                        .is_some_and(|g| active_groups.contains(g))
+                    {
+                        continue;
+                    }
                     states[idx] = SlotState::Running;
                     if let Some(ref group) = task.exclusive_group {
                         active_groups.insert(group.clone());
@@ -2631,6 +2641,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                         cp_item.send_phase = "not_sent".into();
                         cp_item.updated_at = Utc::now().to_rfc3339();
                     }
+                    ready.push(idx);
                 }
                 // Reserve the entire wave atomically before polling any new worker.
                 // Workers still checkpoint their individual send transitions.
