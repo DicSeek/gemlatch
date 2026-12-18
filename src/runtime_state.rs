@@ -75,6 +75,12 @@ pub struct Isolation {
     pub cargo_target_dir: Option<PathBuf>,
     #[serde(default)]
     pub private_cargo_target: bool,
+    #[serde(default)]
+    pub pooled_cargo_target: bool,
+    #[serde(default)]
+    pub cargo_target_lock: Option<PathBuf>,
+    #[serde(default)]
+    pub worktree_prepare_ms: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -121,6 +127,8 @@ pub struct IsolationResult {
     pub retained_worktree: Option<PathBuf>,
     #[serde(default)]
     pub preservation_error: Option<String>,
+    #[serde(default)]
+    pub worktree_prepare_ms: u64,
 }
 
 /// Separate versioned record keeps historical leases readable.
@@ -223,6 +231,8 @@ pub struct BatchCheckpoint {
     pub cooldown_until_unix: Option<u64>,
     pub retry_after_sec: Option<u64>,
     pub report_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_readiness: Option<crate::delegate::merge::MergeReadiness>,
     pub resume_history: Vec<String>,
     pub items: Vec<BatchCheckpointItem>,
 }

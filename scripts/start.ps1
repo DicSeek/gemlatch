@@ -88,6 +88,33 @@ function Save-ProcessState {
     Move-Item -LiteralPath $temporary -Destination $stateFile -Force
 }
 
+function Get-GatewayReadinessError {
+    param($Health, [bool]$Shell, [bool]$Delegate, [bool]$WebLead)
+    if ($null -eq $Health -or $Health.status -ne 'ok') { return 'status is not ok' }
+
+    foreach ($capability in @{
+        shell_exec = $Shell
+        delegate = $Delegate
+        web_lead = $WebLead
+    }.GetEnumerator()) {
+        $property = $Health.PSObject.Properties[$capability.Key]
+        if ($null -eq $property -or $property.Value -isnot [bool] -or $property.Value -ne $capability.Value) {
+            return "capability $($capability.Key) differs from requested value $($capability.Value)"
+        }
+    }
+    $image = $Health.PSObject.Properties['read_image']
+    $names = $Health.PSObject.Properties['tool_names']
+    if ($null -eq $image -or $image.Value -isnot [bool]) { return 'missing read_image capability' }
+
+    $required = @('workspace_snapshot', 'code_outline', 'code_search', 'code_context', 'batch_read', 'safe_patch', 'git_diff', 'scoped_exec', 'rollback_last')
+    if ($Shell) { $required += 'shell_exec' }
+    if ($Delegate) { $required += @('get_pending_task', 'report_task_done', 'batch_submit', 'batch_status', 'batch_wait', 'batch_cancel', 'batch_list', 'workspace_switch', 'batch_concurrency_advice') }
+    if ($image.Value) { $required += 'read_image' }
+    if ($null -eq $names) { return 'missing tool_names; rebuild or update the gateway binary' }
+    $missing = @($required | Where-Object { $names.Value -cnotcontains $_ })
+    if ($missing.Count -gt 0) { return "missing required tools: $($missing -join ', ')" }
+}
+
 function Get-PrivateKey {
     param([string]$Path = $keyFile, [string]$Label = 'secret.key')
     $value = [IO.File]::ReadAllText($Path).TrimEnd([char[]]"`r`n")
@@ -271,20 +298,20 @@ try {
 
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $ready = $false
+    $readinessError = 'no health response'
     while ($timer.Elapsed.TotalSeconds -lt 5) {
         if ($gatewayProcess.HasExited) { throw "Gateway exited early. See $gatewayLog" }
         try {
             $health = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 1 -Proxy $null
-            $readImage = $null -ne $health.PSObject.Properties['read_image'] -and [bool]$health.read_image
-            $expectedTools = 9 + [int][bool]$health.shell_exec + (8 * [int][bool]$health.delegate) + [int]$readImage
-            if ($health.status -eq 'ok' -and $health.tools -eq $expectedTools) {
+            $readinessError = Get-GatewayReadinessError $health ([bool]$EnableShellExec) ([bool]$EnableDelegate) ([bool]$EnableWebLead)
+            if ($null -eq $readinessError) {
                 $ready = $true
                 break
             }
-        } catch { }
+        } catch { $readinessError = $_.Exception.Message }
         Start-Sleep -Milliseconds 100
     }
-    if (-not $ready) { throw "Gateway health was not ready within 5 seconds. See $gatewayLog" }
+    if (-not $ready) { throw "Gateway health was not ready within 5 seconds: $readinessError. See $gatewayLog" }
     $key = Get-PrivateKey
     if ($RotateKey -and $null -ne $previousKey -and $key -ceq $previousKey) { throw 'Key rotation did not change the key.' }
     $leadKey = $null

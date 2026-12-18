@@ -58,7 +58,8 @@ Runtime artifacts (`.runtime/secret.key`, `.runtime/lead.key`, `.runtime/current
 .\scripts\start-delegate.bat -EnableWebLead                                      # Windows double-click/CLI shortcut with Web Lead enabled
 .\scripts\start-chrome.ps1                                                       # Launch Chrome (or fallback to Edge with gemlatch-edge-profile) on CDP 9222 at https://gemini.google.com/app?hl=en
 .\gemlatch.exe install-rule --agent antigravity --mention <AppName>              # Install host-agent delegation rule (antigravity | claude | cursor)
-.\gemlatch.exe install-rule --agent claude --mention <AppName> --mode skill     # On-demand SKILL.md instead of an always-on rule (no per-chat context cost)
+.\gemlatch.exe install-rule --agent codex --mention <AppName>                   # Hybrid rule + skill + safe Codex MCP config
+.\gemlatch.exe install-rule --agent claude --mention <AppName> --mode skill     # Skill-only install (no resident rule)
 .\scripts\start.ps1 -Workspace "D:\path\to\your\project" -TunnelProtocol http2   # Use HTTP/2 for cloudflared if UDP 7844 (QUIC) is blocked
 .\scripts\stop.ps1                                                               # Stop gateway & tunnel (removes current-mcp-url.txt, keeps secret.key)
 .\scripts\rotate-key.ps1                                                         # Rotate 256-bit key (keeps previous tunnel provider/domain)
@@ -80,6 +81,17 @@ On startup, `start.ps1` generates/reuses `.runtime/secret.key` (and `.runtime/le
 
 New v0.8.0 CLI flags: `--enable-web-lead` (opt-in, requires `--enable-delegate`), `--lead-key-file <PATH>` (defaults to `lead.key` alongside `secret.key`), `--rotate-lead-key`, and `--max-global-workers <N>` (default `4`, valid range `1..=8`, shared across `LocalHost` batches, `WebLead` batches, and standalone `--concurrent` tasks).
 
+`install-rule` defaults to `--mode hybrid`: a concise always-on rule handles routing and safety while the full dispatch/recovery manual lives in the on-demand `gemlatch-delegation/SKILL.md`. Use `--mode always_on` for the legacy full rule or `--mode skill` for skill-only. For Codex, the installer also merges this block into `~/.codex/config.toml` (or `<project>/.codex/config.toml`) without rewriting unrelated tables:
+
+```toml
+[mcp_servers.gemlatch]
+url = "http://127.0.0.1:3006/mcp"
+bearer_token_env_var = "GEMLATCH_MCP_KEY"
+enabled_tools = ["workspace_snapshot", "code_context", "batch_submit", "batch_status", "batch_wait"]
+```
+
+Set `GEMLATCH_MCP_KEY` to the key from `secret.key`; the server accepts it only in `Authorization: Bearer ...` and still validates the MCP protocol version and body limit. Legacy `/mcp/{key}` and `/mcp/lead/{key}` routes remain supported.
+
 Keep `--allowlist` outside `--root` (startup fails closed otherwise). If `./secret.key` does not exist yet, `gemlatch` auto-creates it on first run with `0600` permissions (omit `--key-file` to default to `secret.key` alongside the binary; Windows `scripts/start.ps1` uses `.runtime/secret.key`). In a second terminal, run `ngrok http 127.0.0.1:3006` (recommended) or `cloudflared tunnel --url http://127.0.0.1:3006 --no-autoupdate`, then combine `https://<your-domain>` with the 43-char key in `./secret.key`: `https://<your-domain>/mcp/<43-char-key>`.
 
 ## Connect in Gemini Web
@@ -93,8 +105,8 @@ Keep `--allowlist` outside `--root` (startup fails closed otherwise). If `./secr
 |---|---|---|---|
 | Default safe mode (`/mcp/<key>`) | **9** | **10** | **11** |
 | Worker (`--enable-delegate`, `/mcp/<key>` via tunnel) | **11** | **12** | **13** |
-| Web Lead (`--enable-delegate --enable-web-lead`, `/mcp/lead/<lead_key>`) | **15** | **16** | **17** |
-| LocalHost (`--enable-delegate`, `http://127.0.0.1:3006/mcp/<key>`) | **17** | **18** | **19** |
+| Web Lead (`--enable-delegate --enable-web-lead`, `/mcp/lead/<lead_key>`) | **16** | **17** | **18** |
+| LocalHost (`--enable-delegate`, `http://127.0.0.1:3006/mcp/<key>`) | **18** | **19** | **20** |
 5. **Chat with `@<AppName>`**: mention `@<AppName>` **once per new conversation** to activate it (follow-up turns in the same chat do not need `@`; `gemlatch delegate --new-chat --mention <name>` handles activation and `--continue` skips `@`).
 
 ![Demo 1: @gemlatch local coding agent & official Allow/Deny card](images/demo-1-coding-agent.gif)
@@ -113,6 +125,7 @@ For host-agent subagent wiring (Chrome 136 CDP, `examples/delegation-rule*.md`, 
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+python -m unittest discover -s scripts -p "test_*.py"
 ```
 
 Process-tree tests compile `tests/support/process_fixture.rs` with `rustc` at runtime, so `rustc` must be on `PATH`. On Windows with gateway + tunnel running, run the 14-item end-to-end suite via `.\scripts\e2e-verify.ps1 -Workspace "D:\path\to\your\project"`. For a standalone local HTTP read-only smoke test without a tunnel, use [`tests/http_smoke.py`](../tests/http_smoke.py).

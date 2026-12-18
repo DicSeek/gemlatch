@@ -101,13 +101,54 @@ fn default_one() -> usize {
     1
 }
 
-fn order_ready_candidates(candidates: &mut [usize], estimates: &[Option<u64>]) {
-    candidates.sort_by(|left, right| {
-        estimates[*right]
-            .unwrap_or_default()
-            .cmp(&estimates[*left].unwrap_or_default())
-            .then_with(|| left.cmp(right))
+fn order_ready_candidates(
+    candidates: &mut [usize],
+    estimates: &[Option<u64>],
+    dependents: &[Vec<usize>],
+) {
+    if !estimates.iter().any(Option::is_some) {
+        candidates.sort_unstable();
+        return;
+    }
+    fn critical_path_ms(
+        index: usize,
+        estimates: &[Option<u64>],
+        dependents: &[Vec<usize>],
+        memo: &mut [Option<u64>],
+    ) -> u64 {
+        if let Some(value) = memo[index] {
+            return value;
+        }
+        let downstream = dependents[index]
+            .iter()
+            .map(|child| critical_path_ms(*child, estimates, dependents, memo))
+            .max()
+            .unwrap_or(0);
+        let value = estimates[index].unwrap_or(0).saturating_add(downstream);
+        memo[index] = Some(value);
+        value
+    }
+    let mut memo = vec![None; estimates.len()];
+    let mut priorities = candidates
+        .iter()
+        .map(|index| {
+            (
+                *index,
+                critical_path_ms(*index, estimates, dependents, &mut memo),
+                dependents.get(*index).map_or(0, Vec::len),
+            )
+        })
+        .collect::<Vec<_>>();
+    priorities.sort_by(|left, right| {
+        right
+            .1
+            .cmp(&left.1)
+            .then_with(|| right.2.cmp(&left.2))
+            .then_with(|| left.0.cmp(&right.0))
     });
+    for (slot, (index, _, _)) in candidates.iter_mut().zip(priorities) {
+        *slot = index;
+    }
 }
 
 #[cfg(test)]
@@ -117,11 +158,34 @@ mod ready_queue_tests {
     #[test]
     fn explicit_longer_estimates_start_first_with_manifest_order_ties() {
         let estimates = [None, Some(20), Some(80), Some(80), Some(0)];
+        let dependents = vec![Vec::new(); estimates.len()];
         let mut candidates = vec![0, 1, 2, 3, 4];
 
-        order_ready_candidates(&mut candidates, &estimates);
+        order_ready_candidates(&mut candidates, &estimates, &dependents);
 
         assert_eq!(candidates, [2, 3, 1, 0, 4]);
+    }
+
+    #[test]
+    fn critical_path_and_downstream_fanout_break_equal_duration_ties() {
+        let estimates = [Some(10), Some(10), Some(80), None];
+        let dependents = vec![vec![2], vec![3], Vec::new(), Vec::new()];
+        let mut candidates = vec![0, 1, 2, 3];
+
+        order_ready_candidates(&mut candidates, &estimates, &dependents);
+
+        assert_eq!(candidates[0], 0);
+        assert_eq!(candidates[1], 2);
+        assert_eq!(candidates[2], 1);
+    }
+
+    #[test]
+    fn no_duration_samples_preserve_manifest_order_even_with_fanout() {
+        let estimates = [None, None, None];
+        let dependents = vec![vec![1, 2], Vec::new(), Vec::new()];
+        let mut candidates = vec![0, 1, 2];
+        order_ready_candidates(&mut candidates, &estimates, &dependents);
+        assert_eq!(candidates, [0, 1, 2]);
     }
 }
 
@@ -176,6 +240,8 @@ pub struct BatchDefaults {
     pub share_cargo_target: Option<bool>,
     #[serde(default)]
     pub context_files: Vec<String>,
+    #[serde(default)]
+    pub auto_context: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -227,6 +293,8 @@ pub struct BatchTaskItem {
     pub exclusive_group: Option<String>,
     #[serde(default)]
     pub context_files: Option<Vec<String>>,
+    #[serde(default)]
+    pub auto_context: Option<bool>,
     #[serde(default)]
     pub estimated_duration_ms: Option<u64>,
 }
@@ -521,6 +589,8 @@ pub struct BatchDelegateReport {
     pub checkpoint_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_readiness: Option<crate::delegate::merge::MergeReadiness>,
     pub items: Vec<BatchItemCompact>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_sec: Option<u64>,
@@ -594,6 +664,25 @@ pub fn serialize_bounded_batch_json(report: &BatchDelegateReport, max_bytes: usi
         && compact.len() <= max_bytes
     {
         return compact;
+    }
+    // Drop optional merge preflight detail before any lossy item trimming.
+    if trimmed.merge_readiness.take().is_some()
+        && let Ok(compact) = serde_json::to_string(&trimmed)
+        && compact.len() <= max_bytes
+    {
+        return compact;
+    }
+    // Detailed timings remain in the saved report. Keep item IDs, evidence
+    // links and aggregate counters in stdout ahead of per-item telemetry.
+    if trimmed.items.iter().any(|item| !item.metrics.is_zero()) {
+        for item in &mut trimmed.items {
+            item.metrics = TaskMetrics::default();
+        }
+        if let Ok(compact) = serde_json::to_string(&trimmed)
+            && compact.len() <= max_bytes
+        {
+            return compact;
+        }
     }
     // Step 2a: shrink summaries on ordinary completed items first.
     for cap in [128usize, 48, 0] {
@@ -703,6 +792,40 @@ pub fn serialize_bounded_batch_json(report: &BatchDelegateReport, max_bytes: usi
         "{}".into()
     } else {
         String::new()
+    }
+}
+
+#[cfg(test)]
+mod bounded_batch_metrics_tests {
+    use super::*;
+
+    #[test]
+    fn stdout_retains_item_ids_evidence_links_and_totals_under_metrics_pressure() {
+        let report: BatchDelegateReport = serde_json::from_value(serde_json::json!({
+            "batch_id": "batch_fixture", "status": "paused", "exit_code": 4,
+            "exit_reason": "needs_human", "total": 2, "succeeded": 1, "failed": 1,
+            "skipped": 0, "duration_ms": 100, "report_path": "reports/batch.json",
+            "metrics": {"mcp_tool_calls": 3},
+            "items": [
+                {"id": "done", "index": 0, "status": "completed", "exit_code": 0,
+                 "exit_reason": "completed", "duration_ms": 40, "report_path": "reports/done.json",
+                 "metrics": {"mcp_tool_calls": 2, "post_send_observation_ms": 20}},
+                {"id": "paused", "index": 1, "status": "needs_human", "exit_code": 4,
+                 "exit_reason": "needs_human", "duration_ms": 60, "report_path": "reports/paused.json",
+                 "metrics": {"mcp_tool_calls": 1, "post_send_observation_ms": 30}}
+            ]
+        }))
+        .unwrap();
+        let mut identity_first = report.clone();
+        for item in &mut identity_first.items {
+            item.metrics = TaskMetrics::default();
+        }
+        let limit = serde_json::to_string(&identity_first).unwrap().len();
+        let compact = serialize_bounded_batch_json(&report, limit);
+        assert!(compact.len() <= limit);
+        let output: serde_json::Value = serde_json::from_str(&compact).unwrap();
+        assert_eq!(output, serde_json::to_value(identity_first).unwrap());
+        assert_eq!(report.items[0].metrics.mcp_tool_calls, 2);
     }
 }
 
@@ -1136,6 +1259,11 @@ pub(super) fn validate_and_plan_manifest(
             }
         }
         item.context_files = Some(context_files);
+        let auto_context = item
+            .auto_context
+            .or(manifest.defaults.auto_context)
+            .unwrap_or(false);
+        item.auto_context = Some(auto_context);
 
         let mut inlined_item = item.clone();
         inlined_item.id = Some(label.clone());
@@ -1409,7 +1537,10 @@ fn validate_batch_context_files(
             .map_err(|error| format!("task '{task_id}': invalid context workspace: {error}"))?;
         let mut normalized = Vec::with_capacity(context_files.len());
         for context in &context_files {
-            let resolved = sandbox.resolve_existing_readable(context).map_err(|error| {
+            let anchor = crate::context_files::parse_context_anchor(context).map_err(|error| {
+                format!("task '{task_id}': invalid context_files entry '{context}': {error}")
+            })?;
+            let resolved = sandbox.resolve_existing_readable(&anchor.path).map_err(|error| {
                 format!(
                     "task '{}': context_files entry '{context}' is outside or unavailable from workspace {}: {error}",
                     task_id,
@@ -1441,7 +1572,7 @@ fn validate_batch_context_files(
                 })?
                 .to_string_lossy()
                 .replace('\\', "/");
-            normalized.push(relative);
+            normalized.push(anchor.normalized(&relative));
         }
         plan.tasks[index].item.context_files = Some(normalized.clone());
         if let Some(task) = plan.inlined_manifest.tasks.get_mut(index) {
@@ -1798,6 +1929,7 @@ fn build_item_delegate_options(
             .unwrap_or(3),
         template,
         context_files: task.item.context_files.clone().unwrap_or_default(),
+        auto_context: task.item.auto_context.unwrap_or(false),
         attachments,
         attach_any,
         review_feedback: None,
@@ -2016,7 +2148,9 @@ async fn reconcile_resume_checkpoint(
 
 pub(super) fn report_from_envelope(env: &TaskEnvelope) -> DelegateReport {
     if let Some(report) = env.delegate_report.as_ref() {
-        return report.clone();
+        let mut report = report.clone();
+        copy_heartbeat_metrics(&mut report, &env.mcp_heartbeat);
+        return report;
     }
     let mut report = DelegateReport::from_task(&env.task);
     copy_heartbeat_metrics(&mut report, &env.mcp_heartbeat);
@@ -2027,6 +2161,8 @@ pub(super) fn copy_heartbeat_metrics(report: &mut DelegateReport, heartbeat: &Mc
     report.mcp_tool_calls = heartbeat.total_calls_for_task;
     report.metrics.mcp_tool_calls = heartbeat.total_calls_for_task;
     report.metrics.mcp_tool_time_ms = heartbeat.total_tool_duration_ms;
+    report.metrics.mcp_request_bytes = heartbeat.mcp_request_bytes;
+    report.metrics.mcp_response_bytes = heartbeat.mcp_response_bytes;
 }
 
 pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
@@ -2051,8 +2187,6 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
     }
 
     let is_resume = cli.resume.is_some();
-    // Hold this across checkpoint reads, dispatch and the final report, including on resume.
-    let _scheduler_lock;
     let acquire_scheduler = |id: &str| {
         WorkspaceLock::acquire_batch(cli.port, id).map_err(|e| {
             batch_error(
@@ -2064,16 +2198,17 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
             )
         })
     };
-    let (mut plan, manifest_dir, mut checkpoint, mut precompleted): (
+    let (mut plan, manifest_dir, mut checkpoint, mut precompleted, _scheduler_lock): (
         BatchPlan,
         PathBuf,
         BatchCheckpoint,
         HashMap<usize, BatchItemCompact>,
+        WorkspaceLock,
     ) = if let Some(resume_id) = cli.resume.as_deref() {
         if let Err(err) = validate_batch_id(resume_id) {
             return invalid(format!("invalid --resume batch_id '{resume_id}': {err}"));
         }
-        _scheduler_lock = match acquire_scheduler(resume_id) {
+        let scheduler_lock = match acquire_scheduler(resume_id) {
             Ok(lock) => lock,
             Err(code) => return code,
         };
@@ -2225,7 +2360,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
             .workspace_root
             .clone()
             .unwrap_or_else(|| PathBuf::from("."));
-        (plan, dir, cp, precompleted_map)
+        (plan, dir, cp, precompleted_map, scheduler_lock)
     } else {
         let batch_file = cli.batch_file.as_ref().expect("checked batch_file");
         let raw = match read_input(batch_file, BATCH_BYTES) {
@@ -2262,7 +2397,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
             Err(msg) => return invalid(msg),
         };
         let now = Utc::now().to_rfc3339();
-        _scheduler_lock = match acquire_scheduler(&plan.batch_id) {
+        let scheduler_lock = match acquire_scheduler(&plan.batch_id) {
             Ok(lock) => lock,
             Err(code) => return code,
         };
@@ -2297,7 +2432,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
             items: cp_items,
             ..Default::default()
         };
-        (plan, manifest_dir, cp, HashMap::new())
+        (plan, manifest_dir, cp, HashMap::new(), scheduler_lock)
     };
 
     // Gateway health preflight.
@@ -2556,6 +2691,19 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
         let mut stop_launching_reason: Option<String> = None;
         let mut active_groups: HashSet<String> = HashSet::new();
         let mut join_set: LocalJoinSet<WorkerJoinOutput> = LocalJoinSet::new();
+        let estimates = plan
+            .tasks
+            .iter()
+            .map(|task| task.item.estimated_duration_ms)
+            .collect::<Vec<_>>();
+        let mut dependents = vec![Vec::new(); plan.tasks.len()];
+        for (index, task) in plan.tasks.iter().enumerate() {
+            for dependency in &task.dep_indices {
+                if let Some(children) = dependents.get_mut(*dependency) {
+                    children.push(index);
+                }
+            }
+        }
 
         loop {
             // Propagate dependency failures to pending tasks (fixed-point for chains).
@@ -2613,12 +2761,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                     }
                     candidates.push(idx);
                 }
-                let estimates: Vec<_> = plan
-                    .tasks
-                    .iter()
-                    .map(|task| task.item.estimated_duration_ms)
-                    .collect();
-                order_ready_candidates(&mut candidates, &estimates);
+                order_ready_candidates(&mut candidates, &estimates, &dependents);
                 let mut ready = Vec::with_capacity(slots);
                 for idx in candidates {
                     if ready.len() == slots {
@@ -2908,6 +3051,14 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
         .iter()
         .filter_map(|item| item.retry_after_sec)
         .max();
+    let merge_readiness = crate::delegate::merge::from_checkpoint_items(
+        report_workspace_root
+            .as_deref()
+            .or(checkpoint.workspace_root.as_deref()),
+        &checkpoint.items,
+    );
+    let merge_preflight_ms = merge_readiness.merge_preflight_ms;
+    checkpoint.merge_readiness = Some(merge_readiness.clone());
     checkpoint.status = batch_status.clone();
     checkpoint.paused_reason = paused_reason.clone();
     checkpoint.retry_after_sec = retry_after_sec;
@@ -2937,6 +3088,8 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
     }
     let elapsed_ms = started.elapsed().as_millis() as u64;
     metrics.wall_total_ms = elapsed_ms;
+    metrics.merge_preflight_ms = merge_preflight_ms;
+    let merge_readiness_for_output = merge_readiness.clone();
     let mut report = BatchDelegateReport {
         batch_id: plan.batch_id,
         status: batch_status,
@@ -2952,6 +3105,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
         paused_reason,
         checkpoint_path,
         report_path: None,
+        merge_readiness: Some(merge_readiness_for_output),
         retry_after_sec,
         items: items_out,
         report_error: None,

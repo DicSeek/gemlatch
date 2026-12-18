@@ -122,12 +122,26 @@ async fn authenticate_mcp_with_limit(
     mut request: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    let path = request.uri().path();
-    if let Some(candidate) = path.strip_prefix("/mcp/lead/") {
+    let path = request.uri().path().to_owned();
+    let (is_lead, candidate) = if path == "/mcp/lead" {
+        (true, bearer_token(request.headers()).map(str::to_owned))
+    } else if let Some(candidate) = path.strip_prefix("/mcp/lead/") {
+        (true, Some(candidate.to_owned()))
+    } else if path == "/mcp" {
+        (false, bearer_token(request.headers()).map(str::to_owned))
+    } else if let Some(candidate) = path.strip_prefix("/mcp/") {
+        (false, Some(candidate.to_owned()))
+    } else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let Some(candidate) = candidate else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    if is_lead {
         if !state
             .lead_key
             .as_deref()
-            .is_some_and(|lead| lead.matches(candidate))
+            .is_some_and(|lead| lead.matches(&candidate))
         {
             return Err(StatusCode::NOT_FOUND);
         }
@@ -137,8 +151,8 @@ async fn authenticate_mcp_with_limit(
             return Err(StatusCode::BAD_REQUEST);
         }
         request.extensions_mut().insert(RequestRole::WebLead);
-    } else if let Some(candidate) = path.strip_prefix("/mcp/") {
-        if !state.key.matches(candidate) {
+    } else {
+        if !state.key.matches(&candidate) {
             return Err(StatusCode::NOT_FOUND);
         }
         if let Some(version) = request.headers().get("mcp-protocol-version")
@@ -157,8 +171,6 @@ async fn authenticate_mcp_with_limit(
         } else {
             request.extensions_mut().insert(RequestRole::Worker);
         }
-    } else {
-        return Err(StatusCode::NOT_FOUND);
     }
     let max_body_bytes = state.max_body_bytes;
     if matches!(
@@ -184,6 +196,20 @@ async fn authenticate_mcp_with_limit(
     Ok(next.run(request).await)
 }
 
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .trim();
+    let (scheme, token) = value.split_once(char::is_whitespace)?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer")
+        && !token.is_empty()
+        && !token.chars().any(char::is_whitespace))
+    .then_some(token)
+}
+
 pub(super) async fn authenticate_mcp(
     State(auth): State<McpAuthState>,
     request: Request,
@@ -205,4 +231,34 @@ pub(super) async fn local_only(request: Request, next: Next) -> Result<Response,
         return Err(StatusCode::FORBIDDEN);
     }
     Ok(next.run(request).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn bearer_parser_accepts_case_insensitive_scheme_and_rejects_ambiguity() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_static("bEaReR token-value"),
+        );
+        assert_eq!(bearer_token(&headers), Some("token-value"));
+        for invalid in [
+            "token-value",
+            "Bearer",
+            "Bearer a b",
+            "Basic abc",
+            "Bearer ",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                axum::http::header::AUTHORIZATION,
+                HeaderValue::from_str(invalid).unwrap(),
+            );
+            assert_eq!(bearer_token(&headers), None, "{invalid}");
+        }
+    }
 }

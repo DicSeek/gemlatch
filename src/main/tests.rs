@@ -411,6 +411,30 @@ async fn http_auth_body_limit_and_local_isolation_enforce_policies() {
         .await;
     assert!(resp5.starts_with("HTTP/1.1 200"), "resp5: {resp5}");
 
+    let bearer_init = send_raw_http(
+        addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAuthorization: Bearer {key_str}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-11-25\r\nContent-Length: {}\r\n\r\n{init_body}",
+            init_body.len()
+        ),
+    )
+    .await;
+    assert!(
+        bearer_init.starts_with("HTTP/1.1 200"),
+        "bearer_init: {bearer_init}"
+    );
+    for invalid in [
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{{}}"
+        ),
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAuthorization: Bearer wrong-key\r\nContent-Length: 2\r\n\r\n{{}}"
+        ),
+    ] {
+        let response = send_raw_http(addr, &invalid).await;
+        assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+    }
+
     // 6. GET /health isolation checks
     let resp6a = send_raw_http(
             addr,
@@ -846,6 +870,29 @@ async fn web_lead_auth_isolation_and_health_fields() {
     )
     .await;
     assert!(valid_lead.starts_with("HTTP/1.1 200"), "{valid_lead}");
+    let valid_lead_bearer = send_raw_http(
+        addr,
+        &format!(
+            "POST /mcp/lead HTTP/1.1\r\nHost: tunnel.example\r\nOrigin: https://gemini.google.com\r\nX-Forwarded-For: 203.0.113.10\r\nConnection: close\r\nAuthorization: Bearer {lead_key_str}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-11-25\r\nContent-Length: {}\r\n\r\n{init_body}",
+            init_body.len()
+        ),
+    )
+    .await;
+    assert!(
+        valid_lead_bearer.starts_with("HTTP/1.1 200"),
+        "{valid_lead_bearer}"
+    );
+    let worker_key_on_lead_bearer = send_raw_http(
+        addr,
+        &format!(
+            "POST /mcp/lead HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAuthorization: Bearer {key_str}\r\nContent-Length: 2\r\n\r\n{{}}"
+        ),
+    )
+    .await;
+    assert!(
+        worker_key_on_lead_bearer.starts_with("HTTP/1.1 404"),
+        "{worker_key_on_lead_bearer}"
+    );
 
     // /health includes web_lead and max_global_workers and never leaks keys
     let health = send_raw_http(

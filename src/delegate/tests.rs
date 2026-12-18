@@ -422,6 +422,7 @@ fn parses_candidate_models_review_findings_and_batch_priority() {
         paused_reason: None,
         checkpoint_path: None,
         report_path: Some("D:/ws/.mcp-trash/reports/batch_big.json".into()),
+        merge_readiness: None,
         items: (0..10)
             .map(|idx| BatchItemCompact {
                 id: format!("item_{idx}"),
@@ -977,6 +978,7 @@ fn bounded_batch_json_preserves_critical_items_ahead_of_completed() {
         paused_reason: Some("rate_limited".into()),
         checkpoint_path: Some("/tmp/batches/batch_crit.json".into()),
         report_path: None,
+        merge_readiness: None,
         items,
         retry_after_sec: Some(60),
         report_error: None,

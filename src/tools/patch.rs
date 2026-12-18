@@ -63,12 +63,57 @@ impl AgentTools {
         let mut verify_failed = false;
         let mut suffix = String::new();
         if let Some(preset) = &args.verify {
-            let result = self.executor.execute(preset, &[], None, cancel).await;
+            let cache_context = self
+                .executor
+                .readonly_preset_identity(preset, &[])
+                .and_then(|identity| {
+                    crate::verification_cache::prepare(
+                        self.sandbox.root(),
+                        ".",
+                        preset,
+                        identity.preset_version,
+                        &identity.definition_fingerprint,
+                        &[],
+                    )
+                });
+            let cached = cache_context
+                .as_ref()
+                .and_then(crate::verification_cache::VerificationCacheContext::lookup);
+            let result = match &cached {
+                Some(receipt) => Ok(crate::exec::ExecResult {
+                    status: crate::exec::ExecStatus::Pass,
+                    exit_code: Some(0),
+                    output: format!(
+                        "verification cache hit; original_duration_ms={}",
+                        receipt.original_duration_ms.unwrap_or(receipt.duration_ms)
+                    ),
+                    redacted: 0,
+                    elapsed_ms: receipt.duration_ms as u128,
+                }),
+                None => {
+                    self.executor
+                        .execute(preset, &[], None, cancel.clone())
+                        .await
+                }
+            };
             suffix.push_str(&format!("\n[VERIFY RESULT] {preset}\n"));
             match result {
                 Ok(result) => {
                     redacted += result.redacted;
-                    let rendered = result.render();
+                    let mut rendered = result.render();
+                    if let Some(context) = &cache_context {
+                        let receipt = if let Some(receipt) = cached.clone() {
+                            receipt
+                        } else if result.passed() {
+                            let receipt = context.miss_receipt(true, result.elapsed_ms as u64);
+                            context.store(&receipt);
+                            receipt
+                        } else {
+                            context.miss_receipt(false, result.elapsed_ms as u64)
+                        };
+                        let receipt_json = serde_json::to_string(&receipt).unwrap_or_default();
+                        rendered.push_str(&format!("\n[VERIFICATION RECEIPT] {receipt_json}\n"));
+                    }
                     if let Err(error) = self.ledger.lock().map_err(poisoned)?.record_verification(
                         preset,
                         result.passed(),

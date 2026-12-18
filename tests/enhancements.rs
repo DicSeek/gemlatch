@@ -1,6 +1,5 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use gemlatch::state::WorkspaceLedger;
 use gemlatch::tools::*;
@@ -40,7 +39,7 @@ impl Workspace {
     }
 }
 fn git(root: &Path, args: &[&str]) -> String {
-    let result = Command::new("git")
+    let result = gemlatch::process::background_git()
         .args(args)
         .current_dir(root)
         .output()

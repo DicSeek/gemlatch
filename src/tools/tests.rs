@@ -36,6 +36,72 @@ mod mcp_tests {
         (directory, McpServer::new(core, ExecutionGuard::new()))
     }
 
+    #[tokio::test]
+    async fn safe_patch_verify_uses_read_only_cache_and_reports_receipt() {
+        let directory = tempdir().unwrap();
+        if crate::verification_cache::run_cache_test_in_child(
+            false,
+            Some(&directory.path().join("verification-cache")),
+        ) {
+            return;
+        }
+        let root = directory.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let allowlist = directory.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+        let run_git = |args: &[&str]| {
+            let status = crate::process::background_git()
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        run_git(&["init", "-q"]);
+        fs::write(root.join("note.txt"), "before\n").unwrap();
+        run_git(&["add", "note.txt"]);
+        run_git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "seed",
+        ]);
+        let core = AgentTools::new(&root, allowlist).unwrap();
+        let patch = |old_str: &'static str, new_str: &'static str| {
+            let core = &core;
+            async move {
+                core.safe_patch(
+                    crate::tools::SafePatchArgs {
+                        edits: vec![crate::tools::PatchEdit {
+                            path: "note.txt".into(),
+                            old_str: old_str.into(),
+                            new_str: new_str.into(),
+                            expect: None,
+                            expected_sha256: None,
+                            create: false,
+                        }],
+                        verify: Some("git_readonly".into()),
+                    },
+                    CancellationToken::new(),
+                )
+                .await
+            }
+        };
+        let first = patch("before", "after").await;
+        assert!(first.contains("\"cache_hit\":false"), "{first}");
+        let second = patch("after", "before").await;
+        assert!(second.contains("\"cache_hit\":false"), "{second}");
+        let third = patch("before", "after").await;
+        assert!(third.contains("\"cache_hit\":true"), "{third}");
+        assert!(third.contains("original_duration_ms"), "{third}");
+        assert!(third.contains("[VERIFY RESULT] git_readonly"), "{third}");
+        assert!(third.contains("status: Pass"), "{third}");
+    }
+
     #[test]
     fn json_tool_results_preserve_text_and_expose_structured_content() {
         let success = super::super::ToolOutput::json(
@@ -88,6 +154,7 @@ mod mcp_tests {
                 max_acceptance_retries: None,
                 template: None,
                 context_files: vec!["src/context.txt".into()],
+                auto_context: false,
                 allowed_write_globs: Vec::new(),
                 forbidden_paths: Vec::new(),
                 managed: None,
@@ -111,8 +178,164 @@ mod mcp_tests {
         assert_eq!(payload["context_files"][0], "src/context.txt");
         assert_eq!(
             payload["context"][0]["text"],
-            "let token = \"context-value\";\n"
+            "let token = \"context-value\";"
         );
+        assert_eq!(payload["context"][0]["start_line"], 1);
+        assert_eq!(payload["context"][0]["end_line"], 1);
+        assert_eq!(payload["context"][0]["reason"], "explicit_path");
+        assert!(payload["context"][0]["sha256_prefix"].as_str().is_some());
+    }
+
+    #[tokio::test]
+    async fn claimed_task_payload_delivers_large_ranges_and_opt_in_auto_context() {
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("root");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("src/calc.rs"),
+            (1..=300)
+                .map(|line| format!("let value_{line:03} = {line}; // context payload padding"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        fs::write(root.join("tests/calc.rs"), "fn calc_regression() {}\n").unwrap();
+        fs::write(root.join("Cargo.toml"), "[package]\nname = \"fixture\"\n").unwrap();
+        let allowlist = directory.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+        let bus = std::sync::Arc::new(TaskBus::load(&root).unwrap());
+        let core = AgentTools::new(&root, allowlist)
+            .unwrap()
+            .with_task_bus(bus.clone());
+        let request: SubmitTaskRequest = serde_json::from_value(serde_json::json!({
+            "prompt": "Inspect the supplied range and related test/config",
+            "context_files": ["src/calc.rs:2-180"],
+            "auto_context": true
+        }))
+        .unwrap();
+        let task = bus.submit_task(request).unwrap();
+        let response = core.get_pending_task(crate::tools::GetPendingTaskArgs {
+            task_id: Some(task.task_id),
+        });
+        let payload: serde_json::Value = serde_json::from_str(&response).unwrap();
+        let context = payload["context"].as_array().unwrap();
+        assert_eq!(context[0]["reason"], "explicit_range");
+        assert_eq!(context[0]["start_line"], 2);
+        assert_eq!(context[0]["end_line"], 180);
+        assert!(
+            context[0]["text"].as_str().unwrap().len() > 4096,
+            "default context budget must no longer hard-truncate at 4 KiB"
+        );
+        assert!(context.iter().any(|section| {
+            section["reason"] == "auto:associated_test"
+                && section["path"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with("tests/calc.rs"))
+        }));
+        assert!(context.iter().any(|section| {
+            section["reason"] == "auto:key_config"
+                && section["path"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with("Cargo.toml"))
+        }));
+        assert_eq!(payload["auto_context"], true, "{payload}");
+    }
+
+    #[tokio::test]
+    async fn claimed_task_payload_supports_symbol_anchors_and_reports_omissions() {
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("root");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/symbols.rs"),
+            "fn alpha() {\n    let value = 1;\n}\n\nfn beta() {}\n",
+        )
+        .unwrap();
+        fs::write(root.join(".env"), "TOKEN=abc123\n").unwrap();
+        let allowlist = directory.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+        let bus = std::sync::Arc::new(TaskBus::load(&root).unwrap());
+        let core = AgentTools::new(&root, allowlist)
+            .unwrap()
+            .with_task_bus(bus.clone());
+        let request: SubmitTaskRequest = serde_json::from_value(serde_json::json!({
+            "prompt": "Inspect only the requested symbols",
+            "context_files": [
+                "src/symbols.rs#alpha",
+                "src/symbols.rs:999-1000",
+                ".env"
+            ]
+        }))
+        .unwrap();
+        let task = bus.submit_task(request).unwrap();
+        let response = core.get_pending_task(crate::tools::GetPendingTaskArgs {
+            task_id: Some(task.task_id),
+        });
+        assert!(!response.contains("abc123"));
+        let payload: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(payload["context"][0]["reason"], "symbol_anchor");
+        assert_eq!(payload["context"][0]["start_line"], 1);
+        assert_eq!(payload["context"][0]["end_line"], 3);
+        let omitted = payload["context_omitted"].as_array().unwrap();
+        assert!(
+            omitted
+                .iter()
+                .any(|item| item["reason"] == "range_out_of_bounds")
+        );
+        assert!(
+            omitted
+                .iter()
+                .any(|item| item["reason"] == "missing_or_unavailable")
+        );
+    }
+
+    #[test]
+    fn first_claim_survives_oversized_context_omission_receipt() {
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("root");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/target.rs"), "fn targeted() {}\n").unwrap();
+        let allowlist = directory.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+        let bus = std::sync::Arc::new(TaskBus::load(&root).unwrap());
+        let mut core = AgentTools::new(&root, allowlist)
+            .unwrap()
+            .with_task_bus(bus.clone());
+        let mut context_files = vec!["src/target.rs:1-1".to_owned()];
+        context_files.extend((0..200).map(|i| format!("src/missing/context-{i:03}.rs")));
+        let request: SubmitTaskRequest = serde_json::from_value(serde_json::json!({
+            "prompt": "Inspect the first explicit context anchor",
+            "constraints": ["Do not mutate the workspace"],
+            "acceptance_criteria": ["Return targeted"],
+            "context_files": context_files
+        }))
+        .unwrap();
+        let task = bus.submit_task(request).unwrap();
+        core.response_bytes = core.task_payload(&task, false).unwrap().len() + 512;
+
+        let response = core.get_pending_task(crate::tools::GetPendingTaskArgs {
+            task_id: Some(task.task_id.clone()),
+        });
+        assert!(response.len() <= core.response_bytes);
+        let receipt: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(receipt["has_task"], true, "{receipt}");
+        assert_eq!(receipt["task_id"], task.task_id);
+        assert_eq!(receipt["context"][0]["text"], "fn targeted() {}");
+        assert_eq!(receipt["context_omitted_count"], 200);
+        assert!(
+            receipt["context_omitted"]
+                .as_array()
+                .is_none_or(|items| items.len() < 32)
+        );
+        assert_eq!(receipt["acceptance_criteria"][0], "Return targeted");
+
+        let repeated = core.get_pending_task(crate::tools::GetPendingTaskArgs {
+            task_id: Some(task.task_id.clone()),
+        });
+        let repeated: serde_json::Value = serde_json::from_str(&repeated).unwrap();
+        assert_eq!(repeated["task_id"], task.task_id);
+        assert_eq!(repeated["has_task"], true);
     }
 
     #[tokio::test]
@@ -139,6 +362,7 @@ mod mcp_tests {
                 max_acceptance_retries: None,
                 template: Some(TaskTemplate::Recon),
                 context_files: vec![".env".into()],
+                auto_context: false,
                 allowed_write_globs: Vec::new(),
                 forbidden_paths: Vec::new(),
                 managed: None,
@@ -169,7 +393,7 @@ mod mcp_tests {
         );
         assert_eq!(
             payload["context_omitted"][0]["reason"],
-            "missing or unavailable"
+            "missing_or_unavailable"
         );
     }
 
@@ -914,7 +1138,12 @@ mod mcp_tests {
                 .unwrap_or_else(|| panic!("tool {} missing properties object", tool.name));
             if matches!(
                 tool.name.as_ref(),
-                "batch_submit" | "batch_status" | "batch_wait" | "batch_cancel" | "batch_list"
+                "batch_submit"
+                    | "batch_status"
+                    | "batch_concurrency_advice"
+                    | "batch_wait"
+                    | "batch_cancel"
+                    | "batch_list"
             ) {
                 let output_schema = tool
                     .output_schema
@@ -928,9 +1157,20 @@ mod mcp_tests {
                     .get("properties")
                     .and_then(|value| value.as_object())
                     .expect("batch outputSchema properties");
-                for property in ["ok", "error", "batch_id", "status", "next_token"] {
+                let required_properties: &[&str] = if tool.name == "batch_concurrency_advice" {
+                    &[
+                        "ok",
+                        "read_only",
+                        "applied",
+                        "recommended_max_parallel",
+                        "reasons",
+                    ]
+                } else {
+                    &["ok", "error", "batch_id", "status", "next_token"]
+                };
+                for property in required_properties {
                     assert!(
-                        output_properties.contains_key(property),
+                        output_properties.contains_key(*property),
                         "batch outputSchema missing {property}"
                     );
                 }
@@ -1215,6 +1455,7 @@ mod mcp_tests {
             "report_task_done",
             "batch_submit",
             "batch_status",
+            "batch_concurrency_advice",
             "batch_wait",
             "batch_cancel",
             "batch_list",
@@ -1232,6 +1473,7 @@ mod mcp_tests {
             "workspace_snapshot",
             "batch_submit",
             "batch_status",
+            "batch_concurrency_advice",
             "batch_wait",
             "batch_cancel",
             "batch_list",
@@ -1279,6 +1521,7 @@ mod mcp_tests {
         for forbidden in [
             "batch_submit",
             "batch_status",
+            "batch_concurrency_advice",
             "batch_wait",
             "batch_cancel",
             "batch_list",
@@ -1323,6 +1566,7 @@ mod mcp_tests {
         for tool in [
             "batch_submit",
             "batch_status",
+            "batch_concurrency_advice",
             "batch_wait",
             "batch_cancel",
             "batch_list",

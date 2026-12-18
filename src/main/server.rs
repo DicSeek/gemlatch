@@ -1,5 +1,6 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::{Path as AxumPath, Query, State};
@@ -306,6 +307,7 @@ pub(super) struct LocalAppState {
     pub(super) server: McpServer,
     pub(super) manager: Arc<WorkspaceManager>,
     pub(super) port: u16,
+    pub(super) batch_scheduler_launches: Arc<Mutex<HashSet<String>>>,
 }
 
 pub(super) fn app(
@@ -339,7 +341,11 @@ pub(super) fn app_with_max_mcp_body(
     let allow_shell_exec = server.allow_shell_exec();
     let enable_delegate = server.enable_delegate();
     let allow_read_image = server.allow_read_image();
-    let tool_count = tool_definitions_with_options(server.tool_options()).len();
+    let tool_names: Vec<_> = tool_definitions_with_options(server.tool_options())
+        .into_iter()
+        .map(|tool| tool.name.into_owned())
+        .collect();
+    let tool_count = tool_names.len();
     let make_config = || {
         StreamableHttpServerConfig::default()
             .with_legacy_session_mode(false)
@@ -358,23 +364,41 @@ pub(super) fn app_with_max_mcp_body(
         server: server.clone(),
         manager,
         port,
+        batch_scheduler_launches: Arc::new(Mutex::new(HashSet::new())),
     };
     let server_for_lead = server.clone();
+    let server_for_service = server.clone();
     let service = StreamableHttpService::new(
-        move || Ok(server.clone()),
+        move || Ok(server_for_service.clone()),
         Arc::new(LocalSessionManager::default()),
         make_config(),
     );
-    let mut mcp = Router::new().route_service("/mcp/{secret_key}", service);
+    let server_for_bearer = server.clone();
+    let bearer_service = StreamableHttpService::new(
+        move || Ok(server_for_bearer.clone()),
+        Arc::new(LocalSessionManager::default()),
+        make_config(),
+    );
+    let mut mcp = Router::new()
+        .route_service("/mcp", bearer_service)
+        .route_service("/mcp/{secret_key}", service);
     let lead_key = lead_key.map(Arc::new);
     if lead_key.is_some() {
         let lead_server = server_for_lead.with_endpoint_role(RequestRole::WebLead);
+        let lead_server_for_bearer = lead_server.clone();
+        let lead_bearer_service = StreamableHttpService::new(
+            move || Ok(lead_server_for_bearer.clone()),
+            Arc::new(LocalSessionManager::default()),
+            make_config(),
+        );
         let lead_service = StreamableHttpService::new(
             move || Ok(lead_server.clone()),
             Arc::new(LocalSessionManager::default()),
             make_config(),
         );
-        mcp = mcp.route_service("/mcp/lead/{lead_key}", lead_service);
+        mcp = mcp
+            .route_service("/mcp/lead", lead_bearer_service)
+            .route_service("/mcp/lead/{lead_key}", lead_service);
     }
     let mcp = mcp.route_layer(middleware::from_fn_with_state(
         McpAuthState {
@@ -433,6 +457,7 @@ pub(super) fn app_with_max_mcp_body(
                     "status": "ok",
                     "version": env!("CARGO_PKG_VERSION"),
                     "tools": tool_count,
+                    "tool_names": tool_names,
                     "shell_exec": allow_shell_exec,
                     "delegate": enable_delegate,
                     "web_lead": state.manager.enable_web_lead,

@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, model::*, service::RequestContext};
+use rmcp::service::{Peer, RequestContext};
+use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, model::*};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use tokio_util::sync::CancellationToken;
@@ -47,7 +48,7 @@ pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked too
 
 pub const DELEGATE_INSTRUCTIONS: &str = " Delegation mode is enabled: worker sessions call get_pending_task and report_task_done. Local host clients may orchestrate with batch_submit, batch_status, batch_wait, and batch_cancel; batch orchestration tools are hidden from Gemini Web origins.";
 
-pub const WEB_LEAD_INSTRUCTIONS: &str = " You are the Web Lead orchestrator (NOT a swarm worker). Never claim tasks. Read-only code tools work directly on the main repo even while a swarm is active, or pass an active worker task_id to read-only inspect that worker's isolated worktree. Dispatch parallel or single subtasks via batch_submit (always isolated; pass workspace_root to target another repo without switching the gateway root). Use batch_list to discover active/recent batches, batch_wait (up to 25s) to monitor progress, and yield back to the user whenever recommended_next_action == \"yield_to_user\". Use workspace_switch only when idle if changing the default root is explicitly needed.";
+pub const WEB_LEAD_INSTRUCTIONS: &str = " You are the Web Lead orchestrator (NOT a swarm worker). Never claim tasks. Read-only code tools work directly on the main repo even while a swarm is active, or pass an active worker task_id to read-only inspect that worker's isolated worktree. Dispatch parallel or single subtasks via batch_submit (always isolated; pass workspace_root to target another repo without switching the gateway root). Use batch_list to discover active/recent batches, and batch_wait with wake_on=\"terminal\" (default) to avoid empty wakeups; it uses MCP Progress heartbeats for waits up to 90s when supported and otherwise falls back to 14s. Yield back to the user whenever recommended_next_action == \"yield_to_user\". Use workspace_switch only when idle if changing the default root is explicitly needed.";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ToolOptions {
@@ -124,7 +125,7 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
             ),
             definition::<CodeContextArgs>(
                 "code_context",
-                "Combine bounded workspace evidence in one read-only call: symbols, literal query matches, and explicitly selected file fragments. Returns versioned JSON with provenance and a request-bound continuation cursor.",
+                "Deterministic read-only evidence in one call. Supply explicit anchors with patterns (regex), symbols, and/or paths (optionally path:start-end or path#symbol); natural-language queries are rejected. Returns compact workspace/symbol/match evidence by default, inline fragments only when requested or symbol hits converge, and versioned JSON with provenance, strict max_bytes budgeting, and a request-bound continuation cursor.",
                 true,
             )
             .with_raw_output_schema(Arc::new(code_context_output_schema())),
@@ -236,12 +237,18 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
                 ),
                 delegated::<BatchStatusArgs>(
                     "batch_status",
-                    "Swarm orchestration: read bounded batch summary, item states, failures and completed report previews without repeatedly downloading full reports.",
+                    "Swarm orchestration: read bounded batch summary, item states, failures and completed report previews. Pass next_page_cursor as page_cursor to continue a truncated snapshot.",
                     true,
                 ),
+                delegated::<BatchConcurrencyAdviceArgs>(
+                    "batch_concurrency_advice",
+                    "Swarm orchestration: validate an inline manifest and return read-only concurrency advice from DAG width, exclusive groups, overlapping writes, model-tier ceilings, and active model cooldowns. Never modifies the manifest or submits a batch.",
+                    true,
+                )
+                .with_raw_output_schema(Arc::new(batch_advice_output_schema())),
                 delegated::<BatchWaitArgs>(
                     "batch_wait",
-                    "Swarm orchestration: long-poll for the next batch state change using next_token from a previous call, returning the updated summary and bounded completed results (timeout max 25s).",
+                    "Swarm orchestration: long-poll using next_token. wake_on='terminal' (default) returns only for terminal subtasks, human attention, pause, or batch completion; wake_on='any_change' returns for any state change. Uses 10s MCP Progress heartbeats to keep waits up to 90s alive when supported, with a 14s fallback when Progress is unavailable.",
                     true,
                 ),
                 delegated::<BatchCancelArgs>(
@@ -301,10 +308,16 @@ fn batch_receipt_output_schema() -> serde_json::Map<String, serde_json::Value> {
             "recommended_next_action": { "type": "string" },
             "summary": { "type": "object" },
             "metrics": { "type": "object" },
+            "merge_readiness": { "type": ["object", "null"] },
             "items": { "type": "array", "items": { "type": "object" } },
             "results": { "type": "array", "items": { "type": "object" } },
             "results_omitted": { "type": "integer", "minimum": 0 },
             "items_omitted": { "type": "integer", "minimum": 0 },
+            "changed_items": { "type": "array", "items": { "type": "object" } },
+            "changed_items_omitted": { "type": "integer", "minimum": 0 },
+            "resync_required": { "type": "boolean" },
+            "suggested_timeout_ms": { "type": "integer", "minimum": 100 },
+            "next_page_cursor": { "type": "string" },
             "next_token": { "type": "string" },
             "timed_out": { "type": "boolean" },
             "batch": { "type": "object" },
@@ -316,6 +329,59 @@ fn batch_receipt_output_schema() -> serde_json::Map<String, serde_json::Value> {
     })
     .as_object()
     .expect("batch receipt schema is an object")
+    .clone()
+}
+
+fn batch_advice_output_schema() -> serde_json::Map<String, serde_json::Value> {
+    serde_json::json!({
+        "type": "object",
+        "required": [
+            "schema_version", "read_only", "applied", "task_count", "dependency_depth",
+            "dag_width", "effective_width", "requested_max_parallel",
+            "recommended_max_parallel", "exclusive_groups", "write_conflicts",
+            "model_tiers", "blocked_tasks", "active_cooldowns", "policy", "reasons"
+        ],
+        "properties": {
+            "ok": { "type": "boolean" },
+            "message": { "type": "string" },
+            "schema_version": { "const": 1 },
+            "read_only": { "const": true },
+            "applied": { "const": false },
+            "task_count": { "type": "integer", "minimum": 1 },
+            "dependency_depth": { "type": "integer", "minimum": 1 },
+            "dag_width": { "type": "integer", "minimum": 0 },
+            "effective_width": { "type": "integer", "minimum": 0 },
+            "requested_max_parallel": { "type": "integer", "minimum": 1 },
+            "recommended_max_parallel": { "type": "integer", "minimum": 0 },
+            "global_ceiling": { "type": "integer", "minimum": 1 },
+            "model_ceiling": { "type": "integer", "minimum": 0 },
+            "cooldown_ceiling": { "type": "integer", "minimum": 0 },
+            "exclusive_groups": { "type": "array", "items": { "type": "object" } },
+            "write_conflicts": { "type": "array", "items": { "type": "object" } },
+            "model_tiers": { "type": "array", "items": { "type": "object" } },
+            "blocked_tasks": { "type": "array", "items": { "type": "string" } },
+            "active_cooldowns": {
+                "type": "object",
+                "additionalProperties": { "type": "integer", "minimum": 1 }
+            },
+            "policy": { "type": "object" },
+            "reasons": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["code", "message"],
+                    "properties": {
+                        "code": { "type": "string" },
+                        "message": { "type": "string" }
+                    },
+                    "additionalProperties": false
+                }
+            }
+        },
+        "additionalProperties": true
+    })
+    .as_object()
+    .expect("batch advice output schema is an object")
     .clone()
 }
 
@@ -387,7 +453,12 @@ fn is_mutation_or_exec_tool(name: &str) -> bool {
 fn is_batch_orchestration_tool(name: &str) -> bool {
     matches!(
         name,
-        "batch_submit" | "batch_status" | "batch_wait" | "batch_cancel" | "batch_list"
+        "batch_submit"
+            | "batch_status"
+            | "batch_concurrency_advice"
+            | "batch_wait"
+            | "batch_cancel"
+            | "batch_list"
     )
 }
 
@@ -407,6 +478,23 @@ struct HeartbeatGuard {
     finished: bool,
 }
 
+#[derive(Clone)]
+pub(super) struct ProgressReporter {
+    token: ProgressToken,
+    peer: Peer<RoleServer>,
+}
+
+impl ProgressReporter {
+    async fn notify(&self, progress: f64, message: &str) {
+        let _ = self
+            .peer
+            .notify_progress(
+                ProgressNotificationParam::new(self.token.clone(), progress).with_message(message),
+            )
+            .await;
+    }
+}
+
 impl HeartbeatGuard {
     fn start(bus: Arc<TaskBus>, tool_name: String, requested: Option<String>) -> Self {
         let task_id = bus.start_tool(&tool_name, requested.as_deref());
@@ -418,13 +506,15 @@ impl HeartbeatGuard {
             finished: false,
         }
     }
-    fn finish(mut self, ok: bool) {
+    fn finish(mut self, ok: bool, request_bytes: u64, response_bytes: u64) {
         self.finished = true;
-        self.bus.finish_tool(
+        self.bus.finish_tool_io(
             self.task_id.as_deref(),
             &self.tool_name,
             ok,
             self.started.elapsed().as_millis() as u64,
+            request_bytes,
+            response_bytes,
         );
     }
 }
@@ -642,9 +732,20 @@ impl McpServer {
 
     async fn guarded_call_with_role(
         &self,
+        request: CallToolRequestParams,
+        client_cancel: CancellationToken,
+        role: RequestRole,
+    ) -> Result<CallToolResponse, McpError> {
+        self.guarded_call_with_role_and_progress(request, client_cancel, role, None)
+            .await
+    }
+
+    async fn guarded_call_with_role_and_progress(
+        &self,
         mut request: CallToolRequestParams,
         client_cancel: CancellationToken,
         role: RequestRole,
+        progress: Option<ProgressReporter>,
     ) -> Result<CallToolResponse, McpError> {
         let name = request.name.as_ref();
         if name == "shell_exec" && !self.allow_shell_exec {
@@ -736,7 +837,9 @@ impl McpServer {
                         }
                     }
                 }
-                let output = batch_tools::call(self.local_port, role, request, client_cancel).await;
+                let output =
+                    batch_tools::call(self.local_port, role, request, client_cancel, progress)
+                        .await;
                 return Ok(output.into_result().into());
             }
             if name == "workspace_switch" {
@@ -1075,6 +1178,9 @@ impl McpServer {
             }
         };
         let tool_bus = core.task_bus();
+        let request_bytes = serde_json::to_vec(&request)
+            .map(|encoded| encoded.len() as u64)
+            .unwrap_or(0);
         let heartbeat = if !skip_heartbeat && let Some(bus) = tool_bus.clone() {
             let name = request.name.to_string();
             let requested = requested_task_id.clone();
@@ -1161,7 +1267,10 @@ impl McpServer {
             ),
         };
         if let Some(hb) = heartbeat {
-            hb.finish(!tool_output.is_error);
+            let response_bytes = serde_json::to_vec(&tool_output.clone().into_result())
+                .map(|encoded| encoded.len() as u64)
+                .unwrap_or(0);
+            hb.finish(!tool_output.is_error, request_bytes, response_bytes);
         }
         if is_report_done && let Some(bus) = &tool_bus {
             let response_task_id = tool_output
@@ -1190,6 +1299,7 @@ impl McpServer {
     }
 }
 
+#[derive(Clone)]
 struct ToolOutput {
     content: Vec<ContentBlock>,
     is_error: bool,
@@ -1431,7 +1541,15 @@ impl ServerHandler for McpServer {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let role = self.request_role(&context);
-        self.guarded_call_with_role(request, context.ct, role).await
+        let progress = context
+            .meta
+            .get_progress_token()
+            .map(|token| ProgressReporter {
+                token,
+                peer: context.peer.clone(),
+            });
+        self.guarded_call_with_role_and_progress(request, context.ct, role, progress)
+            .await
     }
 }
 

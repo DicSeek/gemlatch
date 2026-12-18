@@ -27,6 +27,20 @@ use tokio_util::sync::CancellationToken;
 const HEAD_BYTES: usize = 8 * 1024;
 const CLEANUP_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// Start a noninteractive Git command even when the caller has no console.
+pub fn background_git() -> std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        let mut command = std::process::Command::new("git");
+        command.creation_flags(CREATE_NO_WINDOW);
+        command
+    }
+    #[cfg(not(windows))]
+    std::process::Command::new("git")
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CaptureMode {
     #[default]
@@ -321,7 +335,7 @@ mod platform {
         SetInformationJobObject,
     };
     use windows_sys::Win32::System::Threading::{
-        CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
     };
 
     use super::*;
@@ -336,6 +350,30 @@ mod platform {
             drop(self.job.take());
             Ok(())
         }
+    }
+
+    fn creation_flags(command: &Command) -> u32 {
+        // Tokio replaces the flags at spawn. Keep cmd attached for chcp.
+        let program = std::path::Path::new(command.as_std().get_program());
+        match program.file_name() {
+            Some(name)
+                if name.eq_ignore_ascii_case("git") || name.eq_ignore_ascii_case("git.exe") =>
+            {
+                CREATE_SUSPENDED | CREATE_NO_WINDOW
+            }
+            _ => CREATE_SUSPENDED,
+        }
+    }
+
+    #[test]
+    fn git_runs_without_console_while_cmd_keeps_its_code_page() {
+        for program in ["git", r"C:\Program Files\Git\cmd\GIT.EXE"] {
+            assert_eq!(
+                creation_flags(&Command::new(program)),
+                CREATE_SUSPENDED | CREATE_NO_WINDOW
+            );
+        }
+        assert_eq!(creation_flags(&Command::new("cmd.exe")), CREATE_SUSPENDED);
     }
 
     // OwnedHandle's destructor supplies the kill-on-close RAII semantics even
@@ -363,9 +401,7 @@ mod platform {
         }
         let guard = TreeGuard { job: Some(job) };
         // The primary thread must not execute user code before assignment.
-        // Do not request CREATE_NO_WINDOW: it detaches cmd from a console and
-        // makes chcp ineffective, leaving redirected built-in output in OEM/ACP.
-        command.creation_flags(CREATE_SUSPENDED);
+        command.creation_flags(creation_flags(command));
         let child = command.spawn()?;
         let process = child
             .raw_handle()

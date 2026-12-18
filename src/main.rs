@@ -388,6 +388,7 @@ async fn main() {
                 max_acceptance_retries: args.max_acceptance_retries,
                 template: args.template,
                 context_files: args.context_files,
+                auto_context: false,
                 attachments: args.attachments,
                 attach_any: args.attach_any,
                 review_feedback: args.review_feedback,
@@ -497,6 +498,7 @@ async fn main() {
                 ui_mode: args.ui_mode,
                 web_model: args.web_model,
                 output: args.output,
+                skill_output: args.skill_output,
                 dry_run: args.dry_run,
                 force: args.force,
             });

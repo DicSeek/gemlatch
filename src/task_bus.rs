@@ -149,6 +149,8 @@ pub struct AcceptanceCommandResult {
     pub timed_out: bool,
     pub duration_ms: u64,
     pub output_tail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<crate::verification_cache::VerificationReceipt>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -241,6 +243,8 @@ pub struct TaskRecord {
     #[serde(default)]
     pub context_files: Vec<String>,
     #[serde(default)]
+    pub auto_context: bool,
+    #[serde(default)]
     pub allowed_write_globs: Vec<String>,
     #[serde(default)]
     pub forbidden_paths: Vec<String>,
@@ -289,6 +293,8 @@ pub struct SubmitTaskRequest {
     pub template: Option<TaskTemplate>,
     #[serde(default)]
     pub context_files: Vec<String>,
+    #[serde(default)]
+    pub auto_context: bool,
     #[serde(default)]
     pub allowed_write_globs: Vec<String>,
     #[serde(default)]
@@ -364,12 +370,18 @@ pub struct McpHeartbeat {
     #[serde(default)]
     pub total_tool_duration_ms: u64,
     #[serde(default)]
+    pub mcp_request_bytes: u64,
+    #[serde(default)]
+    pub mcp_response_bytes: u64,
+    #[serde(default)]
     pub acceptance_in_flight: usize,
     #[serde(default)]
     pub acceptance_started_unix: u64,
     pub total_calls_for_task: u64,
     pub last_tool_name: Option<String>,
     pub last_activity_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_successful_business_tool_at: Option<String>,
     pub recent_tools: Vec<ToolTrace>,
 }
 
@@ -904,6 +916,7 @@ impl TaskBus {
                 .filter(|t| t.is_read_only())
                 .map(|_| generate_nonce()),
             context_files: req.context_files,
+            auto_context: req.auto_context,
             allowed_write_globs: req.allowed_write_globs,
             forbidden_paths: req.forbidden_paths,
             isolation_branch,
@@ -1534,6 +1547,18 @@ impl TaskBus {
         ok: bool,
         duration_ms: u64,
     ) {
+        self.finish_tool_io(task_id, tool_name, ok, duration_ms, 0, 0);
+    }
+
+    pub(crate) fn finish_tool_io(
+        &self,
+        task_id: Option<&str>,
+        tool_name: &str,
+        ok: bool,
+        duration_ms: u64,
+        request_bytes: u64,
+        response_bytes: u64,
+    ) {
         let mut guard = self.state.lock().expect("task bus mutex poisoned");
         guard.total_in_flight = guard.total_in_flight.saturating_sub(1);
         let Some(id) = task_id else {
@@ -1547,8 +1572,15 @@ impl TaskBus {
         heartbeat.completed_calls = heartbeat.completed_calls.saturating_add(1);
         heartbeat.total_tool_duration_ms =
             heartbeat.total_tool_duration_ms.saturating_add(duration_ms);
+        heartbeat.mcp_request_bytes = heartbeat.mcp_request_bytes.saturating_add(request_bytes);
+        heartbeat.mcp_response_bytes = heartbeat.mcp_response_bytes.saturating_add(response_bytes);
         heartbeat.last_tool_name = Some(tool_name.to_owned());
         heartbeat.last_activity_at = Some(timestamp.clone());
+        if ok && !matches!(tool_name, "get_pending_task" | "report_task_done") {
+            heartbeat
+                .first_successful_business_tool_at
+                .get_or_insert_with(|| timestamp.clone());
+        }
         heartbeat.recent_tools.push(ToolTrace {
             tool: tool_name.to_owned(),
             ok,
@@ -1713,6 +1745,7 @@ mod tests {
             max_acceptance_retries: None,
             template: None,
             context_files: vec!["src/main.rs".into()],
+            auto_context: false,
             allowed_write_globs: vec![],
             forbidden_paths: vec![],
             managed: None,
@@ -2022,6 +2055,33 @@ mod tests {
         let snap = bus.get_task(&task.task_id).unwrap();
         assert_eq!(snap.mcp_heartbeat.completed_calls, 2);
         assert_eq!(snap.mcp_heartbeat.total_tool_duration_ms, 50);
+    }
+
+    #[test]
+    fn heartbeat_records_first_successful_business_tool_not_lifecycle_or_failure() {
+        let root = tempdir().unwrap();
+        let bus = TaskBus::load(root.path()).unwrap();
+        let task = bus.submit_task(sample_req("Analyze", false)).unwrap();
+        bus.claim_pending_task(None).unwrap();
+        for (tool, ok) in [
+            ("get_pending_task", true),
+            ("code_search", false),
+            ("report_task_done", true),
+        ] {
+            bus.start_tool(tool, Some(&task.task_id));
+            bus.finish_tool(Some(&task.task_id), tool, ok, 1);
+        }
+        let read_heartbeat = || bus.get_task(&task.task_id).unwrap().mcp_heartbeat;
+        assert!(read_heartbeat().first_successful_business_tool_at.is_none());
+        bus.start_tool("batch_read", Some(&task.task_id));
+        bus.finish_tool(Some(&task.task_id), "batch_read", true, 1);
+        let first = read_heartbeat().first_successful_business_tool_at;
+        assert!(first.is_some());
+        bus.start_tool("code_search", Some(&task.task_id));
+        bus.finish_tool(Some(&task.task_id), "code_search", true, 1);
+        let heartbeat = read_heartbeat();
+        assert_eq!(heartbeat.first_successful_business_tool_at, first);
+        assert_eq!(heartbeat.completed_calls, 5);
     }
 
     #[test]

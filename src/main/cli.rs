@@ -145,9 +145,9 @@ pub(super) struct InstallRuleArgs {
     /// Defaults to global for Antigravity, Claude Code, and Codex; project for Cursor.
     #[arg(long, value_enum)]
     pub(super) scope: Option<RuleScope>,
-    /// `always_on` loads the rule in every conversation (default). `skill` installs an on-demand
-    /// SKILL.md that is only loaded when the user explicitly asks for GemLatch delegation.
-    #[arg(long, value_enum, default_value_t = RuleMode::AlwaysOn)]
+    /// `hybrid` (default) installs a concise resident rule plus the full on-demand SKILL.md.
+    /// `always_on` keeps the legacy full rule; `skill` installs only the on-demand skill.
+    #[arg(long, value_enum, default_value_t = RuleMode::Hybrid)]
     pub(super) mode: RuleMode,
     /// Project directory for project scope (defaults to the working directory).
     #[arg(long)]
@@ -162,6 +162,9 @@ pub(super) struct InstallRuleArgs {
     /// Override the destination file.
     #[arg(long)]
     pub(super) output: Option<PathBuf>,
+    /// Override the SKILL.md destination (required with --output in hybrid mode).
+    #[arg(long)]
+    pub(super) skill_output: Option<PathBuf>,
     /// Print the destination and rendered rule without writing.
     #[arg(long)]
     pub(super) dry_run: bool,

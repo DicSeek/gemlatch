@@ -33,10 +33,18 @@ pub struct CodeSearchArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CodeContextArgs {
-    pub query: String,
+    /// Explicit regular-expression anchors. Natural-language questions are
+    /// intentionally not accepted because they cannot be searched
+    /// deterministically.
+    pub patterns: Option<Vec<String>>,
+    /// Explicit symbol names to locate in Rust/TypeScript/TSX outlines.
+    pub symbols: Option<Vec<String>>,
+    /// Optional workspace-relative files or directories. A path may carry a
+    /// fragment anchor such as `src/auth.rs:18-72` or
+    /// `src/auth.rs#authenticate`.
+    pub paths: Option<Vec<String>>,
     pub subpath: Option<String>,
     pub include: Option<Vec<String>>,
-    pub paths: Option<Vec<String>>,
     pub max_bytes: Option<usize>,
     pub cursor: Option<String>,
 }
@@ -180,6 +188,23 @@ pub struct BatchStatusArgs {
     pub batch_id: String,
     /// Include bounded summaries and artifact paths for finished tasks (default true).
     pub include_results: Option<bool>,
+    /// Opaque next_page_cursor from a truncated response. If the batch changes,
+    /// a continuation expires; start a new status request without a cursor.
+    pub page_cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BatchConcurrencyAdviceArgs {
+    /// Inline batch manifest object to validate and analyze without submitting it.
+    pub manifest: serde_json::Value,
+    /// Optional proposed parallelism cap (1..=8). The advice never changes it.
+    pub max_parallel: Option<usize>,
+    /// Optional base_ref considered by manifest validation.
+    pub base_ref: Option<String>,
+    /// Optional target workspace root, resolved with the same boundary checks as batch_submit.
+    #[serde(default)]
+    pub workspace_root: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -189,8 +214,30 @@ pub struct BatchWaitArgs {
     pub batch_id: String,
     /// Omit on the first call. Pass the returned token on later calls to wait for the next state change.
     pub after_token: Option<String>,
-    /// Maximum long-poll duration, capped at 25000 ms.
+    /// Maximum long-poll duration. Defaults to 60000 ms when the host negotiates
+    /// MCP Progress (heartbeat every 10s) and 14000 ms otherwise.
     pub timeout_ms: Option<u64>,
+    /// "terminal" (default) wakes only for terminal subtasks, human attention,
+    /// pause, or batch completion; "any_change" wakes on any state change.
+    #[serde(default)]
+    pub wake_on: Option<BatchWakeOn>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchWakeOn {
+    #[default]
+    Terminal,
+    AnyChange,
+}
+
+impl BatchWakeOn {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Terminal => "terminal",
+            Self::AnyChange => "any_change",
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
