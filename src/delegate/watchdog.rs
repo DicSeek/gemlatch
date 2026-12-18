@@ -812,7 +812,10 @@ pub(super) async fn execute_prepared(
     } else {
         None
     };
-    let reuse_session = if !opts.continue_chat && opts.persist_session {
+    // A cross-review must run in its own clean session: reusing a previous
+    // delegate tab would let the review conversation overwrite the primary
+    // session's chat_url in the shared session file.
+    let reuse_session = if !opts.continue_chat && opts.persist_session && !opts.cross_review {
         workspace_root.as_deref().and_then(load_session)
     } else {
         None
