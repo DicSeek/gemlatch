@@ -2667,7 +2667,10 @@ async fn doctor_subcommand_reports_all_states_and_formats() {
 #[tokio::test]
 async fn doctor_reports_gemini_language_without_failing_on_non_english_ui() {
     let gw = GatewayGuard::spawn(true).await;
-    for (lang, expected) in [("en-US", "pass"), ("zh-CN", "warn")] {
+    // English and Chinese are fully supported (localized DOM selectors), so
+    // doctor reports pass for both. A third language is unsupported and only
+    // warns (never fails), which is what this test verifies.
+    for (lang, expected) in [("en-US", "pass"), ("zh-CN", "pass"), ("ja-JP", "warn")] {
         let (cdp_port, _) =
             spawn_mock_chrome(gw.port, gw.key.clone(), MockMode::DoctorLanguage(lang)).await;
         let args = vec![
