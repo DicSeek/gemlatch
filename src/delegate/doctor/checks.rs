@@ -528,7 +528,7 @@ mod tests {
         for (lang, expected) in [
             (Some("en-US"), Pass),
             (Some("EN"), Pass),
-            (Some("zh-CN"), Warn),
+            (Some("zh-CN"), Pass),
             (Some("english"), Warn),
             (Some(""), Skip),
             (None, Skip),

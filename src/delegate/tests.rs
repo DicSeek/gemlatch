@@ -159,6 +159,7 @@ async fn select_or_open_leased_tab_attaches_to_matching_tab_url_or_errors_cleanl
         port,
         &targets,
         None,
+        None,
         true,
         Some("https://gemini.google.com/app/abc123"),
         &selectors,
@@ -177,6 +178,7 @@ async fn select_or_open_leased_tab_attaches_to_matching_tab_url_or_errors_cleanl
     let Err(err) = select_or_open_leased_tab(
         port,
         &targets,
+        None,
         None,
         true,
         Some("https://gemini.google.com/app/missing999"),
