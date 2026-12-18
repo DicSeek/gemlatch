@@ -983,7 +983,8 @@ pub(super) async fn execute_prepared(
         Ok(quad) => quad,
         Err(err) => {
             handle_dispatch_error(&opts, &task_id, true).await;
-            return Err(DelegateError::new(DelegateErrorKind::CdpUnavailable, err));
+            return Err(DelegateError::new(DelegateErrorKind::CdpUnavailable, err)
+                .with_send_phase("not_sent"));
         }
     };
     let Some(ws_url) = target.web_socket_debugger_url.as_deref() else {
@@ -994,7 +995,8 @@ pub(super) async fn execute_prepared(
         return Err(DelegateError::new(
             DelegateErrorKind::CdpUnavailable,
             "selected Chrome tab has no webSocketDebuggerUrl",
-        ));
+        )
+        .with_send_phase("not_sent"));
     };
     let pause = opts.dispatch_paused.clone().unwrap_or_default();
     let ui_lock_started = Instant::now();
@@ -1063,7 +1065,8 @@ pub(super) async fn execute_prepared(
             return Err(DelegateError::new(
                 DelegateErrorKind::CdpUnavailable,
                 format!("failed to acquire CDP UI dispatch lock: {err}"),
-            ));
+            )
+            .with_send_phase("not_sent"));
         }
     };
     let ui_hold_started = Instant::now();
@@ -1080,8 +1083,9 @@ pub(super) async fn execute_prepared(
             handle_dispatch_error(&opts, &task_id, true).await;
             return Err(DelegateError::new(
                 DelegateErrorKind::CdpUnavailable,
-                format!("CDP connect failed: {err}"),
-            ));
+                redactor.redact(TextKind::Source, &format!("CDP connect failed: {err}")),
+            )
+            .with_send_phase("not_sent"));
         }
     };
     let connect_ms = connect_started.elapsed().as_millis() as u64;
@@ -1169,7 +1173,11 @@ pub(super) async fn execute_prepared(
             }
             drop(ui_guard);
             let bound = gemini_tab_urls_match(&url, &page.current_url);
-            let safe_preview = if bound {
+            let safe_preview = if bound
+                && matches!(
+                    page.web_meta.send_phase.as_deref(),
+                    Some("sent" | "send_state_unknown")
+                ) {
                 last_reply_preview.as_str()
             } else {
                 ""
@@ -1196,7 +1204,7 @@ pub(super) async fn execute_prepared(
                 dispatch_wait_started,
             ));
         }
-        Some(Err(StartError::Delegate(err))) => {
+        Some(Err(StartError::Delegate(mut err))) => {
             if super::batch::is_blocking_batch_exit(err.kind.exit_code())
                 && let Some(pause) = &opts.dispatch_paused
             {
@@ -1212,6 +1220,10 @@ pub(super) async fn execute_prepared(
                 let _ = close_tab(opts.cdp_port, &target.id, Duration::from_secs(2)).await;
             }
             handle_dispatch_error(&opts, &task_id, false).await;
+            if page.web_meta.send_phase.is_none() && err.send_phase.is_none() {
+                err = err.with_send_phase("not_sent");
+            }
+            err.message = redactor.redact(TextKind::Source, &err.message);
             return Err(err);
         }
     };
@@ -1319,6 +1331,9 @@ impl DelegatePage<'_> {
         });
         let fresh_url = required_chat.is_none();
         let selected_url = current_url.clone();
+        let expected_url = required_chat
+            .or((fresh_url && is_fresh_gemini_app_url(&selected_url))
+                .then_some(selected_url.as_str()));
         let ready_timeout = resolve_ready_timeout();
         let ready_deadline = Instant::now() + ready_timeout;
         let has_gates = opts.ui_mode.is_some() || !opts.web_model_candidates.is_empty();
@@ -1356,12 +1371,9 @@ impl DelegatePage<'_> {
                     last_reply_preview: probe.last_reply_preview,
                 });
             }
-            if let Some(expected) = required_chat
-                .or((fresh_url && is_fresh_gemini_app_url(&selected_url))
-                    .then_some(selected_url.as_str()))
-                && probe.input_ready
-                && !gemini_tab_urls_match(&probe.url, expected)
-            {
+            let url_matches =
+                expected_url.is_none_or(|expected| gemini_tab_urls_match(&probe.url, expected));
+            if probe.input_ready && !url_matches {
                 return Err(StartError::from_dom(DomError::DispatchBlocked(
                     "target conversation changed while waiting for the browser lock",
                 )));
@@ -1374,7 +1386,7 @@ impl DelegatePage<'_> {
                     .with_send_phase("not_sent"),
                 ));
             }
-            if !probe.url.is_empty() {
+            if url_matches && !probe.url.is_empty() {
                 current_url.clone_from(&probe.url);
             }
             let fresh_chat_ok =
@@ -1385,7 +1397,15 @@ impl DelegatePage<'_> {
             let page_complete = probe.ready_state.is_empty() || probe.ready_state == "complete";
             let page_interactive = probe.ready_state == "interactive";
 
-            if probe.input_ready && !probe.generating && fresh_chat_ok {
+            let editor_ready =
+                probe.input_ready && !probe.generating && fresh_chat_ok && url_matches;
+            if !editor_ready || !page_complete {
+                complete_without_gates_since = None;
+            }
+            if !editor_ready || !page_interactive {
+                interactive_ready_streak = 0;
+            }
+            if editor_ready {
                 if page_complete {
                     if gates_mounted {
                         let baseline = ReplyBaseline::from(&probe);
@@ -1415,22 +1435,45 @@ impl DelegatePage<'_> {
                         break baseline;
                     }
                 }
-            } else {
-                interactive_ready_streak = 0;
             }
             if Instant::now() >= ready_deadline {
-                return Err(StartError::Delegate(DelegateError::new(
+                if !url_matches {
+                    return Err(StartError::from_dom(DomError::DispatchBlocked(
+                        "target conversation changed; reopen the exact Gemini conversation and retry",
+                    )));
+                }
+                let (reason, recovery) = if probe.generating {
+                    (
+                        "Gemini Web did not finish a possible previous reply",
+                        "Wait for Gemini to finish in the same conversation before retrying.",
+                    )
+                } else if editor_ready && !gates_mounted {
+                    (
+                        "Gemini Web could not observe the required mode or model controls",
+                        "Check the selected conversation and mode before retrying.",
+                    )
+                } else {
+                    (
+                        "Gemini Web input box did not become ready",
+                        "Confirm the intended tab has an empty, ready editor and retry.",
+                    )
+                };
+                let mut error = DelegateError::new(
                     DelegateErrorKind::CdpUnavailable,
                     format!(
-                        "Gemini Web input box did not become ready within {}s (ready_state={:?}, input_ready={}, ui_mode={:?}, web_model={:?}, url={:?})",
+                        "{reason} within {}s (ready_state={:?}, input_ready={}, generating={}, ui_mode_detected={}, web_model_detected={}). {recovery}",
                         ready_timeout.as_secs(),
                         probe.ready_state,
                         probe.input_ready,
-                        probe.ui_mode,
-                        probe.web_model,
-                        probe.url
+                        probe.generating,
+                        probe.ui_mode.is_some(),
+                        probe.web_model.is_some(),
                     ),
-                )));
+                );
+                if probe.generating {
+                    error = error.with_send_phase("not_sent");
+                }
+                return Err(StartError::Delegate(error));
             }
             tokio::time::sleep(Duration::from_millis(400)).await;
         };
@@ -1444,7 +1487,7 @@ impl DelegatePage<'_> {
                     return Err(StartError::Delegate(DelegateError::new(
                         DelegateErrorKind::GateMismatch,
                         format!(
-                            "cannot verify required --ui-mode '{req_mode}' on --continue tab (saved session ui_mode: {saved_mode:?}); start a fresh tab with --new-chat"
+                            "cannot verify required --ui-mode '{req_mode}' on --continue tab: the page exposes no active mode and there is no matching saved mode for this conversation; verify the original tab shows the requested mode before retrying"
                         ),
                     )));
                 }
