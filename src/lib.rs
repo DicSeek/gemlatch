@@ -1,5 +1,6 @@
 pub mod budgets;
 pub mod cdp;
+pub mod chat_cleanup;
 pub mod clock;
 pub mod delegate;
 pub mod exec;

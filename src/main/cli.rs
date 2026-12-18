@@ -119,6 +119,61 @@ pub(super) enum Commands {
     Doctor(DoctorArgs),
     /// Install a GemLatch delegation rule for Antigravity, Claude Code, or Cursor.
     InstallRule(InstallRuleArgs),
+    /// Safely manage Gemini Web chat conversations.
+    Chat {
+        #[command(subcommand)]
+        action: ChatAction,
+    },
+    #[command(hide = true)]
+    CleanupChat(CleanupChatArgs),
+}
+
+#[derive(Args)]
+pub(super) struct CleanupChatArgs {
+    #[arg(long)]
+    pub(super) chat_id: String,
+    #[arg(long, default_value_t = 0)]
+    pub(super) delay_sec: u64,
+    #[arg(long, default_value_t = 9222)]
+    pub(super) cdp_port: u16,
+    #[arg(long, default_value_t = 3006)]
+    pub(super) port: u16,
+    #[arg(long)]
+    pub(super) reset_tab_id: Option<String>,
+    #[arg(long)]
+    pub(super) session_file: Option<PathBuf>,
+    #[arg(long)]
+    pub(super) session_mtime_secs: Option<u64>,
+    #[arg(long)]
+    pub(super) log_file: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+pub(super) enum ChatAction {
+    /// Delete one Gemini conversation by exact chat id or URL (never by title).
+    Delete(ChatDeleteArgs),
+}
+
+#[derive(Args)]
+pub(super) struct ChatDeleteArgs {
+    /// Exact Gemini conversation id from https://gemini.google.com/app/<id>.
+    #[arg(long, conflicts_with = "url")]
+    pub(super) chat_id: Option<String>,
+    /// Gemini conversation URL (https://gemini.google.com/app/<id>).
+    #[arg(long, conflicts_with = "chat_id")]
+    pub(super) url: Option<String>,
+    /// Local Chrome DevTools Protocol (CDP) port.
+    #[arg(long, default_value_t = 9222)]
+    pub(super) cdp_port: u16,
+    /// Local gemlatch gateway port (used for the active-task guard).
+    #[arg(long, default_value_t = 3006)]
+    pub(super) port: u16,
+    /// Skip the active-task guard (busy/generating/draft checks still apply).
+    #[arg(long)]
+    pub(super) force: bool,
+    /// After deletion, if this CDP tab id was showing the chat, navigate it back to a blank new chat.
+    #[arg(long)]
+    pub(super) reset_tab_id: Option<String>,
 }
 
 #[derive(Args)]
@@ -303,6 +358,10 @@ pub(super) struct DelegateArgs {
     /// Overall delegation timeout in seconds.
     #[arg(long, default_value_t = 600)]
     pub(super) timeout_sec: u64,
+    /// After a completed task, safely delete this chat after the given delay (seconds).
+    /// Only the exact conversation id recorded by this run is eligible; 0 disables.
+    #[arg(long, default_value_t = 0)]
+    pub(super) cleanup_after_sec: u64,
     /// Retained for compatibility. An Allow/Deny card always triggers an immediate exit.
     #[arg(long, default_value_t = 180)]
     pub(super) approval_timeout_sec: u64,

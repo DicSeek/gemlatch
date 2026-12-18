@@ -306,6 +306,8 @@ pub struct DelegateOptions {
     pub review_timeout_sec: u64,
     pub fail_on_review_blocker: bool,
     pub persist_session: bool,
+    #[serde(default)]
+    pub cleanup_after_sec: u64,
     pub batch_id: Option<String>,
     pub batch_index: Option<usize>,
     pub allowed_write_globs: Vec<String>,
@@ -669,6 +671,9 @@ pub fn emit_error_json(err: &DelegateError) -> String {
 
 pub async fn run_delegate(opts: DelegateOptions) -> i32 {
     let format = opts.format;
+    let cleanup_after_sec = opts.cleanup_after_sec;
+    let cleanup_port = opts.port;
+    let cleanup_cdp_port = opts.cdp_port;
     let minimum = if opts.detach { 112 } else { 40 };
     if opts.max_stdout_bytes < minimum {
         eprintln!("--max-stdout-bytes must be at least {minimum} including the newline");
@@ -682,6 +687,28 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
     };
     match result {
         Ok(Some(report)) => {
+            if cleanup_after_sec > 0 && report.status == crate::task_bus::TaskStatus::Completed {
+                if let Some(chat_url) = report.chat_url.as_deref()
+                    && let Some(chat_id) = crate::chat_cleanup::parse_chat_id_from_url(chat_url)
+                {
+                    let (session_file, log_file) =
+                        crate::chat_cleanup::workspace_cleanup_paths(report.report_path.as_deref());
+                    let session_mtime_secs = session_file
+                        .as_deref()
+                        .and_then(crate::chat_cleanup::file_mtime_secs);
+                    let schedule = crate::chat_cleanup::CleanupSchedule {
+                        chat_id: &chat_id,
+                        target_id: report.target_id.as_deref(),
+                        delay_sec: cleanup_after_sec,
+                        cdp_port: cleanup_cdp_port,
+                        port: cleanup_port,
+                        session_file: session_file.as_deref(),
+                        session_mtime_secs,
+                        log_file: log_file.as_deref(),
+                    };
+                    let _ = crate::chat_cleanup::schedule_cleanup(&schedule);
+                }
+            }
             emit_report(&report, format, max_stdout_bytes);
             report.exit_code
         }

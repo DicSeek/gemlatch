@@ -91,6 +91,8 @@ function currentWebModel(document, pickerSelectors, optionSelectors, isVisible) 
             const aria = picker.getAttribute('aria-label') || '';
             const current = aria.match(/\bcurrently\s+(.+)$/i);
             if (current?.[1]?.trim()) return current[1].normalize('NFKC').replace(/\s+/g, ' ').trim();
+            const zhCurrent = aria.match(/当前(?:模式|模型)(?:为|是)\s*[“"'「『]?([^”"'」』]+)/);
+            if (zhCurrent?.[1]?.trim()) return zhCurrent[1].normalize('NFKC').replace(/[”"'」』]+$/u, '').replace(/\s+/g, ' ').trim();
             for (const optionSelector of optionSelectors || []) {
                 for (const option of document.querySelectorAll(optionSelector)) {
                     if (!isVisible(option) || !['aria-selected', 'aria-checked'].some(attr => option.getAttribute(attr) === 'true')) continue;
@@ -105,32 +107,48 @@ function currentWebModel(document, pickerSelectors, optionSelectors, isVisible) 
     return null;
 }
 
+function normalizeModeToken(text) {
+    const raw = String(text || '').normalize('NFKC').replace(/[\u200B-\u200D\uFEFF]/g, '').trim().replace(/\s+/g, ' ');
+    if (!raw) return null;
+    const lower = raw.toLowerCase();
+    if (/(?:^|\s)(?:new chat|temporary chat)(?:\s|$)/.test(lower) || /(?:新对话|新聊天|临时对话|临时聊天|發起新對話|新對話|臨時對話)/.test(raw)) return null;
+    const simpleMap = new Map([
+        ['chat', 'chat'], ['chat mode', 'chat'], ['对话', 'chat'], ['對話', 'chat'], ['聊天', 'chat'], ['对话模式', 'chat'], ['對話模式', 'chat'], ['聊天模式', 'chat'],
+        ['task', 'task'], ['task mode', 'task'], ['任务', 'task'], ['任務', 'task'], ['任务模式', 'task'], ['任務模式', 'task'],
+    ]);
+    if (simpleMap.has(lower)) return simpleMap.get(lower);
+    const m = /^(?:(?:switch to|select|use) )?(chat|task|对话|對話|聊天|任务|任務)(?: mode|模式)?$/i.exec(raw);
+    if (m) {
+        const t = m[1].toLowerCase();
+        return (t === 'task' || t === '任务' || t === '任務') ? 'task' : 'chat';
+    }
+    return null;
+}
+
 function modeControlLabel(el) {
+    const jslog = String(el.getAttribute?.('jslog') || '');
+    if (/^370080(?:;|$)/.test(jslog)) return 'task';
+    if (/^370079(?:;|$)/.test(jslog)) return 'chat';
     const values = [el.innerText, el.getAttribute?.('aria-label'), el.getAttribute?.('title'), el.getAttribute?.('data-mode')];
     const normalizedValues = values
         .filter(Boolean)
         .map(v => String(v).normalize('NFKC').replace(/[\u200B-\u200D\uFEFF]/g, '').trim())
         .filter(Boolean);
-    for (const raw of normalizedValues) {
-        const full = raw.replace(/\s+/g, ' ').toLowerCase();
-        if (/\b(?:new chat|temporary chat)\b/.test(full)) return null;
-    }
-    const modeRe = /^(?:(?:switch to|select|use) )?(chat|task)(?: mode)?$/i;
     const badgeRe = /^(?:\(?beta\)?|\(?new\)?|\(?preview\)?|\(?experimental\)?|labs)$/i;
-    const singleLineRe = /^(?:[a-z]+_[a-z0-9_]+ )?(?:(?:switch to|select|use) )?(chat|task)(?: mode)?(?: (?:\(?beta\)?|\(?new\)?|\(?preview\)?|\(?experimental\)?|labs))?$/i;
     for (const raw of normalizedValues) {
         const full = raw.replace(/\s+/g, ' ');
-        const fullMatch = singleLineRe.exec(full);
-        if (fullMatch) return fullMatch[1].toLowerCase();
+        if (/(?:新对话|新聊天|临时对话|临时聊天|發起新對話|新對話|臨時對話)/.test(full)) return null;
+        const direct = normalizeModeToken(full);
+        if (direct) return direct;
         const lines = raw.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
         if (lines.length > 1 && lines.length <= 4) {
             let foundMode = null;
             let valid = true;
             for (const line of lines) {
-                const m = modeRe.exec(line);
+                const m = normalizeModeToken(line);
                 if (m) {
-                    if (foundMode && foundMode !== m[1].toLowerCase()) { valid = false; break; }
-                    foundMode = m[1].toLowerCase();
+                    if (foundMode && foundMode !== m) { valid = false; break; }
+                    foundMode = m;
                     continue;
                 }
                 if (badgeRe.test(line)) continue;
@@ -386,6 +404,12 @@ function isMentionChipSelected(inputSelectors, chipSelectors, target) {
                 if (el.contains?.(input)) continue;
                 if (!isVis(el) || el.closest?.('[hidden],[aria-hidden="true"],[inert]')) continue;
                 if (chipMatches(el)) return true;
+            }
+            for (const root of scope === input ? [input] : [input, scope]) {
+                for (const el of root.querySelectorAll('strong, b')) {
+                    if (!isVis(el) || el.closest?.('[hidden],[aria-hidden="true"],[inert]')) continue;
+                    if (chipMatches(el)) return true;
+                }
             }
         }
     }

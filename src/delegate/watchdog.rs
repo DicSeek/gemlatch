@@ -633,6 +633,25 @@ pub(super) async fn prepare_delegate(
             )
         })?;
 
+    // Quota preflight: if the requested model is disabled with a quota-reset label on an
+    // existing Gemini tab, stop before submitting a task, opening a tab, or creating a chat.
+    if let Some(limit_label) = crate::gemini_dom::detect_preflight_model_limit(
+        &targets,
+        &selectors,
+        &opts.web_model_candidates,
+    )
+    .await
+    {
+        return Err(DelegateError::new(
+            DelegateErrorKind::RateLimited,
+            format!(
+                "Gemini Web model {} quota limit detected: {}; no new chat was started",
+                opts.web_model_candidates.join(", "),
+                limit_label
+            ),
+        ));
+    }
+
     let mode = if opts.continue_chat {
         "continue"
     } else {
@@ -793,6 +812,11 @@ pub(super) async fn execute_prepared(
     } else {
         None
     };
+    let reuse_session = if !opts.continue_chat && opts.persist_session {
+        workspace_root.as_deref().and_then(load_session)
+    } else {
+        None
+    };
     let targets = if opts.allow_concurrent {
         list_targets(opts.cdp_port, Duration::from_secs(3))
             .await
@@ -816,6 +840,7 @@ pub(super) async fn execute_prepared(
         opts.cdp_port,
         &targets,
         session.as_ref(),
+        reuse_session.as_ref(),
         opts.continue_chat,
         opts.tab_url.as_deref(),
         &selectors,

@@ -40,6 +40,7 @@ TIMEOUT_SEC=600
 APPROVAL_TIMEOUT_SEC=180
 PORT=3006
 CDP_PORT=9222
+CLEANUP_AFTER_SEC=0
 FORCE=0
 CONCURRENT=0
 ALLOW_CROSS_ROOT=0
@@ -87,6 +88,7 @@ while [[ $# -gt 0 ]]; do
     --approval-timeout-sec) APPROVAL_TIMEOUT_SEC="$2"; shift 2 ;;
     --port) PORT="$2"; shift 2 ;;
     --cdp-port) CDP_PORT="$2"; shift 2 ;;
+    --cleanup-after-sec) CLEANUP_AFTER_SEC="$2"; shift 2 ;;
     --force) FORCE=1; shift ;;
     --allow-cross-root) ALLOW_CROSS_ROOT=1; shift ;;
     --auto-switch-workspace) AUTO_SWITCH_WORKSPACE=1; shift ;;
@@ -300,6 +302,9 @@ PY
     --max-stdout-bytes "$MAX_STDOUT_BYTES"
     --format json
   )
+  if [[ "$CLEANUP_AFTER_SEC" -gt 0 ]]; then
+    CMD+=(--cleanup-after-sec "$CLEANUP_AFTER_SEC")
+  fi
   if [[ -n "$MAX_PARALLEL" ]]; then
     CMD+=(--max-parallel "$MAX_PARALLEL")
   fi

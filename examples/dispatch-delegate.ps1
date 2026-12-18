@@ -32,6 +32,8 @@ param(
 
     [int]$MaxStdoutBytes = 3072,
 
+    [int]$CleanupAfterSec = 0,
+
     [string]$ReportPath = '',
 
     [switch]$CrossReview,
@@ -355,6 +357,9 @@ if ($isBatch) {
         '--max-stdout-bytes', $MaxStdoutBytes.ToString(),
         '--format', 'json'
     )
+    if ($CleanupAfterSec -gt 0) {
+        $baseArgs += @('--cleanup-after-sec', $CleanupAfterSec.ToString())
+    }
 
     if (-not [string]::IsNullOrWhiteSpace($TabUrl)) {
         $baseArgs += @('--continue', '--tab-url', $TabUrl.Trim())
