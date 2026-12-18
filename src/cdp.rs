@@ -46,13 +46,15 @@ impl CdpError {
             // cannot help until the user hands the space back.
             return !detail.contains("user_in_control");
         }
-        matches!(self, Self::Closed | Self::Ws(_) | Self::Timeout { .. } | Self::Ego(_))
-            || matches!(
-                self,
-                Self::Protocol(detail)
-                    if detail.contains("Cannot find default execution context")
-                        || detail.contains("Execution context was destroyed")
-            )
+        matches!(
+            self,
+            Self::Closed | Self::Ws(_) | Self::Timeout { .. } | Self::Ego(_)
+        ) || matches!(
+            self,
+            Self::Protocol(detail)
+                if detail.contains("Cannot find default execution context")
+                    || detail.contains("Execution context was destroyed")
+        )
     }
 }
 
@@ -71,9 +73,7 @@ pub struct CdpTarget {
 
 pub async fn list_targets(cdp_port: u16, timeout: Duration) -> Result<Vec<CdpTarget>, CdpError> {
     match crate::ego_bridge::resolve_driver(cdp_port).await {
-        crate::ego_bridge::ResolvedDriver::Ego => {
-            ego_list_targets().await.map_err(CdpError::Ego)
-        }
+        crate::ego_bridge::ResolvedDriver::Ego => ego_list_targets().await.map_err(CdpError::Ego),
         crate::ego_bridge::ResolvedDriver::Cdp => {
             Ok(get_json(cdp_port, "/json/list", timeout).await?)
         }
@@ -274,9 +274,7 @@ impl CdpClient {
         if let Some(rest) = ws_url.strip_prefix("ego://") {
             let space = rest.split('/').next().unwrap_or_default().trim();
             if space.is_empty() {
-                return Err(CdpError::Ego(format!(
-                    "invalid ego target URL: {ws_url}"
-                )));
+                return Err(CdpError::Ego(format!("invalid ego target URL: {ws_url}")));
             }
             let _ = space; // space name rides in the ego:// URL for diagnostics
             return Ok(Self {
@@ -505,6 +503,14 @@ impl CdpClient {
             Inner::Ws(ws) => ws.call(method, params, timeout).await,
             Inner::Ego(ego) => ego_call(ego, method, &params, timeout).await,
         }
+    }
+
+    /// True when this client talks through the ego task-space driver instead
+    /// of a raw CDP WebSocket. Callers use this to skip CDP-only flows (for
+    /// example file-chooser interception, which cannot span separate
+    /// `ego-browser` processes).
+    pub fn is_ego(&self) -> bool {
+        matches!(self.inner, Inner::Ego(_))
     }
 
     pub async fn navigate(&self, url: &str) -> Result<Value, CdpError> {
@@ -845,7 +851,10 @@ async fn ego_call(
                 }))
             }
             "Page.navigate" => {
-                let url = params.get("url").and_then(Value::as_str).unwrap_or_default();
+                let url = params
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 crate::ego_bridge::run_state(
                     "goto",
                     json!({ "url": url }),
@@ -855,9 +864,14 @@ async fn ego_call(
                 .map_err(CdpError::Ego)?;
                 Ok(json!({ "frameId": "ego", "loaderId": "ego" }))
             }
-            "Page.bringToFront" | "Page.enable" | "DOM.enable" | "Runtime.enable" => Ok(Value::Null),
+            "Page.bringToFront" | "Page.enable" | "DOM.enable" | "Runtime.enable" => {
+                Ok(Value::Null)
+            }
             "Input.insertText" => {
-                let text = params.get("text").and_then(Value::as_str).unwrap_or_default();
+                let text = params
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 crate::ego_bridge::run_state(
                     "insertText",
                     json!({ "text": text }),
@@ -868,9 +882,15 @@ async fn ego_call(
                 Ok(Value::Null)
             }
             "Input.dispatchKeyEvent" => {
-                let event_type = params.get("type").and_then(Value::as_str).unwrap_or_default();
+                let event_type = params
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 if event_type == "rawKeyDown" {
-                    let key = params.get("key").and_then(Value::as_str).unwrap_or_default();
+                    let key = params
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
                     let modifiers = params.get("modifiers").and_then(Value::as_i64).unwrap_or(0);
                     let combo = match key {
                         "Enter" => Some("Enter".to_owned()),
@@ -893,7 +913,10 @@ async fn ego_call(
                 Ok(Value::Null)
             }
             "Input.dispatchMouseEvent" => {
-                let event_type = params.get("type").and_then(Value::as_str).unwrap_or_default();
+                let event_type = params
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let x = params.get("x").and_then(Value::as_f64).unwrap_or_default();
                 let y = params.get("y").and_then(Value::as_f64).unwrap_or_default();
                 match event_type {
@@ -968,8 +991,11 @@ async fn ego_call(
                     .unwrap_or_default();
                 let node_id = params.get("nodeId").and_then(Value::as_i64);
                 if node_id.is_some_and(|id| id > 0)
-                    && let Some(selector) =
-                        ego.last_selector.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                    && let Some(selector) = ego
+                        .last_selector
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
                 {
                     crate::ego_bridge::run_state(
                         "setInputFiles",
@@ -992,10 +1018,12 @@ async fn ego_call(
     let request_timeout = timeout + Duration::from_secs(30);
     tokio::time::timeout(request_timeout, run)
         .await
-        .unwrap_or_else(|_| Err(CdpError::Timeout {
-            method: format!("{method} (ego)"),
-            timeout_ms: request_timeout.as_millis() as u64,
-        }))
+        .unwrap_or_else(|_| {
+            Err(CdpError::Timeout {
+                method: format!("{method} (ego)"),
+                timeout_ms: request_timeout.as_millis() as u64,
+            })
+        })
 }
 
 fn fail_all_pending(pending: &PendingMap) {

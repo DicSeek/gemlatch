@@ -289,7 +289,8 @@ pub async fn current_page_url(_space: &str) -> Result<String, String> {
 /// Navigate the ego task-space page to a URL (used by the ego driver's
 /// `open_tab` implementation).
 pub async fn navigate_page(_space: &str, url: &str) -> Result<(), String> {
-    run_state("goto", json!({ "url": url }), Duration::from_secs(40)).await
+    run_state("goto", json!({ "url": url }), Duration::from_secs(40))
+        .await
         .map(|_| ())
 }
 
@@ -299,7 +300,9 @@ mod tests {
 
     #[test]
     fn file_url_encodes_spaces_and_keeps_drive_colon() {
-        let url = file_url(Path::new(r"C:\Users\Icymo\AppData\Local\Temp\gemlatch ego.mjs"));
+        let url = file_url(Path::new(
+            r"C:\Users\Icymo\AppData\Local\Temp\gemlatch ego.mjs",
+        ));
         assert!(url.starts_with("file:///C:/Users/Icymo/"), "{url}");
         assert!(!url.contains(' '));
         assert!(url.ends_with("gemlatch%20ego.mjs"));
