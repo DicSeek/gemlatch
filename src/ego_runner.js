@@ -177,14 +177,8 @@ async function runFinish(args) {
     if (takeoverCode(e)) {
       return { released: false, reason: "user_in_control" };
     }
-    if (keep.length === 0) {
-      throw e;
-    }
-    // A stale keep label can fail finish; close the agent pages instead so the
-    // release still happens (the Gemini tab is disposable).
-    const task = await useTaskSpace(SPACE);
-    await task.finish({ keep: [] });
-    return { released: true, keep: [] };
+    // A failed handback must not turn into a request to close the working tab.
+    throw e;
   }
 }
 
