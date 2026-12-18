@@ -21,6 +21,7 @@
 //! downstream Gemini DOM logic works unchanged.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,9 +29,9 @@ use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 
 const RUNNER_SCRIPT: &str = include_str!("ego_runner.js");
-const RUNNER_FILE: &str = "gemlatch-ego-runner.mjs";
 const STATE_DIR: &str = "gemlatch-ego";
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(30);
+static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const DEFAULT_EGO_SPACE: &str = "GemLatch";
 /// The ego task-space page label all CDP traffic is routed through.
@@ -47,27 +48,35 @@ pub fn ego_space_name() -> String {
         .unwrap_or_else(|| DEFAULT_EGO_SPACE.to_owned())
 }
 
+fn parse_driver_mode(raw: Option<&str>) -> &'static str {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("cdp") => "cdp",
+        Some("ego") => "ego",
+        _ => "auto",
+    }
+}
+
 /// `GEMLATCH_BROWSER_DRIVER`: `auto` (default), `cdp`, or `ego`.
 pub fn driver_mode() -> String {
-    std::env::var("GEMLATCH_BROWSER_DRIVER")
-        .ok()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "auto".to_owned())
+    parse_driver_mode(std::env::var("GEMLATCH_BROWSER_DRIVER").ok().as_deref()).to_owned()
+}
+
+fn parse_ego_release_enabled(raw: Option<&str>) -> bool {
+    !matches!(raw.map(str::trim), Some("0"))
 }
 
 /// `GEMLATCH_EGO_RELEASE=0` disables handing the ego task space back to the
 /// user after delegate work ends (default enabled).
 pub fn ego_release_enabled() -> bool {
-    std::env::var("GEMLATCH_EGO_RELEASE")
-        .ok()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        != Some("0".to_owned())
+    parse_ego_release_enabled(std::env::var("GEMLATCH_EGO_RELEASE").ok().as_deref())
 }
 
-fn is_user_in_control_error(err: &str) -> bool {
+pub(crate) fn is_user_in_control_error(err: &str) -> bool {
     err.to_ascii_lowercase().contains("user_in_control")
+}
+
+pub(crate) fn ego_cli_installed() -> bool {
+    find_ego_browser_cli().is_some()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +119,12 @@ static NEGATIVE: LazyLock<Mutex<Option<(Instant, String)>>> = LazyLock::new(|| M
 fn mark_unavailable(err: &str) {
     if let Ok(mut neg) = NEGATIVE.lock() {
         *neg = Some((Instant::now(), err.to_owned()));
+    }
+}
+
+fn clear_unavailable() {
+    if let Ok(mut neg) = NEGATIVE.lock() {
+        *neg = None;
     }
 }
 
@@ -187,29 +202,85 @@ fn file_url(path: &Path) -> String {
     url
 }
 
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn utf8_tail(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut start = text.len() - max_bytes;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
 fn write_runner_script() -> Result<PathBuf, String> {
     let dir = state_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("failed to create ego state dir: {e}"))?;
-    let path = dir.join(RUNNER_FILE);
-    std::fs::write(&path, RUNNER_SCRIPT)
+    let digest = fnv1a64(RUNNER_SCRIPT.as_bytes());
+    let path = dir.join(format!("gemlatch-ego-runner-{digest:016x}.mjs"));
+    if path.is_file() {
+        return Ok(path);
+    }
+    let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(
+        "gemlatch-ego-runner-{}-{seq}.tmp",
+        std::process::id()
+    ));
+    std::fs::write(&tmp, RUNNER_SCRIPT)
         .map_err(|e| format!("failed to write ego runner script: {e}"))?;
-    Ok(path)
+    match std::fs::rename(&tmp, &path) {
+        Ok(()) => Ok(path),
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            if path.is_file() {
+                Ok(path)
+            } else {
+                Err(format!("failed to finalize ego runner script: {err}"))
+            }
+        }
+    }
 }
 
-/// Execute one state in the ego task space. Each call runs a fresh
-/// `ego-browser nodejs` process; the JSON result travels via a temp file.
+/// Execute one state in the default ego task space (`GEMLATCH_EGO_SPACE`).
 pub async fn run_state(state: &str, args: Value, timeout: Duration) -> Result<Value, String> {
+    let space = ego_space_name();
+    run_state_in_space(&space, state, args, timeout).await
+}
+
+/// Execute one state in a specific ego task space. Each call runs a fresh
+/// `ego-browser nodejs` process; the JSON result travels via a temp file.
+pub async fn run_state_in_space(
+    space: &str,
+    state: &str,
+    args: Value,
+    timeout: Duration,
+) -> Result<Value, String> {
     let dir = state_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("failed to create ego state dir: {e}"))?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let base = dir.join(format!("run-{}-{stamp}", std::process::id()));
+    let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base = dir.join(format!("run-{}-{stamp}-{seq}", std::process::id()));
     let args_path = base.with_extension("args.json");
     let out_path = base.with_extension("out.json");
+    let target_space = if space.trim().is_empty() {
+        ego_space_name()
+    } else {
+        space.trim().to_owned()
+    };
     let envelope = json!({
-        "space": ego_space_name(),
+        "space": target_space,
         "state": state,
         "args": args,
         "out": out_path.to_string_lossy(),
@@ -218,7 +289,13 @@ pub async fn run_state(state: &str, args: Value, timeout: Duration) -> Result<Va
         .map_err(|e| format!("failed to write ego state args: {e}"))?;
     let _ = std::fs::remove_file(&out_path);
 
-    let runner = write_runner_script()?;
+    let runner = match write_runner_script() {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = std::fs::remove_file(&args_path);
+            return Err(err);
+        }
+    };
     let Some(exe) = find_ego_browser_cli() else {
         let _ = std::fs::remove_file(&args_path);
         let err = "ego-browser CLI not found (install ego lite or add it to PATH)".to_owned();
@@ -231,14 +308,22 @@ pub async fn run_state(state: &str, args: Value, timeout: Duration) -> Result<Va
         file_url(&runner),
     );
 
-    let mut child = tokio::process::Command::new(&exe)
+    let mut child = match tokio::process::Command::new(&exe)
         .args(["nodejs", "-e", &bootstrap])
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|e| format!("failed to spawn {}: {e}", exe.display()))?;
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_file(&args_path);
+            let err = format!("failed to spawn {}: {e}", exe.display());
+            mark_unavailable(&err);
+            return Err(err);
+        }
+    };
 
     let mut stderr_buf = Vec::new();
     let status = tokio::time::timeout(timeout, async {
@@ -249,28 +334,30 @@ pub async fn run_state(state: &str, args: Value, timeout: Duration) -> Result<Va
     })
     .await;
 
+    let mut availability_fault = false;
     let result = match status {
         Err(_) => {
             let _ = child.start_kill();
+            availability_fault = state == "ping";
             Err(format!(
                 "ego state '{state}' timed out after {} ms",
                 timeout.as_millis()
             ))
         }
-        Ok(Err(e)) => Err(format!("ego state '{state}' failed to run: {e}")),
+        Ok(Err(e)) => {
+            availability_fault = true;
+            Err(format!("ego state '{state}' failed to run: {e}"))
+        }
         Ok(Ok(status)) => {
             let payload = std::fs::read(&out_path).ok();
-            let _ = std::fs::remove_file(&args_path);
-            let _ = std::fs::remove_file(&out_path);
             match payload
                 .as_deref()
                 .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
             {
                 Some(Value::Null) | None => {
-                    let mut tail = String::from_utf8_lossy(&stderr_buf).to_string();
-                    if tail.len() > 600 {
-                        tail = tail[tail.len() - 600..].to_owned();
-                    }
+                    availability_fault = true;
+                    let stderr_text = String::from_utf8_lossy(&stderr_buf);
+                    let tail = utf8_tail(&stderr_text, 600);
                     Err(format!(
                         "ego state '{state}' produced no result (exit={}): {tail}",
                         status.code().unwrap_or_default()
@@ -280,22 +367,34 @@ pub async fn run_state(state: &str, args: Value, timeout: Duration) -> Result<Va
                     if value.get("ok").and_then(Value::as_bool) == Some(true) {
                         Ok(value.get("value").cloned().unwrap_or(Value::Null))
                     } else {
-                        Err(value
+                        let code = value.get("code").and_then(Value::as_str);
+                        let raw_err = value
                             .get("error")
                             .and_then(Value::as_str)
-                            .unwrap_or("ego state failed")
-                            .to_owned())
+                            .unwrap_or("ego state failed");
+                        let err = if code == Some("user_in_control")
+                            && !is_user_in_control_error(raw_err)
+                        {
+                            format!("EGO_TASK_SPACE_USER_IN_CONTROL: {raw_err}")
+                        } else {
+                            raw_err.to_owned()
+                        };
+                        availability_fault = state == "ping" && !is_user_in_control_error(&err);
+                        Err(err)
                     }
                 }
             }
         }
     };
-    if let Err(err) = &result
-        && !is_user_in_control_error(err)
-    {
-        // A user takeover is not an availability problem; it must not poison
-        // the ego negative-availability cache.
-        mark_unavailable(err);
+    let _ = std::fs::remove_file(&args_path);
+    let _ = std::fs::remove_file(&out_path);
+
+    match &result {
+        Ok(_) => clear_unavailable(),
+        Err(err) if availability_fault && !is_user_in_control_error(err) => {
+            mark_unavailable(err);
+        }
+        Err(_) => {}
     }
     result
 }
@@ -312,17 +411,22 @@ pub async fn release_space() -> Result<Value, String> {
 }
 
 /// Fetch the current page URL of the ego task-space page.
-pub async fn current_page_url(_space: &str) -> Result<String, String> {
-    let value = run_state("url", json!({}), Duration::from_secs(20)).await?;
+pub async fn current_page_url(space: &str) -> Result<String, String> {
+    let value = run_state_in_space(space, "url", json!({}), Duration::from_secs(20)).await?;
     Ok(value.as_str().unwrap_or_default().to_owned())
 }
 
 /// Navigate the ego task-space page to a URL (used by the ego driver's
 /// `open_tab` implementation).
-pub async fn navigate_page(_space: &str, url: &str) -> Result<(), String> {
-    run_state("goto", json!({ "url": url }), Duration::from_secs(40))
-        .await
-        .map(|_| ())
+pub async fn navigate_page(space: &str, url: &str) -> Result<(), String> {
+    run_state_in_space(
+        space,
+        "goto",
+        json!({ "url": url }),
+        Duration::from_secs(40),
+    )
+    .await
+    .map(|_| ())
 }
 
 #[cfg(test)]
@@ -341,16 +445,32 @@ mod tests {
 
     #[test]
     fn driver_mode_env_is_sanitized() {
-        assert!(["auto", "cdp", "ego"].contains(&driver_mode().as_str()));
+        assert_eq!(parse_driver_mode(None), "auto");
+        assert_eq!(parse_driver_mode(Some("")), "auto");
+        assert_eq!(parse_driver_mode(Some("CDP")), "cdp");
+        assert_eq!(parse_driver_mode(Some(" ego ")), "ego");
+        assert_eq!(parse_driver_mode(Some("unknown")), "auto");
     }
 
     #[test]
     fn ego_release_enabled_rejects_only_zero() {
-        // The default (unset) and any non-"0" value keep the release enabled.
-        assert!(ego_release_enabled());
+        assert!(parse_ego_release_enabled(None));
+        assert!(parse_ego_release_enabled(Some("1")));
+        assert!(parse_ego_release_enabled(Some("")));
+        assert!(!parse_ego_release_enabled(Some("0")));
+        assert!(!parse_ego_release_enabled(Some(" 0 ")));
         assert!(is_user_in_control_error(
             "EGO_TASK_SPACE_USER_IN_CONTROL: user has the space"
         ));
+        assert!(is_user_in_control_error("user_in_control"));
         assert!(!is_user_in_control_error("ego state 'finish' timed out"));
+    }
+
+    #[test]
+    fn utf8_tail_never_splits_multibyte_chars() {
+        let text = "中文错误信息".repeat(120);
+        let tail = utf8_tail(&text, 600);
+        assert!(tail.len() <= 600);
+        assert!(text.ends_with(tail));
     }
 }

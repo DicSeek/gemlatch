@@ -46,7 +46,7 @@ fn append_log(log_file: Option<&Path>, message: &str) {
         let _ = std::fs::create_dir_all(parent);
     }
     let line = format!(
-        "[{}] ego_release: {}\r\n",
+        "[{}] ego_release: {}\n",
         Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
         message
     );
@@ -131,10 +131,8 @@ pub async fn maybe_schedule_after_delegate(port: u16, cdp_port: u16, report_path
     let _ = schedule_release(&schedule);
 }
 
-/// Spawn a detached, cross-platform one-shot release worker. Stdio is nulled so
-/// the parent CLI can return immediately.
-pub fn schedule_release(schedule: &ReleaseSchedule) -> std::io::Result<()> {
-    let args = [
+fn build_release_args(schedule: &ReleaseSchedule) -> Vec<String> {
+    [
         "ego-release".to_owned(),
         "--delay-sec".to_owned(),
         schedule.delay_sec.to_string(),
@@ -150,7 +148,13 @@ pub fn schedule_release(schedule: &ReleaseSchedule) -> std::io::Result<()> {
             .iter()
             .flat_map(|path| ["--log-file".to_owned(), path.display().to_string()]),
     )
-    .collect::<Vec<_>>();
+    .collect()
+}
+
+/// Spawn a detached, cross-platform one-shot release worker. Stdio is nulled so
+/// the parent CLI can return immediately.
+pub fn schedule_release(schedule: &ReleaseSchedule) -> std::io::Result<()> {
+    let args = build_release_args(schedule);
     spawn_detached_self(&args)
 }
 
@@ -214,20 +218,15 @@ pub async fn run_release_worker(
                 .get("reason")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default();
-            append_log(
-                log_file,
-                &format!(
-                    "{}",
-                    if released {
-                        "released".to_owned()
-                    } else {
-                        format!(
-                            "skip reason={}",
-                            if reason.is_empty() { "unknown" } else { reason }
-                        )
-                    }
-                ),
-            );
+            let msg = if released {
+                "released".to_owned()
+            } else {
+                format!(
+                    "skip reason={}",
+                    if reason.is_empty() { "unknown" } else { reason }
+                )
+            };
+            append_log(log_file, &msg);
             if released { 0 } else { 1 }
         }
         Err(err) => {
@@ -244,6 +243,9 @@ pub fn spawn_startup_check(port: u16) {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(15)).await;
         if !crate::ego_bridge::ego_release_enabled() {
+            return;
+        }
+        if crate::ego_bridge::driver_mode() == "cdp" || !crate::ego_bridge::ego_cli_installed() {
             return;
         }
         let quiet = gateway_has_no_active_tasks(port).await == Ok(true);
@@ -287,23 +289,7 @@ mod tests {
             port: 3006,
             log_file: Some(PathBuf::from("F:/tmp/cleanup.log")),
         };
-        let schedule = |s: &ReleaseSchedule| {
-            let mut args = vec![
-                "ego-release".to_owned(),
-                "--delay-sec".to_owned(),
-                s.delay_sec.to_string(),
-                "--cdp-port".to_owned(),
-                s.cdp_port.to_string(),
-                "--port".to_owned(),
-                s.port.to_string(),
-            ];
-            if let Some(path) = &s.log_file {
-                args.push("--log-file".to_owned());
-                args.push(path.display().to_string());
-            }
-            args
-        };
-        let args = schedule(&with_log);
+        let args = build_release_args(&with_log);
         assert_eq!(args.len(), 9);
         assert_eq!(args[0], "ego-release");
         assert!(args.contains(&"F:/tmp/cleanup.log".to_owned()));
@@ -312,6 +298,6 @@ mod tests {
             log_file: None,
             ..with_log
         };
-        assert_eq!(schedule(&without_log).len(), 7);
+        assert_eq!(build_release_args(&without_log).len(), 7);
     }
 }

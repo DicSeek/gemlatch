@@ -44,17 +44,15 @@ impl CdpError {
         if let Self::Ego(detail) = self {
             // User takeover is not a transport fault: retrying or reconnecting
             // cannot help until the user hands the space back.
-            return !detail.contains("user_in_control");
+            return !crate::ego_bridge::is_user_in_control_error(detail);
         }
-        matches!(
-            self,
-            Self::Closed | Self::Ws(_) | Self::Timeout { .. } | Self::Ego(_)
-        ) || matches!(
-            self,
-            Self::Protocol(detail)
-                if detail.contains("Cannot find default execution context")
-                    || detail.contains("Execution context was destroyed")
-        )
+        matches!(self, Self::Closed | Self::Ws(_) | Self::Timeout { .. })
+            || matches!(
+                self,
+                Self::Protocol(detail)
+                    if detail.contains("Cannot find default execution context")
+                        || detail.contains("Execution context was destroyed")
+            )
     }
 }
 
@@ -264,6 +262,7 @@ enum Inner {
 /// calls are translated onto the `ego-browser` line protocol (see
 /// [`crate::ego_bridge`]) so downstream DOM logic is transport-agnostic.
 struct EgoClient {
+    space: String,
     pressed: std::sync::Mutex<Option<(f64, f64)>>,
     last_selector: std::sync::Mutex<Option<String>>,
     events_tx: std::sync::OnceLock<broadcast::Sender<CdpEvent>>,
@@ -276,9 +275,9 @@ impl CdpClient {
             if space.is_empty() {
                 return Err(CdpError::Ego(format!("invalid ego target URL: {ws_url}")));
             }
-            let _ = space; // space name rides in the ego:// URL for diagnostics
             return Ok(Self {
                 inner: Inner::Ego(EgoClient {
+                    space: space.to_owned(),
                     pressed: std::sync::Mutex::new(None),
                     last_selector: std::sync::Mutex::new(None),
                     events_tx: std::sync::OnceLock::new(),
@@ -833,7 +832,8 @@ async fn ego_call(
                     .get("expression")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let resp = crate::ego_bridge::run_state(
+                let resp = crate::ego_bridge::run_state_in_space(
+                    &ego.space,
                     "eval",
                     json!({
                         "expr": expr,
@@ -855,7 +855,8 @@ async fn ego_call(
                     .get("url")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                crate::ego_bridge::run_state(
+                crate::ego_bridge::run_state_in_space(
+                    &ego.space,
                     "goto",
                     json!({ "url": url }),
                     Duration::from_secs(45),
@@ -872,7 +873,8 @@ async fn ego_call(
                     .get("text")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                crate::ego_bridge::run_state(
+                crate::ego_bridge::run_state_in_space(
+                    &ego.space,
                     "insertText",
                     json!({ "text": text }),
                     timeout + Duration::from_secs(20),
@@ -893,15 +895,15 @@ async fn ego_call(
                         .unwrap_or_default();
                     let modifiers = params.get("modifiers").and_then(Value::as_i64).unwrap_or(0);
                     let combo = match key {
-                        "Enter" => Some("Enter".to_owned()),
-                        "Backspace" => Some("Backspace".to_owned()),
-                        "Escape" => Some("Escape".to_owned()),
+                        "Enter" | "Backspace" | "Escape" | "Tab" | "Delete" | "ArrowUp"
+                        | "ArrowDown" | "ArrowLeft" | "ArrowRight" => Some(key.to_owned()),
                         "a" if modifiers & 2 != 0 => Some("Control+a".to_owned()),
                         "a" if modifiers & 4 != 0 => Some("Meta+a".to_owned()),
                         _ => None,
                     };
                     if let Some(k) = combo {
-                        crate::ego_bridge::run_state(
+                        crate::ego_bridge::run_state_in_space(
+                            &ego.space,
                             "press",
                             json!({ "key": k }),
                             timeout + Duration::from_secs(20),
@@ -931,7 +933,8 @@ async fn ego_call(
                             .unwrap_or_else(|e| e.into_inner())
                             .take()
                             .unwrap_or((x, y));
-                        crate::ego_bridge::run_state(
+                        crate::ego_bridge::run_state_in_space(
+                            &ego.space,
                             "click",
                             json!({ "x": target.0, "y": target.1 }),
                             timeout + Duration::from_secs(20),
@@ -955,7 +958,8 @@ async fn ego_call(
                     .get("selector")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let resp = crate::ego_bridge::run_state(
+                let resp = crate::ego_bridge::run_state_in_space(
+                    &ego.space,
                     "eval",
                     json!({
                         "expr": format!(
@@ -1002,7 +1006,8 @@ async fn ego_call(
                     None
                 };
                 if let Some(selector) = selector {
-                    crate::ego_bridge::run_state(
+                    crate::ego_bridge::run_state_in_space(
+                        &ego.space,
                         "setInputFiles",
                         json!({ "selector": selector, "files": files }),
                         Duration::from_secs(40),
@@ -1199,5 +1204,15 @@ mod resource_tests {
         assert!(client.ws_pending().lock().unwrap().is_empty());
         drop(client);
         peer.abort();
+    }
+
+    #[test]
+    fn ego_user_in_control_is_not_a_connection_fault() {
+        let takeover = CdpError::Ego(
+            "EGO_TASK_SPACE_USER_IN_CONTROL: user is controlling the task space".to_owned(),
+        );
+        assert!(!takeover.is_connection_fault());
+        let transport = CdpError::Ego("ego state 'eval' timed out after 5000 ms".to_owned());
+        assert!(transport.is_connection_fault());
     }
 }
