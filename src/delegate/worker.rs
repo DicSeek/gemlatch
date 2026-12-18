@@ -139,9 +139,21 @@ pub async fn run_delegate_worker(id: &str) -> i32 {
     if prepared.submitted.task_id != id || prepared.opts.managed.is_none() {
         return EXIT_LOCAL_ERROR;
     }
+    let (port, cdp_port) = (prepared.opts.port, prepared.opts.cdp_port);
     match Box::pin(finish(prepared)).await {
-        Ok(report) => report.exit_code,
-        Err(error) => error.kind.exit_code(),
+        Ok(report) => {
+            crate::ego_release::maybe_schedule_after_delegate(
+                port,
+                cdp_port,
+                report.report_path.as_deref(),
+            )
+            .await;
+            report.exit_code
+        }
+        Err(error) => {
+            crate::ego_release::maybe_schedule_after_delegate(port, cdp_port, None).await;
+            error.kind.exit_code()
+        }
     }
 }
 

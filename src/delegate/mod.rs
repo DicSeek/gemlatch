@@ -689,6 +689,9 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
     } else {
         Box::pin(execute_delegate_internal(opts)).await.map(Some)
     };
+    // Hand the ego task space back to the user once this delegate's terminal
+    // state is known (detached dispatchers return Ok(None); their worker
+    // schedules the release instead). No-op unless the driver is ego.
     match result {
         Ok(Some(report)) => {
             if cleanup_after_sec > 0
@@ -713,11 +716,19 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
                 };
                 let _ = crate::chat_cleanup::schedule_cleanup(&schedule);
             }
+            crate::ego_release::maybe_schedule_after_delegate(
+                cleanup_port,
+                cleanup_cdp_port,
+                report.report_path.as_deref(),
+            )
+            .await;
             emit_report(&report, format, max_stdout_bytes);
             report.exit_code
         }
         Ok(None) => EXIT_COMPLETED,
         Err(err) => {
+            crate::ego_release::maybe_schedule_after_delegate(cleanup_port, cleanup_cdp_port, None)
+                .await;
             eprintln!("gemlatch delegate: {}", err.message);
             if format == OutputFormat::Json {
                 let detail = emit_error_json(&err);

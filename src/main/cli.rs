@@ -138,6 +138,8 @@ pub(super) enum Commands {
     },
     #[command(hide = true)]
     CleanupChat(CleanupChatArgs),
+    #[command(hide = true)]
+    EgoRelease(EgoReleaseArgs),
 }
 
 #[derive(Args)]
@@ -186,6 +188,21 @@ pub(super) struct ChatDeleteArgs {
     /// After deletion, if this CDP tab id was showing the chat, navigate it back to a blank new chat.
     #[arg(long)]
     pub(super) reset_tab_id: Option<String>,
+}
+
+/// One-shot detached worker that hands the ego task space back to the user.
+#[derive(Args)]
+pub(super) struct EgoReleaseArgs {
+    #[arg(long, default_value_t = 0)]
+    pub(super) delay_sec: u64,
+    /// Local Chrome DevTools Protocol (CDP) port; used only for driver probing.
+    #[arg(long, default_value_t = 9222)]
+    pub(super) cdp_port: u16,
+    /// Local gemlatch gateway port (used for the active-task guard).
+    #[arg(long, default_value_t = 3006)]
+    pub(super) port: u16,
+    #[arg(long)]
+    pub(super) log_file: Option<PathBuf>,
 }
 
 #[derive(Args)]
