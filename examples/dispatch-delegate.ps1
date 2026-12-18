@@ -32,7 +32,7 @@ param(
 
     [int]$MaxStdoutBytes = 3072,
 
-    [int]$CleanupAfterSec = 120,
+    [int]$CleanupAfterSec = 0,
 
     [string]$ReportPath = '',
 
