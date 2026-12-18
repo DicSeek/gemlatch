@@ -301,6 +301,8 @@ const VISIBILITY_HELPER: &str = r#"const isVis = (el) => {
     return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
 };"#;
 const PROBE_HELPERS: &str = include_str!("gemini_probe.js");
+const GENERATION_HELPER: &str = include_str!("gemini_generation.js");
+const GENERATING_BLOCKED: &str = "a previous reply may still be generating; wait for Gemini to finish before retrying the same conversation";
 
 fn mention_probe_helpers() -> &'static str {
     PROBE_HELPERS
@@ -331,6 +333,7 @@ async fn probe_page_inner(
         r#"(() => {{
             {VISIBILITY_HELPER}
             {PROBE_HELPERS}
+            {GENERATION_HELPER}
             const sel = {sel_json};
             const firstVis = (list) => {{
                 for (const q of list || []) {{
@@ -365,7 +368,6 @@ async fn probe_page_inner(
             const input = firstVis(sel.input);
             const sendBtn = firstVis(sel.send_button);
             const sendEnabled = !!(sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true');
-            const stopBtn = firstVis(sel.stop_button);
             const approvalVisible = hasVisibleApprovalCard(document, sel.approval_button || [], isVis);
             // When the Chrome window is minimized or hidden, the latest `div.markdown.animate`
             // can keep `height: 0` while its `textContent` already holds the finished reply
@@ -396,7 +398,7 @@ async fn probe_page_inner(
                 input_ready: !!input,
                 input_empty: !input || (input.innerText || '').trim().length === 0,
                 send_enabled: sendEnabled,
-                generating: !!stopBtn,
+                generating: hasResponseStopControl(document, sel.stop_button, isVis),
                 approval_card_visible: approvalVisible,
                 user_message_count: userMessages.length,
                 last_user_task_id: lastUserTaskId,
@@ -626,9 +628,7 @@ fn guard_prompt_page(
         return Err(DomError::DispatchBlocked("target conversation changed"));
     }
     if probe.generating {
-        return Err(DomError::DispatchBlocked(
-            "a previous reply is still generating",
-        ));
+        return Err(DomError::DispatchBlocked(GENERATING_BLOCKED));
     }
     if !probe.input_ready {
         return Err(DomError::DispatchBlocked("the editor is not ready"));
@@ -938,6 +938,7 @@ async fn click_send_button(
     let script = format!(
         r#"(() => {{
             {VISIBILITY_HELPER}
+            {GENERATION_HELPER}
             const isUsableSend = (btn) => {{
                 if (!isVis(btn)) return false;
                 if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return false;
@@ -955,14 +956,14 @@ async fn click_send_button(
             const args = u => JSON.stringify(Array.from(u.searchParams)
                 .filter(([key]) => key.toLowerCase() !== 'hl').map(pair => JSON.stringify(pair)).sort());
             if (actual.origin !== expected.origin || path(actual) !== path(expected)
-                || (expected.search && args(actual) !== args(expected))) return false;
+                || (expected.search && args(actual) !== args(expected))) return "conversation_changed";
             const visible = list => {{
                 for (const q of list) {{
                     for (const el of document.querySelectorAll(q)) {{ if (isVis(el)) return el; }}
                 }}
                 return null;
             }};
-            if (visible(sel.stop_button)) return false;
+            if (hasResponseStopControl(document, sel.stop_button, isVis)) return "generating";
             const input = visible(sel.input);
             if (!input) return false;
             const normal = s => s.replace(/\r\n/g, '\n').replace(/\u00a0/g, ' ').trim();
@@ -992,8 +993,15 @@ async fn click_send_button(
             return true;
         }})()"#
     );
-    cdp.eval_json(&script)
-        .await?
+    let result = cdp.eval_json(&script).await?;
+    match result.as_str() {
+        Some("generating") => return Err(DomError::DispatchBlocked(GENERATING_BLOCKED)),
+        Some("conversation_changed") => {
+            return Err(DomError::DispatchBlocked("target conversation changed"));
+        }
+        _ => {}
+    }
+    result
         .as_bool()
         .ok_or_else(|| CdpError::Protocol("invalid send button response".into()).into())
 }

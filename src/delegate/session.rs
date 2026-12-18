@@ -395,9 +395,9 @@ pub(super) async fn select_or_open_leased_tab(
                 "target tab matching --tab-url is currently leased by another active worker".into(),
             );
         }
-        return Err(format!(
-            "no open Gemini tab matched --tab-url '{requested_url}'; open that tab in the debug browser and retry"
-        ));
+        return Err(
+            "no open Gemini tab matched --tab-url; open the exact conversation in the connected browser and retry".into(),
+        );
     }
     if continue_chat {
         let mut matched_any = false;
