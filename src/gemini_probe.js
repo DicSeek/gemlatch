@@ -107,17 +107,19 @@ function currentWebModel(document, pickerSelectors, optionSelectors, isVisible) 
     return null;
 }
 
+const EXCLUDED_MODE_CONTROL_RE =
+    /(?:\b(?:new chat|temporary chat)\b|新对话|新聊天|临时对话|临时聊天|發起新對話|新對話|臨時對話)/i;
+const MODE_BADGE_PART = String.raw`(?:\(?beta\)?|\(?new\)?|\(?preview\)?|\(?experimental\)?|labs|\(?测试版\)?|\(?预览版\)?|\(?搶先版\)?|\(?測試版\)?)`;
+const MODE_BADGE_RE = new RegExp(`^${MODE_BADGE_PART}$`, 'i');
+const SINGLE_LINE_MODE_RE = new RegExp(
+    `^(?:[a-z]+_[a-z0-9_]+ )?(?:(?:switch to|select|use) )?(chat|task|对话|對話|聊天|任务|任務)(?: mode|模式)?(?: ${MODE_BADGE_PART})?$`,
+    'i',
+);
+
 function normalizeModeToken(text) {
     const raw = String(text || '').normalize('NFKC').replace(/[\u200B-\u200D\uFEFF]/g, '').trim().replace(/\s+/g, ' ');
-    if (!raw) return null;
-    const lower = raw.toLowerCase();
-    if (/(?:^|\s)(?:new chat|temporary chat)(?:\s|$)/.test(lower) || /(?:新对话|新聊天|临时对话|临时聊天|發起新對話|新對話|臨時對話)/.test(raw)) return null;
-    const simpleMap = new Map([
-        ['chat', 'chat'], ['chat mode', 'chat'], ['对话', 'chat'], ['對話', 'chat'], ['聊天', 'chat'], ['对话模式', 'chat'], ['對話模式', 'chat'], ['聊天模式', 'chat'],
-        ['task', 'task'], ['task mode', 'task'], ['任务', 'task'], ['任務', 'task'], ['任务模式', 'task'], ['任務模式', 'task'],
-    ]);
-    if (simpleMap.has(lower)) return simpleMap.get(lower);
-    const m = /^(?:(?:switch to|select|use) )?(chat|task|对话|對話|聊天|任务|任務)(?: mode|模式)?$/i.exec(raw);
+    if (!raw || EXCLUDED_MODE_CONTROL_RE.test(raw)) return null;
+    const m = SINGLE_LINE_MODE_RE.exec(raw);
     if (m) {
         const t = m[1].toLowerCase();
         return (t === 'task' || t === '任务' || t === '任務') ? 'task' : 'chat';
@@ -134,10 +136,12 @@ function modeControlLabel(el) {
         .filter(Boolean)
         .map(v => String(v).normalize('NFKC').replace(/[\u200B-\u200D\uFEFF]/g, '').trim())
         .filter(Boolean);
-    const badgeRe = /^(?:\(?beta\)?|\(?new\)?|\(?preview\)?|\(?experimental\)?|labs)$/i;
     for (const raw of normalizedValues) {
         const full = raw.replace(/\s+/g, ' ');
-        if (/(?:新对话|新聊天|临时对话|临时聊天|發起新對話|新對話|臨時對話)/.test(full)) return null;
+        if (EXCLUDED_MODE_CONTROL_RE.test(full)) return null;
+    }
+    for (const raw of normalizedValues) {
+        const full = raw.replace(/\s+/g, ' ');
         const direct = normalizeModeToken(full);
         if (direct) return direct;
         const lines = raw.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
@@ -151,7 +155,7 @@ function modeControlLabel(el) {
                     foundMode = m;
                     continue;
                 }
-                if (badgeRe.test(line)) continue;
+                if (MODE_BADGE_RE.test(line)) continue;
                 // Material icon ligatures are strictly lowercase single tokens (e.g. spark, auto_awesome).
                 if (/^[a-z][a-z0-9_]*$/.test(line)) continue;
                 valid = false;

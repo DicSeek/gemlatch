@@ -942,7 +942,7 @@ async fn click_send_button(
                 if (!isVis(btn)) return false;
                 if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return false;
                 const st = getComputedStyle(btn);
-                if (st.pointerEvents === 'none' || st.opacity === '0') return false;
+                if (st.pointerEvents === 'none' || parseFloat(st.opacity) === 0) return false;
                 if (btn.closest && btn.closest('bard-sidenav, side-navigation-content, nav, [role="navigation"], conversation-list, [data-test-id="all-conversations"], [role="dialog"], .cdk-overlay-pane')) return false;
                 const label = btn.getAttribute('aria-label') || '';
                 if (/^more options/i.test(label) || /更多选项/.test(label)) return false;
@@ -971,9 +971,11 @@ async fn click_send_button(
             if (!prompt || (text !== prompt && (!{has_mention} || !text.endsWith(' ' + prompt)))) return false;
             const ir = input.getBoundingClientRect();
             const candidates = [];
+            const seen = new Set();
             for (const q of sel.send_button) {{
                 for (const btn of document.querySelectorAll(q)) {{
-                    if (!isUsableSend(btn)) continue;
+                    if (seen.has(btn) || !isUsableSend(btn)) continue;
+                    seen.add(btn);
                     const r = btn.getBoundingClientRect();
                     let score = candidates.length;
                     if (ir) {{
@@ -1534,7 +1536,7 @@ pub async fn ensure_web_model_candidates(
     })
 }
 
-fn has_model_limit_marker(text: &str) -> bool {
+pub(crate) fn has_model_limit_marker(text: &str) -> bool {
     let lower = text.to_lowercase();
     [
         "limit resets",
@@ -1593,29 +1595,6 @@ pub async fn detect_preflight_model_limit(
         let Ok(cdp) = CdpClient::connect(ws_url, Duration::from_secs(2)).await else {
             continue;
         };
-        // Fast path: the composer can show a visible quota banner even when the model picker
-        // is not mounted (for example in Task mode). Treat that as a limit before touching
-        // the picker or opening/navigating any tab.
-        if let Ok(val) = cdp
-            .eval_json(
-                r#"(() => {
-                    const nodes = [...document.querySelectorAll('.inline-upgrade-banner-row, .inline-upgrade-banner-text, .ai-credits-input-plate-indicator, [role="alert"]')]
-                        .filter(el => el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0);
-                    for (const n of nodes) {
-                        const text = (n.innerText || '').replace(/\s+/g, ' ').trim();
-                        if (/(limit resets|limit reached|用量限额重置时间|已达到上限|达到上限|额度将于|重置时间|try again in)/i.test(text)) {
-                            return text.slice(0, 200);
-                        }
-                    }
-                    return null;
-                })()"#,
-            )
-            .await
-            && let Some(text) = val.as_str()
-            && !text.trim().is_empty()
-        {
-            return Some(clean_limit_label(text));
-        }
         let Ok(Ok(probe)) =
             tokio::time::timeout(Duration::from_secs(3), probe_page(&cdp, selectors)).await
         else {
@@ -1634,6 +1613,28 @@ pub async fn detect_preflight_model_limit(
             continue;
         };
         if states.is_empty() {
+            // Fallback when the model picker is not mounted (for example in Task mode):
+            // inspect visible quota banners on this ready tab.
+            if let Ok(val) = cdp
+                .eval_json(
+                    r#"(() => {
+                        const nodes = [...document.querySelectorAll('.inline-upgrade-banner-row, .inline-upgrade-banner-text, .ai-credits-input-plate-indicator, [role="alert"]')]
+                            .filter(el => el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0);
+                        for (const n of nodes) {
+                            const text = (n.innerText || '').replace(/\s+/g, ' ').trim();
+                            if (/(limit resets|limit reached|用量限额重置时间|已达到上限|达到上限|额度将于|重置时间|try again in)/i.test(text)) {
+                                return text.slice(0, 200);
+                            }
+                        }
+                        return null;
+                    })()"#,
+                )
+                .await
+                && let Some(text) = val.as_str()
+                && !text.trim().is_empty()
+            {
+                return Some(clean_limit_label(text));
+            }
             continue;
         }
         if !pick_selectable_candidates(candidates, &states).is_empty() {

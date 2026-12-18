@@ -152,14 +152,9 @@ pub(super) fn classify_http_error(err: &LocalHttpError, context: &str) -> Delega
 
 pub(super) fn classify_dom_error(err: DomError) -> DelegateError {
     if let DomError::ModelCandidatesMismatch { available, .. } = &err
-        && let Some(label) = available.iter().find(|label| {
-            let clean = crate::gemini_dom::clean_limit_label(label).to_lowercase();
-            clean.contains("limit resets")
-                || clean.contains("limit reached")
-                || clean.contains("用量限额重置时间")
-                || clean.contains("限额重置时间")
-                || clean.contains("已达到上限")
-        })
+        && let Some(label) = available
+            .iter()
+            .find(|label| crate::gemini_dom::has_model_limit_marker(label))
     {
         let clean = crate::gemini_dom::clean_limit_label(label);
         return DelegateError::new(
@@ -474,46 +469,35 @@ pub(super) async fn select_or_open_leased_tab(
     // For a fresh chat, reuse the previous delegate session tab (navigating it back to
     // a blank /app page) instead of piling up a new tab per dispatch. Only reuse it
     // when it is idle and has no draft typed by the user.
-    if let Some(sess) = reuse_session {
-        if let Some(found) = pages.iter().find(|t| {
+    if let Some(sess) = reuse_session
+        && let Some(found) = pages.iter().find(|t| {
             t.id == sess.target_id
                 || (!sess.chat_url.is_empty() && gemini_tab_urls_match(&t.url, &sess.chat_url))
-        }) {
-            if let Ok(Some(lease)) =
-                CdpTargetLease::try_acquire(cdp_port, &found.id, task_id, batch_id, ttl_sec)
-            {
-                let reusable = if let Some(ws_url) = found.web_socket_debugger_url.as_deref() {
-                    if let Ok(cdp) = CdpClient::connect(ws_url, Duration::from_secs(2)).await {
-                        if let Ok(Ok(probe)) = tokio::time::timeout(
-                            Duration::from_secs(2),
-                            probe_page(&cdp, selectors),
-                        )
-                        .await
-                        {
-                            !probe.generating
-                                && !probe.approval_card_visible
-                                && !probe.login_redirect
-                                && !probe.captcha_required
-                                && !probe.rate_limited
-                                && idle_tab_input_is_empty(&cdp, selectors).await
-                                && cdp.navigate(GEMINI_APP_URL).await.is_ok()
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                if reusable {
-                    let mut reused = (*found).clone();
-                    reused.url = GEMINI_APP_URL.to_string();
-                    return Ok((reused, false, false, lease));
-                }
-                drop(lease);
-            }
+        })
+        && let Ok(Some(lease)) =
+            CdpTargetLease::try_acquire(cdp_port, &found.id, task_id, batch_id, ttl_sec)
+    {
+        let reusable = if let Some(ws_url) = found.web_socket_debugger_url.as_deref()
+            && let Ok(cdp) = CdpClient::connect(ws_url, Duration::from_secs(2)).await
+            && let Ok(Ok(probe)) =
+                tokio::time::timeout(Duration::from_secs(2), probe_page(&cdp, selectors)).await
+        {
+            !probe.generating
+                && !probe.approval_card_visible
+                && !probe.login_redirect
+                && !probe.captcha_required
+                && !probe.rate_limited
+                && idle_tab_input_is_empty(&cdp, selectors).await
+                && cdp.navigate(GEMINI_APP_URL).await.is_ok()
+        } else {
+            false
+        };
+        if reusable {
+            let mut reused = (*found).clone();
+            reused.url = GEMINI_APP_URL.to_string();
+            return Ok((reused, false, false, lease));
         }
+        drop(lease);
     }
     let _ui_guard = CdpUiDispatchGuard::acquire(cdp_port, ui_lock_timeout)
         .await

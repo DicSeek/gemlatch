@@ -110,6 +110,28 @@ assert.equal(
     null,
     'aria-label Turn on temporary chat must be rejected even if innerText is Chat',
 );
+assert.equal(
+    helpers.modeControlLabel(new Element('button', { 'aria-label': '开启临时对话' }, '对话')),
+    null,
+    'Chinese temporary chat aria-label must be rejected even if innerText is 对话',
+);
+for (const [text, expected] of [
+    ['对话', 'chat'],
+    ['對話', 'chat'],
+    ['任务', 'task'],
+    ['任務', 'task'],
+    ['任务 Beta', 'task'],
+    ['chat_bubble 对话', 'chat'],
+    ['发起新对话', null],
+]) {
+    assert.equal(
+        helpers.modeControlLabel(new Element('button', {}, text)),
+        expected,
+        `localized modeControlLabel(${JSON.stringify(text)})`,
+    );
+}
+assert.equal(helpers.modeControlLabel(new Element('button', { jslog: '370080;track:click' }, '')), 'task');
+assert.equal(helpers.modeControlLabel(new Element('button', { jslog: '370079;track:click' }, '')), 'chat');
 
 // gem-segmented-button-selected without aria-pressed.
 delete controls[0].attrs['aria-pressed'];

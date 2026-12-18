@@ -17,9 +17,8 @@ use serde_json::{Value, json};
 use crate::clock::{SecondsFormat, Utc};
 
 use crate::cdp::{CdpClient, CdpTarget, list_targets};
+use crate::delegate::GEMINI_APP_URL;
 use crate::gemini_dom::{DomSelectors, probe_page};
-
-pub const GEMINI_NEW_CHAT_URL: &str = "https://gemini.google.com/app?hl=en";
 
 #[derive(Clone, Debug, Default)]
 pub struct DeleteChatOptions {
@@ -131,27 +130,36 @@ pub async fn delete_chat(
     }
 
     // Refuse to delete a conversation that is actively generating, waiting on approval, or
-    // holds an unsent draft in any open tab.
-    if let Some(chat_tab) = pages.iter().find(|t| url_shows_chat(&t.url, chat_id))
-        && let Some(ws_url) = chat_tab.web_socket_debugger_url.as_deref()
-        && let Ok(cdp) = CdpClient::connect(ws_url, Duration::from_secs(2)).await
-        && let Ok(Ok(probe)) = tokio::time::timeout(
+    // holds an unsent draft in any open tab showing this chat.
+    let mut probed_client: Option<(String, CdpClient)> = None;
+    for chat_tab in pages.iter().filter(|t| url_shows_chat(&t.url, chat_id)) {
+        let Some(ws_url) = chat_tab.web_socket_debugger_url.as_deref() else {
+            continue;
+        };
+        let Ok(tab_cdp) = CdpClient::connect(ws_url, Duration::from_secs(2)).await else {
+            continue;
+        };
+        if let Ok(Ok(probe)) = tokio::time::timeout(
             Duration::from_secs(4),
-            probe_page(&cdp, &DomSelectors::default()),
+            probe_page(&tab_cdp, &DomSelectors::default()),
         )
         .await
-    {
-        if probe.generating {
-            return Ok(DeleteChatResult::skipped(chat_id, "chat_is_generating"));
+        {
+            if probe.generating {
+                return Ok(DeleteChatResult::skipped(chat_id, "chat_is_generating"));
+            }
+            if probe.approval_card_visible {
+                return Ok(DeleteChatResult::skipped(chat_id, "approval_card_visible"));
+            }
+            if probe.login_redirect || probe.captcha_required {
+                return Err("Gemini tab is not ready (login redirect or captcha)".into());
+            }
+            if !probe.input_empty {
+                return Ok(DeleteChatResult::skipped(chat_id, "draft_in_input"));
+            }
         }
-        if probe.approval_card_visible {
-            return Ok(DeleteChatResult::skipped(chat_id, "approval_card_visible"));
-        }
-        if probe.login_redirect || probe.captcha_required {
-            return Err("Gemini tab is not ready (login redirect or captcha)".into());
-        }
-        if !probe.input_empty {
-            return Ok(DeleteChatResult::skipped(chat_id, "draft_in_input"));
+        if probed_client.is_none() {
+            probed_client = Some((chat_tab.id.clone(), tab_cdp));
         }
     }
 
@@ -167,13 +175,18 @@ pub async fn delete_chat(
         .or_else(|| pages.iter().find(|t| t.url.contains("/app")))
         .or_else(|| pages.first())
         .expect("pages is non-empty");
-    let ws_url = page
-        .web_socket_debugger_url
-        .as_deref()
-        .ok_or_else(|| "selected Gemini tab has no CDP WebSocket URL".to_owned())?;
-    let cdp = CdpClient::connect(ws_url, Duration::from_secs(3))
-        .await
-        .map_err(|e| format!("CDP connect failed: {e}"))?;
+    let cdp = match probed_client {
+        Some((id, client)) if id == page.id => client,
+        _ => {
+            let ws_url = page
+                .web_socket_debugger_url
+                .as_deref()
+                .ok_or_else(|| "selected Gemini tab has no CDP WebSocket URL".to_owned())?;
+            CdpClient::connect(ws_url, Duration::from_secs(3))
+                .await
+                .map_err(|e| format!("CDP connect failed: {e}"))?
+        }
+    };
 
     let cid_json = serde_json::to_string(&format!("c_{chat_id}")).unwrap_or_else(|_| "\"\"".into());
 
@@ -202,17 +215,16 @@ pub async fn delete_chat(
         let val = eval_json(&cdp, &find_item).await?;
         if let Some(obj) = parse_json_value(Some(&val))
             && let Some(state) = obj.get("state").and_then(Value::as_str)
+            && state == "found"
         {
-            if state == "found" {
-                title = obj
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|t| !t.is_empty())
-                    .map(str::to_owned);
-                found = true;
-                break;
-            }
+            title = obj
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned);
+            found = true;
+            break;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
@@ -377,7 +389,7 @@ pub async fn delete_chat(
     // Optionally reset the delegate's own tab back to a blank new-chat page for reuse.
     if let Some(reset_id) = options.reset_tab_id.as_deref() {
         if page.id == reset_id && url_shows_chat(&page.url, chat_id) {
-            let _ = cdp.navigate(GEMINI_NEW_CHAT_URL).await;
+            let _ = cdp.navigate(GEMINI_APP_URL).await;
         } else if let Ok(latest) = list_targets(cdp_port, Duration::from_secs(2)).await
             && let Some(tab) = latest
                 .iter()
@@ -385,7 +397,7 @@ pub async fn delete_chat(
             && let Some(ws) = tab.web_socket_debugger_url.as_deref()
             && let Ok(tab_cdp) = CdpClient::connect(ws, Duration::from_secs(2)).await
         {
-            let _ = tab_cdp.navigate(GEMINI_NEW_CHAT_URL).await;
+            let _ = tab_cdp.navigate(GEMINI_APP_URL).await;
         }
     }
 
@@ -437,30 +449,41 @@ pub struct CleanupSchedule<'a> {
 
 /// Spawn a detached, cross-platform copy of this executable that sleeps and then performs the
 /// guarded exact-id deletion. Stdio is nulled so the parent CLI can return immediately.
-pub fn schedule_cleanup(schedule: &CleanupSchedule<'_>) -> std::io::Result<()> {
-    let exe = std::env::current_exe()?;
-    let mut cmd = std::process::Command::new(exe);
-    cmd.arg("cleanup-chat")
-        .arg("--chat-id")
-        .arg(schedule.chat_id)
-        .arg("--delay-sec")
-        .arg(schedule.delay_sec.to_string())
-        .arg("--cdp-port")
-        .arg(schedule.cdp_port.to_string())
-        .arg("--port")
-        .arg(schedule.port.to_string());
+fn build_cleanup_args(schedule: &CleanupSchedule<'_>) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "cleanup-chat".into(),
+        "--chat-id".into(),
+        schedule.chat_id.into(),
+        "--delay-sec".into(),
+        schedule.delay_sec.to_string().into(),
+        "--cdp-port".into(),
+        schedule.cdp_port.to_string().into(),
+        "--port".into(),
+        schedule.port.to_string().into(),
+    ];
     if let Some(target_id) = schedule.target_id {
-        cmd.arg("--reset-tab-id").arg(target_id);
+        args.push("--reset-tab-id".into());
+        args.push(target_id.into());
     }
     if let Some(session_file) = schedule.session_file {
-        cmd.arg("--session-file").arg(session_file);
+        args.push("--session-file".into());
+        args.push(session_file.as_os_str().to_owned());
         if let Some(mtime) = schedule.session_mtime_secs {
-            cmd.arg("--session-mtime-sec").arg(mtime.to_string());
+            args.push("--session-mtime-secs".into());
+            args.push(mtime.to_string().into());
         }
     }
     if let Some(log_file) = schedule.log_file {
-        cmd.arg("--log-file").arg(log_file);
+        args.push("--log-file".into());
+        args.push(log_file.as_os_str().to_owned());
     }
+    args
+}
+
+pub fn schedule_cleanup(schedule: &CleanupSchedule<'_>) -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(build_cleanup_args(schedule));
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -490,7 +513,7 @@ fn append_cleanup_log(log_file: Option<&Path>, message: &str) {
         let _ = std::fs::create_dir_all(parent);
     }
     let line = format!(
-        "[{}] {}\r\n",
+        "[{}] {}\n",
         Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
         message
     );
@@ -530,7 +553,7 @@ pub async fn run_cleanup_worker(
         && value
             .get("chat_url")
             .and_then(Value::as_str)
-            .is_some_and(|url| url.contains(chat_id))
+            .is_some_and(|url| url_shows_chat(url, chat_id))
     {
         append_cleanup_log(
             log_file,
@@ -628,5 +651,30 @@ mod tests {
         );
         assert!(!is_valid_chat_id("../other"));
         assert!(!is_valid_chat_id("short"));
+    }
+
+    #[test]
+    fn build_cleanup_args_matches_cli_flags() {
+        let session = PathBuf::from("/tmp/.mcp-trash/delegate-session.json");
+        let log = PathBuf::from("/tmp/.mcp-trash/cleanup.log");
+        let schedule = CleanupSchedule {
+            chat_id: "053406fa022f87e6",
+            target_id: Some("tab-1"),
+            delay_sec: 60,
+            cdp_port: 9222,
+            port: 3006,
+            session_file: Some(&session),
+            session_mtime_secs: Some(1_700_000_000),
+            log_file: Some(&log),
+        };
+        let args: Vec<String> = build_cleanup_args(&schedule)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args[0], "cleanup-chat");
+        assert!(args.contains(&"--session-mtime-secs".to_owned()));
+        assert!(!args.contains(&"--session-mtime-sec".to_owned()));
+        assert!(args.contains(&"--reset-tab-id".to_owned()));
+        assert!(args.contains(&"--log-file".to_owned()));
     }
 }
