@@ -7,22 +7,32 @@ import test from "node:test";
 
 const runner = new URL("../src/ego_runner.js", import.meta.url).href;
 
-function finish({ ownership = "agent", failure = null } = {}) {
+function run({ state = "finish", labels = ["p1"], ownership = "agent", failure = null } = {}) {
   const directory = mkdtempSync(join(tmpdir(), "gemlatch-ego-release-"));
   try {
     const config = join(directory, "config.json");
     const out = join(directory, "output.json");
     const calls = join(directory, "calls.json");
-    writeFileSync(config, JSON.stringify({ state: "finish", out, args: { keep: ["p1"] } }));
+    writeFileSync(config, JSON.stringify({ state, out, args: { keep: ["p1"] } }));
     const script = `
       import { appendFileSync } from "node:fs";
       globalThis.GEMLATCH_STATE = ${JSON.stringify(config)};
       globalThis.listTaskSpaces = async () => [
         { name: "GemLatch", ownership: ${JSON.stringify(ownership)} },
       ];
+      const record = (value) => appendFileSync(${JSON.stringify(calls)}, JSON.stringify(value) + "\\n");
       globalThis.useTaskSpace = async () => ({
+        tabs: async () => ${JSON.stringify(labels)}.map((label) => ({ label })),
+        page: (label) => {
+          record({ page: label });
+          return {};
+        },
+        newPage: async () => {
+          record({ page: "new" });
+          return {};
+        },
         finish: async ({ keep }) => {
-          appendFileSync(${JSON.stringify(calls)}, JSON.stringify(keep) + "\\n");
+          record(keep);
           const failure = ${JSON.stringify(failure)};
           if (failure && keep.length > 0) throw new Error(failure);
         },
@@ -47,7 +57,7 @@ function finish({ ownership = "agent", failure = null } = {}) {
 }
 
 test("hands back the working page", () => {
-  assert.deepEqual(finish(), {
+  assert.deepEqual(run(), {
     status: 0,
     response: { ok: true, value: { released: true, keep: ["p1"] } },
     calls: [["p1"]],
@@ -55,7 +65,7 @@ test("hands back the working page", () => {
 });
 
 test("reports a failed keep without issuing a destructive finish", () => {
-  assert.deepEqual(finish({ failure: "page label unavailable" }), {
+  assert.deepEqual(run({ failure: "page label unavailable" }), {
     status: 2,
     response: { ok: false, error: "page label unavailable" },
     calls: [["p1"]],
@@ -63,7 +73,7 @@ test("reports a failed keep without issuing a destructive finish", () => {
 });
 
 test("reports takeover during handback without issuing another finish", () => {
-  assert.deepEqual(finish({ failure: "USER_IN_CONTROL" }), {
+  assert.deepEqual(run({ failure: "USER_IN_CONTROL" }), {
     status: 0,
     response: { ok: true, value: { released: false, reason: "user_in_control" } },
     calls: [["p1"]],
@@ -71,9 +81,38 @@ test("reports takeover during handback without issuing another finish", () => {
 });
 
 test("leaves a user-controlled space untouched", () => {
-  assert.deepEqual(finish({ ownership: "agentDelegatedToUser" }), {
+  assert.deepEqual(run({ ownership: "agentDelegatedToUser" }), {
     status: 0,
     response: { ok: true, value: { released: false, reason: "user_in_control" } },
     calls: [],
   });
+});
+
+test("reuses and keeps the only page when its label changed", () => {
+  const labels = ["p2"];
+  assert.deepEqual(run({ state: "ping", labels }), {
+    status: 0,
+    response: { ok: true, value: "pong" },
+    calls: [{ page: "p2" }],
+  });
+  assert.deepEqual(run({ labels }), {
+    status: 0,
+    response: { ok: true, value: { released: true, keep: ["p2"] } },
+    calls: [["p2"]],
+  });
+});
+
+test("fails closed when several tabs could be the working page", () => {
+  for (const state of ["ping", "finish"]) {
+    const result = run({ state, labels: ["p2", "p3"] });
+    assert.equal(result.status, 2);
+    assert.match(result.response.error, /cannot identify the GemLatch working page/);
+    assert.deepEqual(result.calls, []);
+  }
+});
+
+test("creates a page only for an empty task space", () => {
+  const result = run({ state: "ping", labels: [] });
+  assert.equal(result.status, 0);
+  assert.deepEqual(result.calls, [{ page: "new" }]);
 });
