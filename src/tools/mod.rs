@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, model::*, service::RequestContext};
+use rmcp::service::{Peer, RequestContext};
+use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, model::*};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use tokio_util::sync::CancellationToken;
@@ -11,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 use crate::exec::AllowlistExecutor;
 pub use crate::git_diff::GitDiffArgs;
 use crate::guard::{ExecutionGuard, HARD_TIMEOUT_MS};
+use crate::local_request::RequestRole;
 use crate::redact::Redactor;
 use crate::sandbox::{ReadRoot, ReadRootSpec, SandboxPath};
 use crate::snapshot::SnapshotManager;
@@ -45,6 +47,8 @@ pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked too
 pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked tools for a local Rust/TypeScript workspace. Start with workspace_snapshot or code_outline, then code_search and batch_read. Follow BATCH_READ_TRUNCATION JSON remaining line ranges for continuation; read-only output defaults to 96 KiB (configurable). Use git_diff for full per-file working-tree/staged/base-ref patches. Combine edits into safe_patch with verify='cargo_check' for Rust; rollback_last only undoes snapshotted patches, NOT commands. scoped_exec remains a no-shell allowlist. shell_exec is unrestricted OS shell access (Linux/Unix: sh default, powershell via pwsh optional), not a sandbox: obtain approval, avoid secrets in commands (logged locally), and inspect exit_code/timed_out/cancelled and the retained output tail.";
 
 pub const DELEGATE_INSTRUCTIONS: &str = " Delegation mode is enabled: worker sessions call get_pending_task and report_task_done. Local host clients may orchestrate with batch_submit, batch_status, batch_wait, and batch_cancel; batch orchestration tools are hidden from Gemini Web origins.";
+
+pub const WEB_LEAD_INSTRUCTIONS: &str = " You are the Web Lead orchestrator (NOT a swarm worker). Never claim tasks. Read-only code tools work directly on the main repo even while a swarm is active, or pass an active worker task_id to read-only inspect that worker's isolated worktree. Dispatch parallel or single subtasks via batch_submit (always isolated; pass workspace_root to target another repo without switching the gateway root). Use batch_list to discover active/recent batches, and batch_wait with wake_on=\"terminal\" (default) to avoid empty wakeups; it uses MCP Progress heartbeats for waits up to 90s when supported and otherwise falls back to 14s. Yield back to the user whenever recommended_next_action == \"yield_to_user\". Use workspace_switch only when idle if changing the default root is explicitly needed.";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ToolOptions {
@@ -119,6 +123,12 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
                 "Search workspace text by regex, optional glob/subpath and bounded context; default response cap 96 KiB, configurable via max_response_bytes.",
                 true,
             ),
+            definition::<CodeContextArgs>(
+                "code_context",
+                "Deterministic read-only evidence in one call. Supply explicit anchors with patterns (regex), symbols, and/or paths (optionally path:start-end or path#symbol); natural-language queries are rejected. Returns compact workspace/symbol/match evidence by default, inline fragments only when requested or symbol hits converge, and versioned JSON with provenance, strict max_bytes budgeting, and a request-bound continuation cursor.",
+                true,
+            )
+            .with_raw_output_schema(Arc::new(code_context_output_schema())),
             definition::<BatchReadArgs>(
                 "batch_read",
                 "Read up to 8 targeted file fragments with 1-based inclusive line ranges. Default 96 KiB (configurable); truncation preserves complete lines and ends with BATCH_READ_TRUNCATION JSON listing every unread path, last_output_line and remaining_start_line/remaining_end_line for exact continuation.",
@@ -181,6 +191,7 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
                         .read_only(read_only)
                         .destructive(!read_only),
                 )
+                .with_raw_output_schema(Arc::new(batch_receipt_output_schema()))
             }
             let get_schema = schemars::schema_for!(GetPendingTaskArgs).to_value();
             let get_tool = Tool::new(
@@ -206,29 +217,51 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
                 report_schema.as_object().expect("argument schema is an object").clone(),
             )
             .with_annotations(ToolAnnotations::new().read_only(false).destructive(false).idempotent(true));
+            let switch_schema = schemars::schema_for!(WorkspaceSwitchArgs).to_value();
+            let switch_tool = Tool::new(
+                "workspace_switch",
+                "Switch the gateway's default workspace root directory when idle (no active tasks or in-flight calls). Prefer passing workspace_root to batch_submit when targeting another repository.",
+                switch_schema
+                    .as_object()
+                    .expect("argument schema is an object")
+                    .clone(),
+            )
+            .with_annotations(ToolAnnotations::new().read_only(false).destructive(true));
             vec![
                 get_tool,
                 report_tool,
                 delegated::<BatchSubmitArgs>(
                     "batch_submit",
-                    "Host-only swarm orchestration: validate and durably queue an inline batch manifest, then launch a detached background scheduler. Returns immediately with a batch_id and loopback receipt.",
+                    "Swarm orchestration: validate and durably queue an inline batch manifest, then launch a detached background scheduler. Returns immediately with a batch_id and loopback receipt.",
                     false,
                 ),
                 delegated::<BatchStatusArgs>(
                     "batch_status",
-                    "Host-only swarm orchestration: read bounded batch summary, item states, failures and completed report previews without repeatedly downloading full reports.",
+                    "Swarm orchestration: read bounded batch summary, item states, failures and completed report previews. Pass next_page_cursor as page_cursor to continue a truncated snapshot.",
                     true,
                 ),
+                delegated::<BatchConcurrencyAdviceArgs>(
+                    "batch_concurrency_advice",
+                    "Swarm orchestration: validate an inline manifest and return read-only concurrency advice from DAG width, exclusive groups, overlapping writes, model-tier ceilings, and active model cooldowns. Never modifies the manifest or submits a batch.",
+                    true,
+                )
+                .with_raw_output_schema(Arc::new(batch_advice_output_schema())),
                 delegated::<BatchWaitArgs>(
                     "batch_wait",
-                    "Host-only swarm orchestration: long-poll for the next batch state change using next_token from a previous call, returning the updated summary and bounded completed results (timeout max 14s).",
+                    "Swarm orchestration: long-poll using next_token. wake_on='terminal' (default) returns only for terminal subtasks, human attention, pause, or batch completion; wake_on='any_change' returns for any state change. Uses 10s MCP Progress heartbeats to keep waits up to 90s alive when supported, with a 14s fallback when Progress is unavailable.",
                     true,
                 ),
                 delegated::<BatchCancelArgs>(
                     "batch_cancel",
-                    "Host-only swarm orchestration: durably cancel a batch and its active tasks; optionally abort their in-flight MCP tool calls.",
+                    "Swarm orchestration: durably cancel a batch and its active tasks; optionally abort their in-flight MCP tool calls.",
                     false,
                 ),
+                delegated::<BatchListArgs>(
+                    "batch_list",
+                    "Swarm orchestration: list recent and active batches with summary counts, origin, and status. Supports optional limit (1..=100, default 20), status, and origin filters.",
+                    true,
+                ),
+                switch_tool,
             ]
         });
         tools.extend(DELEGATE_DEFINITIONS.iter().cloned());
@@ -258,6 +291,130 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
     tools
 }
 
+fn batch_receipt_output_schema() -> serde_json::Map<String, serde_json::Value> {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "ok": { "type": "boolean" },
+            "error": { "type": "string" },
+            "batch_id": { "type": "string" },
+            "origin": { "type": "string" },
+            "cancelled_by": { "type": "string" },
+            "status": { "type": "string" },
+            "revision": { "type": "integer", "minimum": 0 },
+            "completed_count": { "type": "integer", "minimum": 0 },
+            "running_count": { "type": "integer", "minimum": 0 },
+            "failed_count": { "type": "integer", "minimum": 0 },
+            "recommended_next_action": { "type": "string" },
+            "summary": { "type": "object" },
+            "metrics": { "type": "object" },
+            "merge_readiness": { "type": ["object", "null"] },
+            "items": { "type": "array", "items": { "type": "object" } },
+            "results": { "type": "array", "items": { "type": "object" } },
+            "results_omitted": { "type": "integer", "minimum": 0 },
+            "items_omitted": { "type": "integer", "minimum": 0 },
+            "changed_items": { "type": "array", "items": { "type": "object" } },
+            "changed_items_omitted": { "type": "integer", "minimum": 0 },
+            "resync_required": { "type": "boolean" },
+            "suggested_timeout_ms": { "type": "integer", "minimum": 100 },
+            "next_page_cursor": { "type": "string" },
+            "next_token": { "type": "string" },
+            "timed_out": { "type": "boolean" },
+            "batch": { "type": "object" },
+            "batches": { "type": "array", "items": { "type": "object" } },
+            "total_batches": { "type": "integer", "minimum": 0 },
+            "returned": { "type": "integer", "minimum": 0 }
+        },
+        "additionalProperties": true
+    })
+    .as_object()
+    .expect("batch receipt schema is an object")
+    .clone()
+}
+
+fn batch_advice_output_schema() -> serde_json::Map<String, serde_json::Value> {
+    serde_json::json!({
+        "type": "object",
+        "required": [
+            "schema_version", "read_only", "applied", "task_count", "dependency_depth",
+            "dag_width", "effective_width", "requested_max_parallel",
+            "recommended_max_parallel", "exclusive_groups", "write_conflicts",
+            "model_tiers", "blocked_tasks", "active_cooldowns", "policy", "reasons"
+        ],
+        "properties": {
+            "ok": { "type": "boolean" },
+            "message": { "type": "string" },
+            "schema_version": { "const": 1 },
+            "read_only": { "const": true },
+            "applied": { "const": false },
+            "task_count": { "type": "integer", "minimum": 1 },
+            "dependency_depth": { "type": "integer", "minimum": 1 },
+            "dag_width": { "type": "integer", "minimum": 0 },
+            "effective_width": { "type": "integer", "minimum": 0 },
+            "requested_max_parallel": { "type": "integer", "minimum": 1 },
+            "recommended_max_parallel": { "type": "integer", "minimum": 0 },
+            "global_ceiling": { "type": "integer", "minimum": 1 },
+            "model_ceiling": { "type": "integer", "minimum": 0 },
+            "cooldown_ceiling": { "type": "integer", "minimum": 0 },
+            "exclusive_groups": { "type": "array", "items": { "type": "object" } },
+            "write_conflicts": { "type": "array", "items": { "type": "object" } },
+            "model_tiers": { "type": "array", "items": { "type": "object" } },
+            "blocked_tasks": { "type": "array", "items": { "type": "string" } },
+            "active_cooldowns": {
+                "type": "object",
+                "additionalProperties": { "type": "integer", "minimum": 1 }
+            },
+            "policy": { "type": "object" },
+            "reasons": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["code", "message"],
+                    "properties": {
+                        "code": { "type": "string" },
+                        "message": { "type": "string" }
+                    },
+                    "additionalProperties": false
+                }
+            }
+        },
+        "additionalProperties": true
+    })
+    .as_object()
+    .expect("batch advice output schema is an object")
+    .clone()
+}
+
+fn code_context_output_schema() -> serde_json::Map<String, serde_json::Value> {
+    serde_json::json!({
+        "type": "object",
+        "required": ["schema_version", "workspace", "sections", "omitted", "truncated", "next_cursor"],
+        "properties": {
+            "schema_version": { "const": 1 },
+            "workspace": { "type": "object" },
+            "sections": { "type": "array", "items": { "type": "object" } },
+            "omitted": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["path", "reason"],
+                    "properties": {
+                        "path": { "type": "string" },
+                        "reason": { "type": "string" }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            "truncated": { "type": "boolean" },
+            "next_cursor": { "type": ["string", "null"] }
+        },
+        "additionalProperties": false
+    })
+    .as_object()
+    .expect("code_context output schema is an object")
+    .clone()
+}
+
 /// Every stateless HTTP request shares the same workspace, mutation lock and guard.
 #[derive(Clone)]
 pub struct McpServer {
@@ -270,25 +427,47 @@ pub struct McpServer {
     enable_delegate: bool,
     allow_read_image: bool,
     local_port: Option<u16>,
+    endpoint_role: crate::local_request::RequestRole,
+}
+
+fn is_read_only_code_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "workspace_snapshot"
+            | "code_outline"
+            | "code_search"
+            | "code_context"
+            | "batch_read"
+            | "git_diff"
+            | "read_image"
+    )
+}
+
+fn is_mutation_or_exec_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "safe_patch" | "rollback_last" | "scoped_exec" | "shell_exec"
+    )
 }
 
 fn is_batch_orchestration_tool(name: &str) -> bool {
     matches!(
         name,
-        "batch_submit" | "batch_status" | "batch_wait" | "batch_cancel"
+        "batch_submit"
+            | "batch_status"
+            | "batch_concurrency_advice"
+            | "batch_wait"
+            | "batch_cancel"
+            | "batch_list"
     )
 }
 
-fn request_is_verified_local(context: &RequestContext<RoleServer>) -> bool {
-    context
-        .extensions
-        .get::<axum::http::request::Parts>()
-        .is_some_and(|parts| {
-            parts
-                .extensions
-                .get::<crate::local_request::VerifiedLocalRequest>()
-                .is_some()
-        })
+fn is_lead_aux_tool(name: &str) -> bool {
+    matches!(name, "workspace_switch")
+}
+
+fn is_worker_delegate_tool(name: &str) -> bool {
+    matches!(name, "get_pending_task" | "report_task_done")
 }
 
 struct HeartbeatGuard {
@@ -297,6 +476,23 @@ struct HeartbeatGuard {
     task_id: Option<String>,
     started: std::time::Instant,
     finished: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct ProgressReporter {
+    token: ProgressToken,
+    peer: Peer<RoleServer>,
+}
+
+impl ProgressReporter {
+    async fn notify(&self, progress: f64, message: &str) {
+        let _ = self
+            .peer
+            .notify_progress(
+                ProgressNotificationParam::new(self.token.clone(), progress).with_message(message),
+            )
+            .await;
+    }
 }
 
 impl HeartbeatGuard {
@@ -310,13 +506,15 @@ impl HeartbeatGuard {
             finished: false,
         }
     }
-    fn finish(mut self, ok: bool) {
+    fn finish(mut self, ok: bool, request_bytes: u64, response_bytes: u64) {
         self.finished = true;
-        self.bus.finish_tool(
+        self.bus.finish_tool_io(
             self.task_id.as_deref(),
             &self.tool_name,
             ok,
             self.started.elapsed().as_millis() as u64,
+            request_bytes,
+            response_bytes,
         );
     }
 }
@@ -368,6 +566,7 @@ impl McpServer {
             enable_delegate,
             allow_read_image,
             local_port: None,
+            endpoint_role: crate::local_request::RequestRole::Worker,
         }
     }
 
@@ -400,12 +599,65 @@ impl McpServer {
             enable_delegate: options.enable_delegate,
             allow_read_image: options.allow_read_image,
             local_port: None,
+            endpoint_role: crate::local_request::RequestRole::Worker,
         }
     }
 
     pub fn with_local_port(mut self, port: u16) -> Self {
         self.local_port = Some(port);
         self
+    }
+
+    pub fn with_endpoint_role(&self, role: crate::local_request::RequestRole) -> Self {
+        let mut cloned = self.clone();
+        cloned.endpoint_role = role;
+        cloned
+    }
+
+    pub fn endpoint_role(&self) -> crate::local_request::RequestRole {
+        self.endpoint_role
+    }
+
+    pub fn resolve_request_role(
+        &self,
+        context: &RequestContext<RoleServer>,
+    ) -> crate::local_request::RequestRole {
+        if let Some(parts) = context.extensions.get::<axum::http::request::Parts>() {
+            if let Some(role) = parts
+                .extensions
+                .get::<crate::local_request::RequestRole>()
+                .copied()
+            {
+                return role;
+            }
+            if parts
+                .extensions
+                .get::<crate::local_request::VerifiedLocalRequest>()
+                .is_some()
+            {
+                return crate::local_request::RequestRole::LocalHost;
+            }
+        }
+        self.endpoint_role
+    }
+
+    pub fn request_role(&self, context: &RequestContext<RoleServer>) -> RequestRole {
+        self.resolve_request_role(context)
+    }
+
+    pub fn tools_for_role(&self, role: RequestRole) -> Vec<Tool> {
+        self.definitions
+            .iter()
+            .filter(|tool| match role {
+                RequestRole::LocalHost => true,
+                RequestRole::WebLead => !is_worker_delegate_tool(tool.name.as_ref()),
+                RequestRole::Worker => {
+                    !is_batch_orchestration_tool(tool.name.as_ref())
+                        && !is_lead_aux_tool(tool.name.as_ref())
+                }
+            })
+            .cloned()
+            .collect()
     }
 
     pub fn task_tools_registry(&self) -> TaskToolsRegistry {
@@ -464,32 +716,49 @@ impl McpServer {
         request: CallToolRequestParams,
         client_cancel: CancellationToken,
     ) -> Result<CallToolResponse, McpError> {
-        self.guarded_call_with_origin(request, client_cancel, false)
+        self.guarded_call_with_role(request, client_cancel, RequestRole::Worker)
             .await
     }
 
-    async fn guarded_call_with_origin(
+    pub async fn guarded_call_as(
+        &self,
+        request: CallToolRequestParams,
+        client_cancel: CancellationToken,
+        role: RequestRole,
+    ) -> Result<CallToolResponse, McpError> {
+        self.guarded_call_with_role(request, client_cancel, role)
+            .await
+    }
+
+    async fn guarded_call_with_role(
+        &self,
+        request: CallToolRequestParams,
+        client_cancel: CancellationToken,
+        role: RequestRole,
+    ) -> Result<CallToolResponse, McpError> {
+        self.guarded_call_with_role_and_progress(request, client_cancel, role, None)
+            .await
+    }
+
+    async fn guarded_call_with_role_and_progress(
         &self,
         mut request: CallToolRequestParams,
         client_cancel: CancellationToken,
-        allow_batch_orchestration: bool,
+        role: RequestRole,
+        progress: Option<ProgressReporter>,
     ) -> Result<CallToolResponse, McpError> {
-        if request.name == "shell_exec" && !self.allow_shell_exec {
+        let name = request.name.as_ref();
+        if name == "shell_exec" && !self.allow_shell_exec {
             return Err(McpError::new(
                 ErrorCode::METHOD_NOT_FOUND,
                 "shell_exec is disabled in safe mode; restart with --enable-shell-exec or set allow_shell_exec = true",
                 None,
             ));
         }
-        if matches!(
-            request.name.as_ref(),
-            "get_pending_task"
-                | "report_task_done"
-                | "batch_submit"
-                | "batch_status"
-                | "batch_wait"
-                | "batch_cancel"
-        ) && !self.enable_delegate
+        if (is_worker_delegate_tool(name)
+            || is_batch_orchestration_tool(name)
+            || is_lead_aux_tool(name))
+            && !self.enable_delegate
         {
             return Err(McpError::new(
                 ErrorCode::METHOD_NOT_FOUND,
@@ -497,7 +766,7 @@ impl McpServer {
                 None,
             ));
         }
-        if request.name == "read_image" && !self.allow_read_image {
+        if name == "read_image" && !self.allow_read_image {
             return Err(McpError::new(
                 ErrorCode::METHOD_NOT_FOUND,
                 "read_image is disabled; restart with --enable-read-image or set allow_read_image = true",
@@ -515,21 +784,92 @@ impl McpServer {
                 None,
             ));
         }
-        if is_batch_orchestration_tool(request.name.as_ref()) {
-            if !allow_batch_orchestration {
+        if is_batch_orchestration_tool(name) || is_lead_aux_tool(name) {
+            if role == RequestRole::Worker {
                 let output = ToolOutput::failure(
-                    "batch orchestration tools are host-only; only verified loopback host requests may use them",
+                    "batch orchestration and lead tools are host-only or Web Lead-only; worker endpoints cannot use them",
                     true,
                 );
                 return Ok(output.into_result().into());
             }
-            let output = batch_tools::call(self.local_port, request, client_cancel).await;
+            if is_batch_orchestration_tool(name) {
+                if name == "batch_submit"
+                    && let Some(args) = request.arguments.as_ref()
+                {
+                    let depth_blocked = args
+                        .get("depth")
+                        .and_then(|v| v.as_u64().or_else(|| v.as_i64().map(|n| n.max(0) as u64)))
+                        .is_some_and(|d| d >= 1);
+                    if depth_blocked {
+                        let output = ToolOutput::json(
+                            serde_json::json!({
+                                "ok": false,
+                                "error": "recursion_blocked",
+                                "message": "nested batch submission is blocked (depth >= 1)",
+                            })
+                            .to_string(),
+                        );
+                        return Ok(output.into_result().into());
+                    }
+                    let default_core = self.core();
+                    let active_ids = default_core
+                        .task_bus()
+                        .map(|b| b.active_task_ids())
+                        .unwrap_or_default();
+                    let reg = self.task_tools.read().expect("task_tools lock");
+                    for key in ["caller_task_id", "task_id"] {
+                        if let Some(tid) = args
+                            .get(key)
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            && (active_ids.iter().any(|id| id == tid) || reg.contains_key(tid))
+                        {
+                            let output = ToolOutput::json(
+                                serde_json::json!({
+                                    "ok": false,
+                                    "error": "recursion_blocked",
+                                    "message": format!("batch_submit rejected: {key} '{tid}' belongs to an active worker task"),
+                                })
+                                .to_string(),
+                            );
+                            return Ok(output.into_result().into());
+                        }
+                    }
+                }
+                let output =
+                    batch_tools::call(self.local_port, role, request, client_cancel, progress)
+                        .await;
+                return Ok(output.into_result().into());
+            }
+            if name == "workspace_switch" {
+                if role == RequestRole::WebLead && !self.core().is_unrestricted() {
+                    let output = ToolOutput::json(
+                        serde_json::json!({
+                            "ok": false,
+                            "error": "workspace_switch_forbidden",
+                            "message": "workspace_switch on Web Lead requires --unrestricted-fs; sandbox mode locks the gateway to --root",
+                        })
+                        .to_string(),
+                    );
+                    return Ok(output.into_result().into());
+                }
+                let output =
+                    batch_tools::call_workspace_switch(self.local_port, request, client_cancel)
+                        .await;
+                return Ok(output.into_result().into());
+            }
+        }
+        if is_worker_delegate_tool(name) && role == RequestRole::WebLead {
+            let output = ToolOutput::failure(
+                "worker task claim/report tools (get_pending_task / report_task_done) are disabled on the Web Lead endpoint",
+                true,
+            );
             return Ok(output.into_result().into());
         }
-        let is_delegate_tool = matches!(
-            request.name.as_ref(),
-            "get_pending_task" | "report_task_done"
-        );
+        let is_delegate_tool = is_worker_delegate_tool(request.name.as_ref());
+        let is_read_only = is_read_only_code_tool(request.name.as_ref());
+        let is_mutation = is_mutation_or_exec_tool(request.name.as_ref());
         let is_shell = request.name == "shell_exec";
         let uses_json = matches!(
             request.name.as_ref(),
@@ -566,41 +906,265 @@ impl McpServer {
         let registered_count = self.task_tools.read().expect("task_tools lock").len();
         let explicit_required =
             bus.as_ref().is_some_and(|b| b.requires_explicit_task_id()) || registered_count > 1;
-        let core = match requested_task_id.as_deref() {
-            Some(tid) => {
-                if let Some(bound) = self
-                    .task_tools
-                    .read()
-                    .expect("task_tools lock")
-                    .get(tid)
-                    .cloned()
-                {
-                    bound
-                } else if explicit_required {
-                    match bus.as_ref().and_then(|b| b.get_task(tid).ok()) {
-                        None => {
-                            let out =
-                                ToolOutput::failure(&format!("unknown task_id '{tid}'"), uses_json);
-                            return Ok(out.into_result().into());
+        let (core, skip_heartbeat, lead_main_repo) = match role {
+            RequestRole::Worker => {
+                let core = match requested_task_id.as_deref() {
+                    Some(tid) => {
+                        if let Some(bound) = self
+                            .task_tools
+                            .read()
+                            .expect("task_tools lock")
+                            .get(tid)
+                            .cloned()
+                        {
+                            bound
+                        } else if explicit_required {
+                            match bus.as_ref().and_then(|b| b.get_task(tid).ok()) {
+                                None => {
+                                    let out = ToolOutput::failure(
+                                        &format!("unknown task_id '{tid}'"),
+                                        uses_json,
+                                    );
+                                    return Ok(out.into_result().into());
+                                }
+                                Some(snap) => {
+                                    if snap.task.status.is_terminal()
+                                        && request.name == "report_task_done"
+                                    {
+                                        default_core
+                                    } else if snap.task.status.is_terminal() {
+                                        let out = ToolOutput::failure(
+                                            &format!(
+                                                "task '{tid}' is already finalized with status {:?}",
+                                                snap.task.status
+                                            ),
+                                            uses_json,
+                                        );
+                                        return Ok(out.into_result().into());
+                                    } else if snap.task.isolation_branch.is_some() {
+                                        let out = ToolOutput::failure(
+                                            &format!(
+                                                "isolated workspace for task '{tid}' is not registered or no longer active"
+                                            ),
+                                            uses_json,
+                                        );
+                                        return Ok(out.into_result().into());
+                                    } else {
+                                        default_core
+                                    }
+                                }
+                            }
+                        } else {
+                            default_core
                         }
-                        Some(snap) => {
-                            if snap.task.status.is_terminal() && request.name == "report_task_done"
+                    }
+                    None => {
+                        if explicit_required {
+                            let out = ToolOutput::failure(
+                                "task_id is required while swarm/concurrent tasks are active. Copy the exact ID from the trigger prompt on every call, for example task_id=\"task_20261215_000001_aabbcc\"; do not omit it or invent a new ID.",
+                                uses_json,
+                            );
+                            return Ok(out.into_result().into());
+                        } else if registered_count == 1
+                            && let Some(active_id) = bus.as_ref().and_then(|b| b.active_task_id())
+                            && let Some(bound) = self
+                                .task_tools
+                                .read()
+                                .expect("task_tools lock")
+                                .get(&active_id)
+                                .cloned()
+                        {
+                            bound
+                        } else {
+                            default_core
+                        }
+                    }
+                };
+                (core, false, false)
+            }
+            RequestRole::WebLead => {
+                if is_read_only {
+                    match requested_task_id.as_deref() {
+                        None => (default_core, true, false),
+                        Some(tid) => {
+                            if let Some(bound) = self
+                                .task_tools
+                                .read()
+                                .expect("task_tools lock")
+                                .get(tid)
+                                .cloned()
                             {
-                                default_core
-                            } else if snap.task.status.is_terminal() {
-                                let out = ToolOutput::failure(
-                                    &format!(
+                                (bound, true, false)
+                            } else {
+                                let msg = match bus.as_ref().and_then(|b| b.get_task(tid).ok()) {
+                                    None => format!("unknown task_id '{tid}'"),
+                                    Some(snap) if snap.task.status.is_terminal() => format!(
                                         "task '{tid}' is already finalized with status {:?}",
                                         snap.task.status
                                     ),
-                                    uses_json,
-                                );
-                                return Ok(out.into_result().into());
-                            } else if snap.task.isolation_branch.is_some() {
-                                let out = ToolOutput::failure(
-                                    &format!(
+                                    Some(_) => format!(
                                         "isolated workspace for task '{tid}' is not registered or no longer active"
                                     ),
+                                };
+                                let out = ToolOutput::failure(&msg, uses_json);
+                                return Ok(out.into_result().into());
+                            }
+                        }
+                    }
+                } else if is_mutation {
+                    if requested_task_id.is_some() {
+                        let out = ToolOutput::failure(
+                            "Web Lead cannot mutate an active worker worktree via task_id; inspect read-only or wait for completion",
+                            uses_json,
+                        );
+                        return Ok(out.into_result().into());
+                    }
+                    if let Some(branch) = default_core.isolation_branch() {
+                        let out = ToolOutput::json(
+                            serde_json::json!({
+                                "ok": false,
+                                "error": "workspace_lease_conflict",
+                                "message": format!(
+                                    "cannot mutate main workspace while legacy isolated worktree '{branch}' is active"
+                                ),
+                                "conflicting_task_ids": bus
+                                    .as_ref()
+                                    .and_then(|b| b.active_task_id())
+                                    .into_iter()
+                                    .collect::<Vec<_>>(),
+                            })
+                            .to_string(),
+                        );
+                        return Ok(out.into_result().into());
+                    }
+                    if let Some(bus) = &bus
+                        && let Err(conflicting_ids) = bus.check_web_lead_main_mutation()
+                    {
+                        let out = ToolOutput::json(
+                            serde_json::json!({
+                                "ok": false,
+                                "error": "workspace_lease_conflict",
+                                "message": "cannot mutate main workspace while non-isolated worker task(s) are active",
+                                "conflicting_task_ids": conflicting_ids,
+                            })
+                            .to_string(),
+                        );
+                        return Ok(out.into_result().into());
+                    }
+                    (default_core, true, true)
+                } else {
+                    (default_core, true, false)
+                }
+            }
+            RequestRole::LocalHost => {
+                if is_read_only {
+                    match requested_task_id.as_deref() {
+                        None => (default_core, true, false),
+                        Some(tid) => {
+                            if let Some(bound) = self
+                                .task_tools
+                                .read()
+                                .expect("task_tools lock")
+                                .get(tid)
+                                .cloned()
+                            {
+                                (bound, true, false)
+                            } else if explicit_required {
+                                let msg = match bus.as_ref().and_then(|b| b.get_task(tid).ok()) {
+                                    None => format!("unknown task_id '{tid}'"),
+                                    Some(snap) if snap.task.status.is_terminal() => format!(
+                                        "task '{tid}' is already finalized with status {:?}",
+                                        snap.task.status
+                                    ),
+                                    Some(_) => format!(
+                                        "isolated workspace for task '{tid}' is not registered or no longer active"
+                                    ),
+                                };
+                                let out = ToolOutput::failure(&msg, uses_json);
+                                return Ok(out.into_result().into());
+                            } else {
+                                (default_core, true, false)
+                            }
+                        }
+                    }
+                } else if is_mutation && requested_task_id.is_none() {
+                    if default_core.isolation_branch().is_some() {
+                        // Loopback callers (including legacy single-task tests) operating while
+                        // default_core is swapped to a legacy isolated worktree follow the normal
+                        // worker path so heartbeats and WriteFence remain enforced.
+                        (default_core, false, false)
+                    } else {
+                        if let Some(bus) = &bus
+                            && let Err(conflicting_ids) = bus.check_web_lead_main_mutation()
+                        {
+                            let out = ToolOutput::json(
+                                serde_json::json!({
+                                    "ok": false,
+                                    "error": "workspace_lease_conflict",
+                                    "message": "cannot mutate main workspace while non-isolated worker task(s) are active",
+                                    "conflicting_task_ids": conflicting_ids,
+                                })
+                                .to_string(),
+                            );
+                            return Ok(out.into_result().into());
+                        }
+                        (default_core, true, true)
+                    }
+                } else {
+                    let core = match requested_task_id.as_deref() {
+                        Some(tid) => {
+                            if let Some(bound) = self
+                                .task_tools
+                                .read()
+                                .expect("task_tools lock")
+                                .get(tid)
+                                .cloned()
+                            {
+                                bound
+                            } else if explicit_required {
+                                match bus.as_ref().and_then(|b| b.get_task(tid).ok()) {
+                                    None => {
+                                        let out = ToolOutput::failure(
+                                            &format!("unknown task_id '{tid}'"),
+                                            uses_json,
+                                        );
+                                        return Ok(out.into_result().into());
+                                    }
+                                    Some(snap) => {
+                                        if snap.task.status.is_terminal()
+                                            && request.name == "report_task_done"
+                                        {
+                                            default_core
+                                        } else if snap.task.status.is_terminal() {
+                                            let out = ToolOutput::failure(
+                                                &format!(
+                                                    "task '{tid}' is already finalized with status {:?}",
+                                                    snap.task.status
+                                                ),
+                                                uses_json,
+                                            );
+                                            return Ok(out.into_result().into());
+                                        } else if snap.task.isolation_branch.is_some() {
+                                            let out = ToolOutput::failure(
+                                                &format!(
+                                                    "isolated workspace for task '{tid}' is not registered or no longer active"
+                                                ),
+                                                uses_json,
+                                            );
+                                            return Ok(out.into_result().into());
+                                        } else {
+                                            default_core
+                                        }
+                                    }
+                                }
+                            } else {
+                                default_core
+                            }
+                        }
+                        None => {
+                            if explicit_required {
+                                let out = ToolOutput::failure(
+                                    "task_id is required while swarm/concurrent tasks are active. Copy the exact ID from the trigger prompt on every call, for example task_id=\"task_20261215_000001_aabbcc\"; do not omit it or invent a new ID.",
                                     uses_json,
                                 );
                                 return Ok(out.into_result().into());
@@ -608,25 +1172,16 @@ impl McpServer {
                                 default_core
                             }
                         }
-                    }
-                } else {
-                    default_core
-                }
-            }
-            None => {
-                if explicit_required {
-                    let out = ToolOutput::failure(
-                        "task_id is required while swarm/concurrent tasks are active. Copy the exact ID from the trigger prompt on every call, for example task_id=\"task_20261215_000001_aabbcc\"; do not omit it or invent a new ID.",
-                        uses_json,
-                    );
-                    return Ok(out.into_result().into());
-                } else {
-                    default_core
+                    };
+                    (core, false, false)
                 }
             }
         };
         let tool_bus = core.task_bus();
-        let heartbeat = if let Some(bus) = tool_bus.clone() {
+        let request_bytes = serde_json::to_vec(&request)
+            .map(|encoded| encoded.len() as u64)
+            .unwrap_or(0);
+        let heartbeat = if !skip_heartbeat && let Some(bus) = tool_bus.clone() {
             let name = request.name.to_string();
             let requested = requested_task_id.clone();
             Some(
@@ -646,6 +1201,7 @@ impl McpServer {
             id: id.clone(),
             cancel: cancel.clone(),
         };
+        let bound_task_id = core.bound_task_id().map(str::to_owned);
         let worker_cancel = cancel.clone();
         let runtime = tokio::runtime::Handle::current();
         let is_report_done = request.name == "report_task_done";
@@ -687,7 +1243,7 @@ impl McpServer {
                 output = async move {
                     if matches!(request.name.as_ref(),"shell_exec"|"scoped_exec") {
                         // Supervise async commands independently of the blocking filesystem pool.
-                        return tokio::spawn(dispatch_tool(core,request,worker_cancel)).await.map_err(|_|McpError::internal_error("command worker failed",None))?;
+                        return tokio::spawn(dispatch_tool(core,request,worker_cancel,lead_main_repo)).await.map_err(|_|McpError::internal_error("command worker failed",None))?;
                     }
                     // Filesystem/AST work must not block the timer or /abort on
                     // a Tokio runtime thread. Blocking I/O cancellation remains
@@ -697,7 +1253,7 @@ impl McpServer {
                         tokio::select! {
                             biased;
                             _ = worker_cancel.cancelled() => Ok(ToolOutput::failure("execution was cancelled", uses_json)),
-                            output = dispatch_tool(core, request, worker_cancel.clone()) => output,
+                            output = dispatch_tool(core, request, worker_cancel.clone(), lead_main_repo) => output,
                         }
                     })).await.map_err(|_| McpError::internal_error("tool worker failed", None))?
                 } => output,
@@ -711,24 +1267,39 @@ impl McpServer {
             ),
         };
         if let Some(hb) = heartbeat {
-            hb.finish(!tool_output.is_error);
+            let response_bytes = serde_json::to_vec(&tool_output.clone().into_result())
+                .map(|encoded| encoded.len() as u64)
+                .unwrap_or(0);
+            hb.finish(!tool_output.is_error, request_bytes, response_bytes);
         }
-        if is_report_done
-            && let Some(tid) = requested_task_id.as_deref()
-            && let Some(bus) = &tool_bus
-            && let Ok(snap) = bus.get_task(tid)
-            && snap.task.status.is_terminal()
-            && !snap.task.managed
-        {
-            self.task_tools
-                .write()
-                .expect("task_tools lock")
-                .remove(tid);
+        if is_report_done && let Some(bus) = &tool_bus {
+            let response_task_id = tool_output
+                .structured_content
+                .as_ref()
+                .and_then(|v| v.get("task_id"))
+                .and_then(serde_json::Value::as_str);
+            let finalized_tid = requested_task_id
+                .as_deref()
+                .or(bound_task_id.as_deref())
+                .or(response_task_id)
+                .map(str::to_owned)
+                .or_else(|| bus.active_task_id());
+            if let Some(tid) = finalized_tid
+                && let Ok(snap) = bus.get_task(&tid)
+                && snap.task.status.is_terminal()
+                && !snap.task.managed
+            {
+                self.task_tools
+                    .write()
+                    .expect("task_tools lock")
+                    .remove(&tid);
+            }
         }
         Ok(tool_output.into_result().into())
     }
 }
 
+#[derive(Clone)]
 struct ToolOutput {
     content: Vec<ContentBlock>,
     is_error: bool,
@@ -838,6 +1409,7 @@ async fn dispatch_tool(
     core: Arc<AgentTools>,
     request: CallToolRequestParams,
     cancel: CancellationToken,
+    lead_main_repo: bool,
 ) -> Result<ToolOutput, McpError> {
     let args = request.arguments;
     Ok(match request.name.as_ref() {
@@ -853,19 +1425,35 @@ async fn dispatch_tool(
         "code_search" => {
             text_output(core.bounded_text(core.code_search_inner(arguments(args)?, &cancel)))
         }
+        "code_context" => ToolOutput::json(
+            core.bounded_text(core.code_context_inner(arguments(args)?, &cancel))
+                .text,
+        ),
         "batch_read" => {
             text_output(core.bounded_text(core.batch_read_inner(arguments(args)?, &cancel)))
         }
         "read_image" => ToolOutput::blocks(core.read_image_inner(arguments(args)?, &cancel)),
         "git_diff" => text_output(core.git_diff_inner(arguments(args)?, cancel).await),
-        "shell_exec" => ToolOutput::json(core.shell_exec(arguments(args)?, cancel).await),
+        "shell_exec" => ToolOutput::json(
+            core.shell_exec_with_lead(arguments(args)?, cancel, lead_main_repo)
+                .await,
+        ),
         "safe_patch" => text_output(
-            core.bounded_mutation_text(core.safe_patch_inner(arguments(args)?, cancel).await),
+            core.bounded_mutation_text(
+                core.safe_patch_inner(arguments(args)?, cancel, lead_main_repo)
+                    .await,
+            ),
         ),
         "scoped_exec" => text_output(
-            core.bounded_mutation_text(core.scoped_exec_inner(arguments(args)?, cancel).await),
+            core.bounded_mutation_text(
+                core.scoped_exec_inner(arguments(args)?, cancel, lead_main_repo)
+                    .await,
+            ),
         ),
-        "rollback_last" => ToolOutput::text(core.rollback_last(arguments(args)?).await),
+        "rollback_last" => ToolOutput::text(
+            core.rollback_last_with_lead(arguments(args)?, lead_main_repo)
+                .await,
+        ),
         "get_pending_task" => ToolOutput::json(core.get_pending_task(arguments(args)?)),
         "report_task_done" => {
             ToolOutput::json(core.report_task_done(arguments(args)?, cancel).await)
@@ -887,7 +1475,9 @@ impl ServerHandler for McpServer {
         } else {
             format!("{SERVER_INSTRUCTIONS} [safe mode: shell_exec disabled]")
         };
-        if self.enable_delegate {
+        if self.endpoint_role == RequestRole::WebLead {
+            instructions.push_str(WEB_LEAD_INSTRUCTIONS);
+        } else if self.enable_delegate {
             instructions.push_str(DELEGATE_INSTRUCTIONS);
         }
         let core = self.core();
@@ -931,17 +1521,14 @@ impl ServerHandler for McpServer {
         _: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        let local_host = request_is_verified_local(&context);
-        Ok(ListToolsResult::with_all_items(
-            self.definitions
-                .iter()
-                .filter(|tool| local_host || !is_batch_orchestration_tool(tool.name.as_ref()))
-                .cloned()
-                .collect(),
-        ))
+        let role = self.request_role(&context);
+        Ok(ListToolsResult::with_all_items(self.tools_for_role(role)))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
+        if self.endpoint_role == RequestRole::WebLead && is_worker_delegate_tool(name) {
+            return None;
+        }
         self.definitions
             .iter()
             .find(|tool| tool.name == name)
@@ -953,8 +1540,15 @@ impl ServerHandler for McpServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        let local_host = request_is_verified_local(&context);
-        self.guarded_call_with_origin(request, context.ct, local_host)
+        let role = self.request_role(&context);
+        let progress = context
+            .meta
+            .get_progress_token()
+            .map(|token| ProgressReporter {
+                token,
+                peer: context.peer.clone(),
+            });
+        self.guarded_call_with_role_and_progress(request, context.ct, role, progress)
             .await
     }
 }
@@ -1088,25 +1682,43 @@ impl AgentTools {
     }
 
     fn check_mutation(&self) -> ToolResult<()> {
-        self.check_mutation_for_restore()?;
+        self.check_mutation_with_lead(false)
+    }
+
+    fn check_mutation_with_lead(&self, lead_main_repo: bool) -> ToolResult<()> {
+        self.check_mutation_for_restore_with_lead(lead_main_repo)?;
         self.snapshots.ensure_no_pending_restore()?;
         Ok(())
     }
 
-    fn check_mutation_for_restore(&self) -> ToolResult<()> {
+    fn check_mutation_for_restore_with_lead(&self, lead_main_repo: bool) -> ToolResult<()> {
         if self.retired.load(std::sync::atomic::Ordering::Acquire) {
             return Err(helpers::problem(
                 "workspace changed before the tool started",
             ));
         }
+        if lead_main_repo && self.isolation_branch.is_some() {
+            return Err(helpers::problem(
+                "cannot mutate main workspace while a legacy isolated worktree is active",
+            ));
+        }
         if let Some(bus) = &self.task_bus {
-            match self.bound_task_id.as_deref() {
-                Some(task_id) => {
-                    bus.check_mutation_for_task(Some(task_id), self.isolation_branch.as_deref())
+            if lead_main_repo && self.bound_task_id.is_none() {
+                bus.check_mutation_for_lead_main().map_err(|conflicting| {
+                    helpers::problem(format!(
+                        "cannot mutate main workspace while non-isolated worker task(s) are active: {}",
+                        conflicting.join(", ")
+                    ))
+                })?;
+            } else {
+                match self.bound_task_id.as_deref() {
+                    Some(task_id) => {
+                        bus.check_mutation_for_task(Some(task_id), self.isolation_branch.as_deref())
+                    }
+                    None => bus.check_mutation(self.isolation_branch.as_deref()),
                 }
-                None => bus.check_mutation(self.isolation_branch.as_deref()),
+                .map_err(helpers::problem)?;
             }
-            .map_err(helpers::problem)?;
         }
         Ok(())
     }
@@ -1147,6 +1759,10 @@ impl AgentTools {
 
     pub fn bound_task_id(&self) -> Option<&str> {
         self.bound_task_id.as_deref()
+    }
+
+    pub fn isolation_branch(&self) -> Option<&str> {
+        self.isolation_branch.as_deref()
     }
 
     pub fn confines_writes_to_root(&self) -> bool {
@@ -1195,19 +1811,21 @@ impl AgentTools {
     }
 
     /// Applies operator overrides on top of `[redaction]` in allowlist.toml.
-    /// `gateway_secret` (the gateway key) is erased verbatim from every
+    /// Every non-empty secret in `gateway_secrets` is erased verbatim from every
     /// output and local ledger.
-    pub fn with_redaction(
+    pub fn with_redaction_secrets(
         mut self,
         no_redact: bool,
-        gateway_secret: Option<&str>,
+        gateway_secrets: &[&str],
     ) -> ToolResult<Self> {
         let mut redactor = self.redactor.as_ref().clone();
         if no_redact {
             redactor = redactor.with_enabled(false);
         }
-        if let Some(secret) = gateway_secret {
-            redactor = redactor.with_exact_secret(secret);
+        for secret in gateway_secrets {
+            if !secret.is_empty() {
+                redactor = redactor.with_exact_secret(secret);
+            }
         }
         let redactor = Arc::new(redactor);
         self.ledger
@@ -1220,6 +1838,16 @@ impl AgentTools {
         self.redactor = redactor;
         self.executor.set_redactor(self.redactor.clone());
         Ok(self)
+    }
+
+    /// Applies operator overrides on top of `[redaction]` in allowlist.toml.
+    /// `gateway_secret` (the gateway key) is erased verbatim from every
+    /// output and local ledger.
+    pub fn with_redaction(self, no_redact: bool, gateway_secret: Option<&str>) -> ToolResult<Self> {
+        match gateway_secret {
+            Some(secret) => self.with_redaction_secrets(no_redact, &[secret]),
+            None => self.with_redaction_secrets(no_redact, &[]),
+        }
     }
 
     pub fn redactor(&self) -> &Redactor {

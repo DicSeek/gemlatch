@@ -422,6 +422,7 @@ fn parses_candidate_models_review_findings_and_batch_priority() {
         paused_reason: None,
         checkpoint_path: None,
         report_path: Some("D:/ws/.mcp-trash/reports/batch_big.json".into()),
+        merge_readiness: None,
         items: (0..10)
             .map(|idx| BatchItemCompact {
                 id: format!("item_{idx}"),
@@ -517,6 +518,8 @@ fn batch_context_files_merge_defaults_override_per_item_and_reject_escapes() {
         None,
         false,
         &root,
+        None,
+        false,
     )
     .unwrap();
     let tasks = &prepared.manifest.tasks;
@@ -546,6 +549,8 @@ fn batch_context_files_merge_defaults_override_per_item_and_reject_escapes() {
         None,
         false,
         &root,
+        None,
+        false,
     )
     .unwrap_err();
     assert!(error.contains("unsafe component"), "{error}");
@@ -561,6 +566,8 @@ fn batch_context_files_merge_defaults_override_per_item_and_reject_escapes() {
         None,
         false,
         &root,
+        None,
+        false,
     )
     .unwrap_err();
     assert!(error.contains("operator-configured preset"), "{error}");
@@ -586,6 +593,8 @@ fn batch_submit_rejects_preset_bypasses_and_attach_any() {
             None,
             false,
             &root,
+            None,
+            false,
         )
         .unwrap_err();
         assert!(
@@ -609,6 +618,8 @@ fn batch_submit_rejects_preset_bypasses_and_attach_any() {
         None,
         false,
         &root,
+        None,
+        false,
     )
     .unwrap_err();
     assert!(error.contains("attach_any"), "{error}");
@@ -625,6 +636,8 @@ fn batch_submit_rejects_preset_bypasses_and_attach_any() {
         None,
         false,
         &root,
+        None,
+        false,
     )
     .unwrap_err();
     assert!(error.contains("attach_any"), "{error}");
@@ -652,6 +665,8 @@ fn batch_context_planning_rejects_directory_and_outside_absolute_path() {
         None,
         false,
         &root,
+        None,
+        false,
     )
     .unwrap_err();
     assert!(error.contains("not a regular file"), "{error}");
@@ -668,6 +683,8 @@ fn batch_context_planning_rejects_directory_and_outside_absolute_path() {
         None,
         false,
         &root,
+        None,
+        false,
     )
     .unwrap_err();
     assert!(error.contains("outside or unavailable"), "{error}");
@@ -713,6 +730,8 @@ fn batch_context_planning_rejects_symlink_escape() {
         None,
         false,
         &root,
+        None,
+        false,
     )
     .unwrap_err();
     assert!(error.contains("outside or unavailable"), "{error}");
@@ -959,6 +978,7 @@ fn bounded_batch_json_preserves_critical_items_ahead_of_completed() {
         paused_reason: Some("rate_limited".into()),
         checkpoint_path: Some("/tmp/batches/batch_crit.json".into()),
         report_path: None,
+        merge_readiness: None,
         items,
         retry_after_sec: Some(60),
         report_error: None,
@@ -1075,5 +1095,63 @@ fn batch_preflight_detects_nested_and_wildcard_allow_write_overlaps() {
             ..Default::default()
         })
         .is_ok()
+    );
+}
+
+#[test]
+fn prepare_batch_submission_cross_workspace_root_and_per_item_roots() {
+    use std::fs;
+
+    let temp = tempdir().unwrap();
+    let gateway_root = temp.path().join("gateway_repo");
+    let repo_a = temp.path().join("repo_a");
+    let repo_b = temp.path().join("repo_b");
+    fs::create_dir_all(&gateway_root).unwrap();
+    fs::create_dir_all(&repo_a).unwrap();
+    fs::create_dir_all(&repo_b).unwrap();
+
+    let mut t1 = sample_task("a_task");
+    t1.template = Some(TaskTemplate::Recon);
+    let mut t2 = sample_task("b_task");
+    t2.template = Some(TaskTemplate::Recon);
+    t2.workspace = Some(repo_b.clone());
+
+    let manifest = BatchManifest {
+        workspace_root: Some(repo_a.clone()),
+        tasks: vec![t1, t2],
+        ..Default::default()
+    };
+
+    // Rejected when allow_cross_workspace = false.
+    let err = prepare_batch_submission(
+        manifest.clone(),
+        Some(2),
+        None,
+        false,
+        &gateway_root,
+        None,
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("must match the gateway workspace"),
+        "unexpected error: {err}"
+    );
+
+    // Accepted when allow_cross_workspace = true, preserving top-level and per-item roots.
+    let prepared =
+        prepare_batch_submission(manifest, Some(2), None, false, &gateway_root, None, true)
+            .unwrap();
+    let canon_a = fs::canonicalize(&repo_a).unwrap();
+    let canon_b = fs::canonicalize(&repo_b).unwrap();
+    assert_eq!(prepared.checkpoint.workspace_root.as_ref(), Some(&canon_a));
+    assert_eq!(prepared.checkpoint.items.len(), 2);
+    assert_eq!(
+        prepared.checkpoint.items[0].workspace_root.as_ref(),
+        Some(&canon_a)
+    );
+    assert_eq!(
+        prepared.checkpoint.items[1].workspace_root.as_ref(),
+        Some(&canon_b)
     );
 }

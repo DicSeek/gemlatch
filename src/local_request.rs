@@ -5,6 +5,16 @@ use axum::http::{HeaderMap, header::HOST, uri::Authority};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VerifiedLocalRequest;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestRole {
+    /// Local host (Antigravity / Claude Code / Codex), authenticated via loopback + local_headers
+    LocalHost,
+    /// Web Lead (user's regular browser lead session), authenticated via /mcp/lead/{lead_key}
+    WebLead,
+    /// Managed Worker (Chrome-GemLatch 9222 swarm/delegate tab), authenticated via /mcp/{secret_key}
+    Worker,
+}
+
 /// Fail closed unless the Host header names the local gateway and no proxy,
 /// tunnel, or browser-origin forwarding metadata is present.
 pub fn local_headers(headers: &HeaderMap) -> bool {

@@ -57,6 +57,18 @@ pub(super) struct Cli {
     pub(super) no_redact: bool,
     #[arg(long)]
     pub(super) rotate_key: bool,
+    /// Opt into the Web Lead MCP endpoint (`/mcp/lead/{lead_key}`). Off by default (safe-by-default).
+    #[arg(long)]
+    pub(super) enable_web_lead: bool,
+    /// Defaults to lead.key alongside secret.key (or the executable), not in the workspace.
+    #[arg(long)]
+    pub(super) lead_key_file: Option<PathBuf>,
+    /// Rotate lead.key before starting the gateway.
+    #[arg(long)]
+    pub(super) rotate_lead_key: bool,
+    /// Maximum concurrent global workers allowed across batches (1..=8).
+    #[arg(long, default_value_t = 4)]
+    pub(super) max_global_workers: usize,
 }
 
 pub(super) fn parse_read_root_arg(raw: &str) -> Result<gemlatch::sandbox::ReadRootSpec, String> {
@@ -117,7 +129,7 @@ pub(super) enum Commands {
     },
     /// Diagnose the local gateway, public tunnel, Chrome CDP, and Gemini Web readiness.
     Doctor(DoctorArgs),
-    /// Install a GemLatch delegation rule for Antigravity, Claude Code, or Cursor.
+    /// Install a GemLatch delegation rule for Antigravity, Claude Code, Cursor, or Codex.
     InstallRule(InstallRuleArgs),
     #[command(hide = true)]
     EgoRelease(EgoReleaseArgs),
@@ -147,12 +159,12 @@ pub(super) struct InstallRuleArgs {
     pub(super) mention: String,
     #[arg(long, value_enum, default_value = "zh")]
     pub(super) lang: RuleLanguage,
-    /// Defaults to global for Antigravity and Claude Code, project for Cursor.
+    /// Defaults to global for Antigravity, Claude Code, and Codex; project for Cursor.
     #[arg(long, value_enum)]
     pub(super) scope: Option<RuleScope>,
-    /// `always_on` loads the rule in every conversation (default). `skill` installs an on-demand
-    /// SKILL.md that is only loaded when the user explicitly asks for GemLatch delegation.
-    #[arg(long, value_enum, default_value_t = RuleMode::AlwaysOn)]
+    /// `hybrid` (default) installs a concise resident rule plus the full on-demand SKILL.md.
+    /// `always_on` keeps the legacy full rule; `skill` installs only the on-demand skill.
+    #[arg(long, value_enum, default_value_t = RuleMode::Hybrid)]
     pub(super) mode: RuleMode,
     /// Project directory for project scope (defaults to the working directory).
     #[arg(long)]
@@ -167,6 +179,9 @@ pub(super) struct InstallRuleArgs {
     /// Override the destination file.
     #[arg(long)]
     pub(super) output: Option<PathBuf>,
+    /// Override the SKILL.md destination (required with --output in hybrid mode).
+    #[arg(long)]
+    pub(super) skill_output: Option<PathBuf>,
     /// Print the destination and rendered rule without writing.
     #[arg(long)]
     pub(super) dry_run: bool,

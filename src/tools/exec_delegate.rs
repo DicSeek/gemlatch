@@ -127,7 +127,7 @@ impl AgentTools {
                 }
             }
         }
-        let mut response = json_with_count(payload.clone(), count);
+        let response = json_with_count(payload.clone(), count);
         if response.len() > self.response_bytes {
             return Err(crate::task_bus::TaskBusError::InvalidInput(format!(
                 "task response exceeds the configured budget ({} bytes required, {} available); shorten the task or increase max_response_bytes",
@@ -138,48 +138,265 @@ impl AgentTools {
         if !include_context {
             return Ok(response);
         }
-        let mut remaining = (self.response_bytes - response.len()).min(4096);
-        let mut context = Vec::new();
-        let mut omitted = Vec::new();
-        for (index, file) in task.context_files.iter().enumerate().take(8) {
-            let mut reason = "unreadable";
-            if file.len() > 512 {
-                reason = "path too long";
-            } else if remaining == 0 {
-                reason = "budget";
-            } else if let Ok(resolved) = self.resolve_read_path(file) {
-                if let Ok(text) = super::helpers::read_text(&resolved.path) {
-                    let (safe, hits) = self
-                        .redactor
-                        .redact_counted(crate::redact::text_kind_for_path(&resolved.path), &text);
-                    let preview =
-                        crate::guard::truncate_utf8(&safe, remaining, "\n[context truncated]");
-                    context.push(serde_json::json!({"path": self.redactor.redact(TextKind::Source,&resolved.display_path),"text":preview}));
-                    payload["context"] = serde_json::json!(context);
-                    let candidate = json_with_count(payload.clone(), count + hits);
-                    if candidate.len() <= self.response_bytes {
-                        count += hits;
-                        response = candidate;
-                        remaining = remaining.saturating_sub(preview.len());
+        let context_budget = context_files_budget(self.response_bytes);
+        let response_limit = self
+            .response_bytes
+            .min(response.len().saturating_add(context_budget));
+        payload["context_budget_bytes"] = serde_json::json!(context_budget);
+        payload["auto_context"] = serde_json::json!(task.auto_context);
+        let mut requested = task
+            .context_files
+            .iter()
+            .cloned()
+            .map(|raw| (raw, None))
+            .collect::<Vec<_>>();
+        let parsed_explicit = task
+            .context_files
+            .iter()
+            .filter_map(|raw| crate::context_files::parse_context_anchor(raw).ok())
+            .collect::<Vec<_>>();
+        if task.auto_context {
+            let root = self.sandbox.root().to_path_buf();
+            let explicit_paths = parsed_explicit
+                .iter()
+                .map(|anchor| anchor.path.clone())
+                .collect::<std::collections::BTreeSet<_>>();
+            for (path, reason) in
+                crate::context_files::suggest_auto_context_paths(&parsed_explicit, |relative| {
+                    root.join(relative).is_file()
+                })
+            {
+                if !explicit_paths.contains(&path) {
+                    requested.push((path, Some(reason)));
+                }
+            }
+        }
+        let mut context = Vec::<serde_json::Value>::new();
+        let mut delivered = Vec::new();
+        let mut omitted = Vec::<serde_json::Value>::new();
+        for (index, (raw, auto_reason)) in requested.into_iter().enumerate() {
+            let safe_anchor = self.redactor.redact(TextKind::Source, &raw);
+            if index >= 32 {
+                omitted.push(serde_json::json!({
+                    "index": index,
+                    "path": safe_anchor,
+                    "reason": "item_limit"
+                }));
+                continue;
+            }
+            let anchor = match crate::context_files::parse_context_anchor(&raw) {
+                Ok(anchor) => anchor,
+                Err(error) => {
+                    omitted.push(serde_json::json!({
+                        "index": index,
+                        "path": safe_anchor,
+                        "reason": format!("invalid_anchor: {error}")
+                    }));
+                    continue;
+                }
+            };
+            let resolved = match self.resolve_read_path(&anchor.path) {
+                Ok(resolved) if resolved.path.is_file() => resolved,
+                Ok(_) => {
+                    omitted.push(serde_json::json!({
+                        "index": index,
+                        "path": safe_anchor,
+                        "reason": "not_a_regular_file"
+                    }));
+                    continue;
+                }
+                Err(_) => {
+                    omitted.push(serde_json::json!({
+                        "index": index,
+                        "path": safe_anchor,
+                        "reason": "missing_or_unavailable"
+                    }));
+                    continue;
+                }
+            };
+            let raw_text = match super::helpers::read_text(&resolved.path) {
+                Ok(text) => text,
+                Err(_) => {
+                    omitted.push(serde_json::json!({
+                        "index": index,
+                        "path": safe_anchor,
+                        "reason": "unreadable"
+                    }));
+                    continue;
+                }
+            };
+            let (safe_text, hits) = self
+                .redactor
+                .redact_counted(crate::redact::text_kind_for_path(&resolved.path), &raw_text);
+            let lines = safe_text.lines().collect::<Vec<_>>();
+            let total_lines = lines.len();
+            if total_lines == 0 {
+                omitted.push(serde_json::json!({
+                    "index": index,
+                    "path": safe_anchor,
+                    "reason": "empty_file"
+                }));
+                continue;
+            }
+            let (start, mut end, reason, selection_truncated) =
+                if let (Some(start), Some(end)) = (anchor.start_line, anchor.end_line) {
+                    if start > total_lines {
+                        omitted.push(serde_json::json!({
+                            "index": index,
+                            "path": safe_anchor,
+                            "reason": "range_out_of_bounds"
+                        }));
                         continue;
                     }
-                    context.pop();
-                    payload["context"] = serde_json::json!(context);
-                    reason = "budget";
+                    (start, end.min(total_lines), "explicit_range", false)
+                } else if let Some(symbol) = &anchor.symbol {
+                    let Some(symbols) = crate::symbols::extract(&resolved.path, &raw_text) else {
+                        omitted.push(serde_json::json!({
+                            "index": index,
+                            "path": safe_anchor,
+                            "reason": "symbols_unsupported"
+                        }));
+                        continue;
+                    };
+                    let found = match crate::context_files::unique_symbol(&symbols, symbol) {
+                        Ok(found) => found,
+                        Err(reason) => {
+                            omitted.push(serde_json::json!({
+                                "index": index,
+                                "path": safe_anchor,
+                                "reason": reason
+                            }));
+                            continue;
+                        }
+                    };
+                    (
+                        found.lines.0,
+                        found.lines.1.min(total_lines),
+                        "symbol_anchor",
+                        false,
+                    )
+                } else {
+                    (
+                        1,
+                        total_lines.min(200),
+                        auto_reason.unwrap_or("explicit_path"),
+                        total_lines > 200,
+                    )
+                };
+            if start == 0 || end < start {
+                omitted.push(serde_json::json!({
+                    "index": index,
+                    "path": safe_anchor,
+                    "reason": "invalid_range"
+                }));
+                continue;
+            }
+            let digest = crate::read_output::sha256_hex(raw_text.as_bytes());
+            let safe_path = self
+                .redactor
+                .redact(TextKind::Source, &resolved.display_path);
+            let make_section = |end_line: usize, truncated: bool| {
+                let mut section = serde_json::json!({
+                    "path": safe_path,
+                    "start_line": start,
+                    "end_line": end_line,
+                    "sha256_prefix": &digest[..16],
+                    "text": lines[start - 1..end_line].join("\n"),
+                    "reason": reason,
+                });
+                if truncated {
+                    section["truncated"] = serde_json::json!(true);
+                    section["next_start_line"] = serde_json::json!(end_line + 1);
+                } else if selection_truncated {
+                    section["file_truncated"] = serde_json::json!(true);
                 }
+                section
+            };
+            let fits = |trial: &[serde_json::Value], payload: &mut serde_json::Value| {
+                payload["context"] = serde_json::json!(trial);
+                json_with_count(payload.clone(), count + hits).len() <= response_limit
+            };
+            let mut chosen = None;
+            let mut trial = context.clone();
+            trial.push(make_section(end, false));
+            if fits(&trial, &mut payload) {
+                chosen = Some((end, false));
             } else {
-                reason = "missing or unavailable";
+                let mut low = start;
+                let mut high = end.saturating_sub(1);
+                while low <= high {
+                    let middle = low + (high - low) / 2;
+                    let mut candidate_context = context.clone();
+                    candidate_context.push(make_section(middle, true));
+                    if fits(&candidate_context, &mut payload) {
+                        chosen = Some((middle, true));
+                        low = middle.saturating_add(1);
+                    } else if middle == 0 {
+                        break;
+                    } else {
+                        high = middle - 1;
+                    }
+                }
             }
-            omitted.push(serde_json::json!({"index":index,"reason":reason}));
-        }
-        if !omitted.is_empty() {
-            payload["context_omitted"] = omitted.into();
-            let candidate = json_with_count(payload, count);
-            if candidate.len() <= self.response_bytes {
-                response = candidate;
+            payload["context"] = serde_json::json!(context);
+            if let Some((chosen_end, truncated)) = chosen {
+                end = chosen_end;
+                context.push(make_section(end, truncated));
+                delivered.push((index, safe_anchor, hits));
+                count += hits;
+                payload["context"] = serde_json::json!(context);
+            } else {
+                omitted.push(serde_json::json!({
+                    "index": index,
+                    "path": safe_anchor,
+                    "reason": "budget"
+                }));
             }
         }
-        Ok(response)
+        // Diagnostics are optional and may be larger than all delivered source
+        // snippets. Keep the first explicit snippets before detailed omissions,
+        // and never let diagnostics replace the task receipt with a budget error.
+        let mut omitted_count = omitted.len();
+        omitted.truncate(32);
+        loop {
+            let object = payload.as_object_mut().expect("task payload is an object");
+            if omitted.is_empty() {
+                object.remove("context_omitted");
+            } else {
+                object.insert("context_omitted".into(), serde_json::json!(omitted));
+            }
+            if omitted_count > omitted.len() {
+                object.insert(
+                    "context_omitted_count".into(),
+                    serde_json::json!(omitted_count),
+                );
+            }
+            if context.is_empty() {
+                object.remove("context");
+            } else {
+                object.insert("context".into(), serde_json::json!(context));
+            }
+            let candidate = json_with_count(payload.clone(), count);
+            if candidate.len() <= response_limit {
+                return Ok(candidate);
+            }
+            if omitted.pop().is_some() {
+                continue;
+            }
+            let Some((index, path, hits)) = delivered.pop() else {
+                // With no room for optional metadata, the original bounded
+                // receipt still claims the task and supplies its instructions.
+                return Ok(response);
+            };
+            context.pop();
+            count = count.saturating_sub(hits);
+            omitted_count += 1;
+            omitted.push(serde_json::json!({
+                "index": index,
+                "path": path,
+                "reason": "budget"
+            }));
+        }
     }
 
     pub async fn report_task_done(
@@ -297,9 +514,57 @@ impl AgentTools {
                     }
                     let cmd_started = std::time::Instant::now();
                     let kind = text_kind_for_command(cmd);
-                    let mut res = if cmd.trim_start().starts_with("preset:") {
-                        match crate::delegate::parse_preset_acceptance_command(cmd) {
-                            Ok((preset_name, preset_args)) => {
+                    let preset_request = if cmd.trim_start().starts_with("preset:") {
+                        crate::delegate::parse_preset_acceptance_command(cmd).ok()
+                    } else {
+                        None
+                    };
+                    let cache_context = preset_request.as_ref().and_then(|(name, args)| {
+                        let cwd_relative = match cwd.as_deref() {
+                            Some(path) => {
+                                // Never reuse a root receipt for validation that
+                                // actually runs from an external allowed alias.
+                                let relative = path.strip_prefix(self.sandbox.root()).ok()?;
+                                if relative.as_os_str().is_empty() {
+                                    ".".to_owned()
+                                } else {
+                                    relative.to_string_lossy().replace('\\', "/")
+                                }
+                            }
+                            None => ".".to_owned(),
+                        };
+                        self.executor
+                            .readonly_preset_identity(name, args)
+                            .and_then(|identity| {
+                                crate::verification_cache::prepare(
+                                    self.sandbox.root(),
+                                    &cwd_relative,
+                                    name,
+                                    identity.preset_version,
+                                    &identity.definition_fingerprint,
+                                    args,
+                                )
+                            })
+                    });
+                    let cached = cache_context
+                        .as_ref()
+                        .and_then(crate::verification_cache::VerificationCacheContext::lookup);
+                    let mut res = if let Some(receipt) = cached {
+                        AcceptanceCommandResult {
+                            command: cmd.clone(),
+                            passed: receipt.passed,
+                            exit_code: Some(0),
+                            timed_out: false,
+                            duration_ms: receipt.duration_ms,
+                            output_tail: format!(
+                                "verification cache hit; original_duration_ms={}",
+                                receipt.original_duration_ms.unwrap_or(receipt.duration_ms)
+                            ),
+                            verification: Some(receipt),
+                        }
+                    } else if cmd.trim_start().starts_with("preset:") {
+                        match preset_request.clone() {
+                            Some((preset_name, preset_args)) => {
                                 match self
                                     .executor
                                     .execute_with_override(
@@ -322,6 +587,7 @@ impl AgentTools {
                                             redacted += exec_res.redacted;
                                             exec_res.output
                                         },
+                                        verification: None,
                                     },
                                     Err(err) => AcceptanceCommandResult {
                                         command: cmd.clone(),
@@ -330,16 +596,18 @@ impl AgentTools {
                                         timed_out: false,
                                         duration_ms: cmd_started.elapsed().as_millis() as u64,
                                         output_tail: err.to_string(),
+                                        verification: None,
                                     },
                                 }
                             }
-                            Err(error) => AcceptanceCommandResult {
+                            None => AcceptanceCommandResult {
                                 command: cmd.clone(),
                                 passed: false,
                                 exit_code: None,
                                 timed_out: false,
                                 duration_ms: cmd_started.elapsed().as_millis() as u64,
-                                output_tail: error,
+                                output_tail: "invalid preset acceptance command".to_owned(),
+                                verification: None,
                             },
                         }
                     } else {
@@ -375,6 +643,7 @@ impl AgentTools {
                                     timed_out: proc_res.timed_out,
                                     duration_ms: proc_res.duration_ms,
                                     output_tail: combined,
+                                    verification: None,
                                 }
                             }
                             Err(err) => AcceptanceCommandResult {
@@ -384,9 +653,19 @@ impl AgentTools {
                                 timed_out: false,
                                 duration_ms: cmd_started.elapsed().as_millis() as u64,
                                 output_tail: err.to_string(),
+                                verification: None,
                             },
                         }
                     };
+                    if let Some(context) = &cache_context
+                        && res.verification.is_none()
+                    {
+                        let receipt = context.miss_receipt(res.passed, res.duration_ms);
+                        if res.passed {
+                            context.store(&receipt);
+                        }
+                        res.verification = Some(receipt);
+                    }
                     let (command, hits) = self.redactor.redact_counted(kind, &res.command);
                     redacted += hits;
                     res.command = command;
@@ -489,7 +768,7 @@ impl AgentTools {
     }
 
     pub async fn scoped_exec(&self, args: ScopedExecArgs, cancel: CancellationToken) -> String {
-        self.bounded_mutation_text(self.scoped_exec_inner(args, cancel).await)
+        self.bounded_mutation_text(self.scoped_exec_inner(args, cancel, false).await)
             .text
     }
 
@@ -497,9 +776,10 @@ impl AgentTools {
         &self,
         args: ScopedExecArgs,
         cancel: CancellationToken,
+        lead_main_repo: bool,
     ) -> ToolResult<ToolText> {
         let _operation = self.mutation.lock().await;
-        self.check_mutation()?;
+        self.check_mutation_with_lead(lead_main_repo)?;
         // Validation failures are rejected calls, not a failed cargo check.
         self.executor
             .validate(&args.preset, args.args.as_deref().unwrap_or(&[]))?;
@@ -531,22 +811,35 @@ impl AgentTools {
     }
 
     pub async fn shell_exec(&self, args: ShellExecArgs, cancel: CancellationToken) -> String {
+        self.shell_exec_with_lead(args, cancel, false).await
+    }
+
+    pub(super) async fn shell_exec_with_lead(
+        &self,
+        args: ShellExecArgs,
+        cancel: CancellationToken,
+        lead_main_repo: bool,
+    ) -> String {
         if !self.allow_shell_exec {
             return "[ERROR] shell_exec is disabled in safe mode; restart with --enable-shell-exec or set allow_shell_exec = true".to_owned();
         }
-        self.json_response(self.shell_exec_inner(args, cancel).await, None)
+        self.json_response(
+            self.shell_exec_inner(args, cancel, lead_main_repo).await,
+            None,
+        )
     }
 
     pub(super) async fn shell_exec_inner(
         &self,
         args: ShellExecArgs,
         cancel: CancellationToken,
+        lead_main_repo: bool,
     ) -> ToolResult<String> {
         let _operation = tokio::select! {
             _ = cancel.cancelled() => return Err(problem("execution was cancelled before starting")),
             operation = self.mutation.lock() => operation,
         };
-        self.check_mutation()?;
+        self.check_mutation_with_lead(lead_main_repo)?;
         if self.confine_writes_to_root {
             let cwd =
                 crate::shell::resolve_cwd_with_sandbox(&self.sandbox, args.subpath.as_deref())?;
@@ -634,6 +927,15 @@ impl AgentTools {
         let count = self.redactor.redact_value(&mut value);
         json_with_count(value, count)
     }
+}
+
+fn context_files_budget(response_bytes: usize) -> usize {
+    let configured = std::env::var("GEMLATCH_CONTEXT_FILES_BYTES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(24 * 1024)
+        .clamp(1024, 256 * 1024);
+    configured.min(response_bytes)
 }
 
 fn json_with_count(mut value: serde_json::Value, count: usize) -> String {

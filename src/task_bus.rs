@@ -149,6 +149,8 @@ pub struct AcceptanceCommandResult {
     pub timed_out: bool,
     pub duration_ms: u64,
     pub output_tail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<crate::verification_cache::VerificationReceipt>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -241,6 +243,8 @@ pub struct TaskRecord {
     #[serde(default)]
     pub context_files: Vec<String>,
     #[serde(default)]
+    pub auto_context: bool,
+    #[serde(default)]
     pub allowed_write_globs: Vec<String>,
     #[serde(default)]
     pub forbidden_paths: Vec<String>,
@@ -256,6 +260,8 @@ pub struct TaskRecord {
     pub batch_index: Option<usize>,
     #[serde(default)]
     pub require_task_id: bool,
+    #[serde(default)]
+    pub depth: u32,
     pub created_at: String,
     pub claimed_at: Option<String>,
     pub updated_at: String,
@@ -288,6 +294,8 @@ pub struct SubmitTaskRequest {
     #[serde(default)]
     pub context_files: Vec<String>,
     #[serde(default)]
+    pub auto_context: bool,
+    #[serde(default)]
     pub allowed_write_globs: Vec<String>,
     #[serde(default)]
     pub forbidden_paths: Vec<String>,
@@ -309,6 +317,10 @@ pub struct SubmitTaskRequest {
     pub allow_concurrent: bool,
     #[serde(default)]
     pub require_task_id: bool,
+    #[serde(default)]
+    pub depth: u32,
+    #[serde(default)]
+    pub wait_for_global_slot: bool,
     #[serde(default)]
     pub force: bool,
 }
@@ -358,12 +370,18 @@ pub struct McpHeartbeat {
     #[serde(default)]
     pub total_tool_duration_ms: u64,
     #[serde(default)]
+    pub mcp_request_bytes: u64,
+    #[serde(default)]
+    pub mcp_response_bytes: u64,
+    #[serde(default)]
     pub acceptance_in_flight: usize,
     #[serde(default)]
     pub acceptance_started_unix: u64,
     pub total_calls_for_task: u64,
     pub last_tool_name: Option<String>,
     pub last_activity_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_successful_business_tool_at: Option<String>,
     pub recent_tools: Vec<ToolTrace>,
 }
 
@@ -589,6 +607,30 @@ impl TaskBus {
         isolation_branch: Option<&str>,
     ) -> Result<(), &'static str> {
         self.check_mutation_for_task(None, isolation_branch)
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.notify_tx.subscribe()
+    }
+
+    pub fn check_web_lead_main_mutation(&self) -> Result<(), Vec<String>> {
+        let guard = self.state.lock().expect("task bus mutex poisoned");
+        let conflicting: Vec<String> = guard
+            .data
+            .tasks
+            .iter()
+            .filter(|task| !task.status.is_terminal() && task.isolation_branch.is_none())
+            .map(|task| task.task_id.clone())
+            .collect();
+        if conflicting.is_empty() {
+            Ok(())
+        } else {
+            Err(conflicting)
+        }
+    }
+
+    pub fn check_mutation_for_lead_main(&self) -> Result<(), Vec<String>> {
+        self.check_web_lead_main_mutation()
     }
 
     fn report_summary(&self, text: &str) -> String {
@@ -874,6 +916,7 @@ impl TaskBus {
                 .filter(|t| t.is_read_only())
                 .map(|_| generate_nonce()),
             context_files: req.context_files,
+            auto_context: req.auto_context,
             allowed_write_globs: req.allowed_write_globs,
             forbidden_paths: req.forbidden_paths,
             isolation_branch,
@@ -883,6 +926,7 @@ impl TaskBus {
             batch_id: req.batch_id,
             batch_index: req.batch_index,
             require_task_id: req.require_task_id,
+            depth: req.depth,
             created_at: timestamp.clone(),
             claimed_at: None,
             updated_at: timestamp,
@@ -1503,6 +1547,18 @@ impl TaskBus {
         ok: bool,
         duration_ms: u64,
     ) {
+        self.finish_tool_io(task_id, tool_name, ok, duration_ms, 0, 0);
+    }
+
+    pub(crate) fn finish_tool_io(
+        &self,
+        task_id: Option<&str>,
+        tool_name: &str,
+        ok: bool,
+        duration_ms: u64,
+        request_bytes: u64,
+        response_bytes: u64,
+    ) {
         let mut guard = self.state.lock().expect("task bus mutex poisoned");
         guard.total_in_flight = guard.total_in_flight.saturating_sub(1);
         let Some(id) = task_id else {
@@ -1516,8 +1572,15 @@ impl TaskBus {
         heartbeat.completed_calls = heartbeat.completed_calls.saturating_add(1);
         heartbeat.total_tool_duration_ms =
             heartbeat.total_tool_duration_ms.saturating_add(duration_ms);
+        heartbeat.mcp_request_bytes = heartbeat.mcp_request_bytes.saturating_add(request_bytes);
+        heartbeat.mcp_response_bytes = heartbeat.mcp_response_bytes.saturating_add(response_bytes);
         heartbeat.last_tool_name = Some(tool_name.to_owned());
         heartbeat.last_activity_at = Some(timestamp.clone());
+        if ok && !matches!(tool_name, "get_pending_task" | "report_task_done") {
+            heartbeat
+                .first_successful_business_tool_at
+                .get_or_insert_with(|| timestamp.clone());
+        }
         heartbeat.recent_tools.push(ToolTrace {
             tool: tool_name.to_owned(),
             ok,
@@ -1682,6 +1745,7 @@ mod tests {
             max_acceptance_retries: None,
             template: None,
             context_files: vec!["src/main.rs".into()],
+            auto_context: false,
             allowed_write_globs: vec![],
             forbidden_paths: vec![],
             managed: None,
@@ -1693,6 +1757,8 @@ mod tests {
             batch_index: None,
             allow_concurrent: false,
             require_task_id: false,
+            depth: 0,
+            wait_for_global_slot: false,
             force,
         }
     }
@@ -1989,6 +2055,33 @@ mod tests {
         let snap = bus.get_task(&task.task_id).unwrap();
         assert_eq!(snap.mcp_heartbeat.completed_calls, 2);
         assert_eq!(snap.mcp_heartbeat.total_tool_duration_ms, 50);
+    }
+
+    #[test]
+    fn heartbeat_records_first_successful_business_tool_not_lifecycle_or_failure() {
+        let root = tempdir().unwrap();
+        let bus = TaskBus::load(root.path()).unwrap();
+        let task = bus.submit_task(sample_req("Analyze", false)).unwrap();
+        bus.claim_pending_task(None).unwrap();
+        for (tool, ok) in [
+            ("get_pending_task", true),
+            ("code_search", false),
+            ("report_task_done", true),
+        ] {
+            bus.start_tool(tool, Some(&task.task_id));
+            bus.finish_tool(Some(&task.task_id), tool, ok, 1);
+        }
+        let read_heartbeat = || bus.get_task(&task.task_id).unwrap().mcp_heartbeat;
+        assert!(read_heartbeat().first_successful_business_tool_at.is_none());
+        bus.start_tool("batch_read", Some(&task.task_id));
+        bus.finish_tool(Some(&task.task_id), "batch_read", true, 1);
+        let first = read_heartbeat().first_successful_business_tool_at;
+        assert!(first.is_some());
+        bus.start_tool("code_search", Some(&task.task_id));
+        bus.finish_tool(Some(&task.task_id), "code_search", true, 1);
+        let heartbeat = read_heartbeat();
+        assert_eq!(heartbeat.first_successful_business_tool_at, first);
+        assert_eq!(heartbeat.completed_calls, 5);
     }
 
     #[test]
@@ -2328,5 +2421,80 @@ mod tests {
         );
         bus.finish_tool(Some(&task.task_id), "code_search", true, 5);
         assert_eq!(bus.in_flight_calls(), 0);
+    }
+
+    #[test]
+    fn check_web_lead_main_mutation_allows_idle_and_isolated_only() {
+        let temp = tempdir().unwrap();
+        let sandbox = SandboxPath::new(temp.path()).unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+
+        assert_eq!(bus.check_web_lead_main_mutation(), Ok(()));
+        assert_eq!(bus.check_mutation_for_lead_main(), Ok(()));
+
+        let mut isolated_req = sample_req("Isolated task", false);
+        isolated_req.allow_concurrent = true;
+        isolated_req.depth = 2;
+        let isolated = bus
+            .submit_task_at(
+                isolated_req,
+                &sandbox,
+                Some("t_iso".into()),
+                Some("gemlatch/t_iso".into()),
+            )
+            .unwrap();
+        assert_eq!(isolated.depth, 2);
+        assert_eq!(bus.check_web_lead_main_mutation(), Ok(()));
+        assert_eq!(bus.check_mutation_for_lead_main(), Ok(()));
+
+        let mut non_iso_req = sample_req("Non-isolated task", false);
+        non_iso_req.allow_concurrent = true;
+        let non_iso = bus
+            .submit_task_at(non_iso_req, &sandbox, Some("t_main".into()), None)
+            .unwrap();
+        assert_eq!(non_iso.depth, 0);
+        assert_eq!(
+            bus.check_web_lead_main_mutation(),
+            Err(vec!["t_main".to_owned()])
+        );
+        assert_eq!(
+            bus.check_mutation_for_lead_main(),
+            Err(vec!["t_main".to_owned()])
+        );
+
+        let (done, changed) = bus.cancel_with_transition(&non_iso.task_id).unwrap();
+        assert!(changed);
+        assert!(done.status.is_terminal());
+        assert_eq!(bus.check_web_lead_main_mutation(), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn subscribe_wakes_on_terminal_transition() {
+        let temp = tempdir().unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+        let task = bus.submit_task(sample_req("Watch me", false)).unwrap();
+        let mut rx = bus.subscribe();
+        let initial = *rx.borrow_and_update();
+
+        let (cancelled, changed) = bus.cancel_with_transition(&task.task_id).unwrap();
+        assert!(changed);
+        assert_eq!(cancelled.status, TaskStatus::Cancelled);
+
+        tokio::time::timeout(Duration::from_secs(2), rx.changed())
+            .await
+            .expect("subscribe should wake promptly")
+            .expect("sender should stay alive");
+        assert!(*rx.borrow() > initial);
+    }
+
+    #[test]
+    fn task_record_depth_defaults_to_zero() {
+        let temp = tempdir().unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+        let task = bus.submit_task(sample_req("Depth default", false)).unwrap();
+        let mut value = serde_json::to_value(&task).unwrap();
+        value.as_object_mut().unwrap().remove("depth");
+        let parsed: TaskRecord = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed.depth, 0);
     }
 }
