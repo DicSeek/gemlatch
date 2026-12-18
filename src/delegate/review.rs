@@ -228,6 +228,7 @@ pub(super) async fn run_cross_review(
         max_acceptance_retries: 1,
         template: Some(TaskTemplate::Review),
         context_files: primary_report.changed_files.clone(),
+        auto_context: false,
         attachments: Vec::new(),
         attach_any: false,
         review_feedback: None,

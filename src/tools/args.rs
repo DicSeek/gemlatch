@@ -32,6 +32,25 @@ pub struct CodeSearchArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct CodeContextArgs {
+    /// Explicit regular-expression anchors. Natural-language questions are
+    /// intentionally not accepted because they cannot be searched
+    /// deterministically.
+    pub patterns: Option<Vec<String>>,
+    /// Explicit symbol names to locate in Rust/TypeScript/TSX outlines.
+    pub symbols: Option<Vec<String>>,
+    /// Optional workspace-relative files or directories. A path may carry a
+    /// fragment anchor such as `src/auth.rs:18-72` or
+    /// `src/auth.rs#authenticate`.
+    pub paths: Option<Vec<String>>,
+    pub subpath: Option<String>,
+    pub include: Option<Vec<String>>,
+    pub max_bytes: Option<usize>,
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ReadItem {
     pub path: String,
     pub start_line: Option<usize>,
@@ -145,6 +164,21 @@ pub struct BatchSubmitArgs {
     pub stop_on_error: Option<bool>,
     /// Local Chrome DevTools Protocol port for the background scheduler (default 9222).
     pub cdp_port: Option<u16>,
+    /// Optional caller supplied key used to safely replay a timed out submission.
+    pub idempotency_key: Option<String>,
+    /// Optional top-level target workspace root override (avoids switching the gateway root).
+    #[serde(default)]
+    pub workspace_root: Option<String>,
+    /// Optional caller task ID for anti-recursion protection.
+    #[serde(default)]
+    pub caller_task_id: Option<String>,
+    /// Optional delegation depth for anti-recursion protection.
+    #[serde(default)]
+    pub depth: Option<u32>,
+    /// Optional task ID; rejected by anti-recursion guard if supplied by a worker.
+    #[serde(default)]
+    #[schemars(skip)]
+    pub task_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -154,6 +188,23 @@ pub struct BatchStatusArgs {
     pub batch_id: String,
     /// Include bounded summaries and artifact paths for finished tasks (default true).
     pub include_results: Option<bool>,
+    /// Opaque next_page_cursor from a truncated response. If the batch changes,
+    /// a continuation expires; start a new status request without a cursor.
+    pub page_cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BatchConcurrencyAdviceArgs {
+    /// Inline batch manifest object to validate and analyze without submitting it.
+    pub manifest: serde_json::Value,
+    /// Optional proposed parallelism cap (1..=8). The advice never changes it.
+    pub max_parallel: Option<usize>,
+    /// Optional base_ref considered by manifest validation.
+    pub base_ref: Option<String>,
+    /// Optional target workspace root, resolved with the same boundary checks as batch_submit.
+    #[serde(default)]
+    pub workspace_root: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -163,8 +214,30 @@ pub struct BatchWaitArgs {
     pub batch_id: String,
     /// Omit on the first call. Pass the returned token on later calls to wait for the next state change.
     pub after_token: Option<String>,
-    /// Maximum long-poll duration, capped at 14000 ms so result collection stays below the MCP tool deadline.
+    /// Maximum long-poll duration. Defaults to 60000 ms when the host negotiates
+    /// MCP Progress (heartbeat every 10s) and 14000 ms otherwise.
     pub timeout_ms: Option<u64>,
+    /// "terminal" (default) wakes only for terminal subtasks, human attention,
+    /// pause, or batch completion; "any_change" wakes on any state change.
+    #[serde(default)]
+    pub wake_on: Option<BatchWakeOn>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchWakeOn {
+    #[default]
+    Terminal,
+    AnyChange,
+}
+
+impl BatchWakeOn {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Terminal => "terminal",
+            Self::AnyChange => "any_change",
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -174,4 +247,25 @@ pub struct BatchCancelArgs {
     pub batch_id: String,
     /// Also cancel in-flight MCP tool executions belonging to the batch.
     pub abort_inflight: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BatchListArgs {
+    /// Maximum number of batches to return (default 20, clamped 1..=100).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Optional status filter (e.g. "running", "queued", "paused", "completed", "failed", "cancelled").
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Optional origin filter: "local_host" or "web_lead".
+    #[serde(default)]
+    pub origin: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceSwitchArgs {
+    /// Target workspace directory path.
+    pub root: String,
 }

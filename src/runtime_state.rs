@@ -14,6 +14,32 @@ const LEASE: &str = "isolation_lease.json";
 const COOLDOWNS: &str = "model_cooldowns.json";
 pub const DEFAULT_RETRY_AFTER_SEC: u64 = 600;
 pub const BATCH_CHECKPOINT_SCHEMA_VERSION: u32 = 2;
+const IDEMPOTENCY_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
+const BATCH_CHANGE_LOG_ENTRIES: usize = 128;
+const BATCH_CHANGE_LOG_BYTES: usize = 256 * 1024;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BatchIdempotencyRecord {
+    pub request_hash: String,
+    pub batch_id: String,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct BatchChangeLog {
+    batch_id: String,
+    entries: Vec<BatchChangeEntry>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct BatchChangeEntry {
+    previous_token: Option<String>,
+    token: String,
+    changed_indices: Vec<usize>,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -49,6 +75,12 @@ pub struct Isolation {
     pub cargo_target_dir: Option<PathBuf>,
     #[serde(default)]
     pub private_cargo_target: bool,
+    #[serde(default)]
+    pub pooled_cargo_target: bool,
+    #[serde(default)]
+    pub cargo_target_lock: Option<PathBuf>,
+    #[serde(default)]
+    pub worktree_prepare_ms: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -95,6 +127,8 @@ pub struct IsolationResult {
     pub retained_worktree: Option<PathBuf>,
     #[serde(default)]
     pub preservation_error: Option<String>,
+    #[serde(default)]
+    pub worktree_prepare_ms: u64,
 }
 
 /// Separate versioned record keeps historical leases readable.
@@ -121,6 +155,23 @@ pub struct RecoveryDiagnostic {
     pub next_retry_unix: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchOrigin {
+    #[default]
+    LocalHost,
+    WebLead,
+}
+
+impl BatchOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalHost => "local_host",
+            Self::WebLead => "web_lead",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct BatchCheckpointItem {
@@ -134,6 +185,10 @@ pub struct BatchCheckpointItem {
     pub target_id: Option<String>,
     pub isolation_branch: Option<String>,
     pub commit_sha: Option<String>,
+    #[serde(default)]
+    pub workspace_root: Option<PathBuf>,
+    #[serde(default)]
+    pub base_head: Option<String>,
     pub worktree_path: Option<PathBuf>,
     pub retained_worktree: Option<PathBuf>,
     pub artifact_status: Option<String>,
@@ -155,6 +210,8 @@ pub struct BatchCheckpoint {
     pub schema_version: u32,
     pub batch_id: String,
     pub status: String,
+    #[serde(default)]
+    pub origin: BatchOrigin,
     pub max_parallel: usize,
     pub base_head: Option<String>,
     pub workspace_root: Option<PathBuf>,
@@ -174,6 +231,8 @@ pub struct BatchCheckpoint {
     pub cooldown_until_unix: Option<u64>,
     pub retry_after_sec: Option<u64>,
     pub report_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_readiness: Option<crate::delegate::merge::MergeReadiness>,
     pub resume_history: Vec<String>,
     pub items: Vec<BatchCheckpointItem>,
 }
@@ -198,6 +257,12 @@ pub fn unix_now() -> u64 {
 pub struct BatchSummary {
     batch_id: String,
     status: String,
+    #[serde(default)]
+    pub origin: BatchOrigin,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub workspace_root: PathBuf,
     max_parallel: usize,
     updated_at: String,
     paused_reason: Option<String>,
@@ -216,6 +281,9 @@ impl From<BatchCheckpoint> for BatchSummary {
         Self {
             batch_id: cp.batch_id,
             status: cp.status,
+            origin: cp.origin,
+            created_at: cp.created_at,
+            workspace_root: cp.workspace_root.unwrap_or_default(),
             max_parallel: cp.max_parallel,
             updated_at: cp.updated_at,
             paused_reason: cp.paused_reason,
@@ -554,6 +622,159 @@ impl RuntimeState {
             .join(format!("{batch_id}.scheduler.stderr.log")))
     }
 
+    fn batch_change_log_path(&self, batch_id: &str) -> io::Result<PathBuf> {
+        validate_batch_id(batch_id)?;
+        Ok(self.batches.join(format!("{batch_id}.changes.json")))
+    }
+
+    fn batch_change_log(&self, batch_id: &str) -> io::Result<BatchChangeLog> {
+        let path = self.batch_change_log_path(batch_id)?;
+        Ok(
+            read_json(&path, BATCH_CHANGE_LOG_BYTES)?.unwrap_or_else(|| BatchChangeLog {
+                batch_id: batch_id.to_owned(),
+                entries: Vec::new(),
+            }),
+        )
+    }
+
+    fn record_batch_change(
+        &self,
+        checkpoint: &BatchCheckpoint,
+        previous: Option<&BatchCheckpoint>,
+    ) -> io::Result<()> {
+        let token = Self::batch_state_token(checkpoint);
+        let previous_token = previous.map(Self::batch_state_token);
+        if previous_token.as_deref() == Some(token.as_str()) {
+            return Ok(());
+        }
+        let changed_indices = match previous {
+            Some(previous) => checkpoint
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(index, item)| {
+                    (previous.items.get(index) != Some(item)).then_some(index)
+                })
+                .collect(),
+            None => (0..checkpoint.items.len()).collect(),
+        };
+        let mut log = self.batch_change_log(&checkpoint.batch_id)?;
+        if log.batch_id != checkpoint.batch_id {
+            return Err(io::Error::other("batch change log ID mismatch"));
+        }
+        log.entries.push(BatchChangeEntry {
+            previous_token,
+            token,
+            changed_indices,
+        });
+        while log.entries.len() > BATCH_CHANGE_LOG_ENTRIES
+            || crate::budgets::encode_json(&log, BATCH_CHANGE_LOG_BYTES).is_err()
+        {
+            if log.entries.len() <= 1 {
+                log.entries.clear();
+                break;
+            }
+            log.entries.remove(0);
+        }
+        let bytes = crate::budgets::encode_json(&log, BATCH_CHANGE_LOG_BYTES)?;
+        write_atomic(&self.batch_change_log_path(&checkpoint.batch_id)?, &bytes)
+    }
+
+    /// Return changed item indexes since `after_token`. If the bounded history no
+    /// longer contains a complete token chain, return every current item and set
+    /// `resync_required` so callers treat the result as a full snapshot.
+    pub fn batch_changed_items_since(
+        &self,
+        checkpoint: &BatchCheckpoint,
+        after_token: Option<&str>,
+    ) -> io::Result<(Vec<usize>, bool)> {
+        let current = Self::batch_state_token(checkpoint);
+        let all = || (0..checkpoint.items.len()).collect::<Vec<_>>();
+        let Some(after_token) = after_token.filter(|token| !token.is_empty()) else {
+            return Ok((all(), true));
+        };
+        if after_token == current {
+            return Ok((Vec::new(), false));
+        }
+        let log = self.batch_change_log(&checkpoint.batch_id)?;
+        if log.batch_id != checkpoint.batch_id {
+            return Ok((all(), true));
+        }
+        let mut cursor = after_token.to_owned();
+        let mut changed = std::collections::BTreeSet::new();
+        loop {
+            let Some(entry) = log
+                .entries
+                .iter()
+                .find(|entry| entry.previous_token.as_deref() == Some(cursor.as_str()))
+            else {
+                return Ok((all(), true));
+            };
+            changed.extend(entry.changed_indices.iter().copied());
+            cursor.clone_from(&entry.token);
+            if cursor == current {
+                let indices = changed
+                    .into_iter()
+                    .filter(|index| *index < checkpoint.items.len())
+                    .collect();
+                return Ok((indices, false));
+            }
+            if changed.len()
+                > checkpoint
+                    .items
+                    .len()
+                    .saturating_mul(BATCH_CHANGE_LOG_ENTRIES)
+            {
+                return Ok((all(), true));
+            }
+        }
+    }
+
+    fn batch_idempotency_path(&self, key_hash: &str) -> io::Result<PathBuf> {
+        if key_hash.len() != 64 || !key_hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(io::Error::other("invalid idempotency key hash"));
+        }
+        Ok(self.batches.join(format!("idempotency-{key_hash}.json")))
+    }
+
+    pub fn batch_idempotency_record(
+        &self,
+        key_hash: &str,
+    ) -> io::Result<Option<BatchIdempotencyRecord>> {
+        let path = self.batch_idempotency_path(key_hash)?;
+        let Some(record) = read_json::<BatchIdempotencyRecord>(&path, 16 * 1024)? else {
+            return Ok(None);
+        };
+        let created = DateTime::parse_from_rfc3339(&record.created_at)
+            .map_err(|_| io::Error::other("invalid idempotency record timestamp"))?;
+        if Utc::now().signed_duration_since(created).num_milliseconds()
+            > IDEMPOTENCY_RETENTION_SECS.saturating_mul(1000)
+        {
+            fs::remove_file(path)?;
+            return Ok(None);
+        }
+        Ok(Some(record))
+    }
+
+    pub fn set_batch_idempotency_record(
+        &self,
+        key_hash: &str,
+        record: &BatchIdempotencyRecord,
+    ) -> io::Result<()> {
+        let path = self.batch_idempotency_path(key_hash)?;
+        let bytes = crate::budgets::encode_json(record, 16 * 1024)?;
+        write_atomic(&path, &bytes)
+    }
+
+    pub fn remove_batch_idempotency_record(&self, key_hash: &str) -> io::Result<()> {
+        let path = self.batch_idempotency_path(key_hash)?;
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     fn manifest_path(&self, hash: &str) -> io::Result<PathBuf> {
         if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(io::Error::other("invalid checkpoint manifest hash"));
@@ -612,8 +833,10 @@ impl RuntimeState {
 
     pub fn set_batch_checkpoint(&self, checkpoint: &BatchCheckpoint) -> io::Result<PathBuf> {
         let path = self.batch_checkpoint_path(&checkpoint.batch_id)?;
+        let previous = self.batch_progress(&checkpoint.batch_id)?;
         let bytes = crate::budgets::encode_json(checkpoint, crate::budgets::REPORT_BYTES)?;
         write_atomic(&path, &bytes)?;
+        self.record_batch_change(checkpoint, previous.as_ref())?;
         let next = self.batch_changed.borrow().wrapping_add(1);
         self.batch_changed.send_replace(next);
         self.batch_summaries
@@ -637,7 +860,13 @@ impl RuntimeState {
         for entry in fs::read_dir(&self.batches)? {
             let entry = entry?;
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.ends_with(".json")
+                && !name.ends_with(".changes.json")
+                && !name.starts_with("idempotency-")
+            {
                 paths.insert(path, entry);
             }
         }
@@ -1417,5 +1646,143 @@ mod recovery_tests {
             .map(|c| c.batch_id)
             .collect();
         assert_eq!(listed, vec!["batch-01", "batch-02"]);
+    }
+
+    #[test]
+    fn batch_idempotency_record_survives_runtime_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let key_hash = "a".repeat(64);
+        let record = BatchIdempotencyRecord {
+            request_hash: "b".repeat(64),
+            batch_id: "batch_idempotent".into(),
+            created_at: Utc::now().to_rfc3339(),
+        };
+        RuntimeState::open(temp.path(), 3009)
+            .unwrap()
+            .set_batch_idempotency_record(&key_hash, &record)
+            .unwrap();
+
+        let reopened = RuntimeState::open(temp.path(), 3009).unwrap();
+        assert_eq!(
+            reopened.batch_idempotency_record(&key_hash).unwrap(),
+            Some(record)
+        );
+    }
+
+    #[test]
+    fn batch_change_log_reports_exact_changes_and_expired_tokens_resync() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = RuntimeState::open(temp.path(), 3010).unwrap();
+        let mut checkpoint = BatchCheckpoint {
+            schema_version: BATCH_CHECKPOINT_SCHEMA_VERSION,
+            batch_id: "batch-delta".into(),
+            status: "running".into(),
+            items: vec![
+                BatchCheckpointItem {
+                    id: "one".into(),
+                    index: 0,
+                    status: "queued".into(),
+                    ..Default::default()
+                },
+                BatchCheckpointItem {
+                    id: "two".into(),
+                    index: 1,
+                    status: "queued".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        runtime.set_batch_checkpoint(&checkpoint).unwrap();
+        let token_one = RuntimeState::batch_state_token(&checkpoint);
+
+        checkpoint.revision = 2;
+        checkpoint.items[0].status = "running".into();
+        runtime.set_batch_checkpoint(&checkpoint).unwrap();
+        let token_two = RuntimeState::batch_state_token(&checkpoint);
+
+        checkpoint.revision = 3;
+        checkpoint.items[1].status = "completed".into();
+        runtime.set_batch_checkpoint(&checkpoint).unwrap();
+        let token_three = RuntimeState::batch_state_token(&checkpoint);
+
+        assert_eq!(
+            runtime
+                .batch_changed_items_since(&checkpoint, Some(&token_two))
+                .unwrap(),
+            (vec![1], false)
+        );
+        assert_eq!(
+            runtime
+                .batch_changed_items_since(&checkpoint, Some(&token_one))
+                .unwrap(),
+            (vec![0, 1], false)
+        );
+        assert_eq!(
+            runtime
+                .batch_changed_items_since(&checkpoint, Some(&token_three))
+                .unwrap(),
+            (Vec::new(), false)
+        );
+        assert_eq!(
+            runtime
+                .batch_changed_items_since(&checkpoint, Some(&"0".repeat(64)))
+                .unwrap(),
+            (vec![0, 1], true)
+        );
+        assert_eq!(
+            runtime
+                .batch_changed_items_since(&checkpoint, None)
+                .unwrap(),
+            (vec![0, 1], true)
+        );
+    }
+
+    #[test]
+    fn batch_origin_serde_and_summary_fields() {
+        assert_eq!(BatchOrigin::LocalHost.as_str(), "local_host");
+        assert_eq!(BatchOrigin::WebLead.as_str(), "web_lead");
+        assert_eq!(
+            serde_json::to_string(&BatchOrigin::LocalHost).unwrap(),
+            "\"local_host\""
+        );
+        assert_eq!(
+            serde_json::to_string(&BatchOrigin::WebLead).unwrap(),
+            "\"web_lead\""
+        );
+
+        let legacy: BatchCheckpoint = serde_json::from_str(
+            r#"{"schema_version":2,"batch_id":"legacy-1","status":"completed","max_parallel":1}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.origin, BatchOrigin::LocalHost);
+
+        let ws = PathBuf::from("/tmp/ws-root");
+        let item_ws = PathBuf::from("/tmp/item-ws");
+        let cp = BatchCheckpoint {
+            schema_version: BATCH_CHECKPOINT_SCHEMA_VERSION,
+            batch_id: "web-lead-1".into(),
+            status: "running".into(),
+            origin: BatchOrigin::WebLead,
+            created_at: "2026-12-17T00:00:00Z".into(),
+            workspace_root: Some(ws.clone()),
+            items: vec![BatchCheckpointItem {
+                id: "item-1".into(),
+                index: 0,
+                workspace_root: Some(item_ws.clone()),
+                base_head: Some("abc123".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let rt_item: BatchCheckpointItem =
+            serde_json::from_value(serde_json::to_value(&cp.items[0]).unwrap()).unwrap();
+        assert_eq!(rt_item.workspace_root, Some(item_ws));
+        assert_eq!(rt_item.base_head.as_deref(), Some("abc123"));
+
+        let summary = BatchSummary::from(cp);
+        assert_eq!(summary.origin, BatchOrigin::WebLead);
+        assert_eq!(summary.created_at, "2026-12-17T00:00:00Z");
+        assert_eq!(summary.workspace_root, ws);
     }
 }

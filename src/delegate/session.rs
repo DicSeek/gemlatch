@@ -62,6 +62,10 @@ pub(super) struct HealthResponse {
     pub(super) tools: Option<usize>,
     pub(super) delegate: Option<bool>,
     #[serde(default)]
+    pub(super) web_lead: Option<bool>,
+    #[serde(default)]
+    pub(super) max_global_workers: Option<usize>,
+    #[serde(default)]
     pub(super) redaction: Option<bool>,
     pub(super) root: Option<String>,
     #[serde(default)]
@@ -173,6 +177,7 @@ pub(super) fn classify_dom_error(err: DomError) -> DelegateError {
         | DomError::InputNotFound
         | DomError::MentionNotSelected(_)
         | DomError::SendFailed
+        | DomError::DispatchBlocked(_)
         | DomError::ApprovalRequired { .. }
         | DomError::AttachmentFailed(_) => DelegateErrorKind::CdpUnavailable,
     };
@@ -332,47 +337,6 @@ pub(super) fn maybe_update_session_chat_url(
     *last_saved_url = candidate_url.to_owned();
 }
 
-pub(super) async fn refresh_final_chat_url(
-    persist_session: bool,
-    cdp: &CdpClient,
-    current_url: &mut String,
-    workspace_root: Option<&Path>,
-    session: &mut DelegateSession,
-    last_saved_url: &mut String,
-    task_scoped: Option<&str>,
-) {
-    if is_specific_gemini_chat_url(current_url) {
-        maybe_update_session_chat_url(
-            persist_session,
-            workspace_root,
-            session,
-            last_saved_url,
-            current_url,
-            task_scoped,
-        );
-        return;
-    }
-    if let Ok(Ok(val)) = tokio::time::timeout(
-        Duration::from_millis(800),
-        cdp.eval_json("location.href || ''"),
-    )
-    .await
-        && let Some(fresh_url) = val.as_str()
-        && !fresh_url.is_empty()
-        && is_specific_gemini_chat_url(fresh_url)
-    {
-        *current_url = fresh_url.to_owned();
-        maybe_update_session_chat_url(
-            persist_session,
-            workspace_root,
-            session,
-            last_saved_url,
-            fresh_url,
-            task_scoped,
-        );
-    }
-}
-
 async fn idle_tab_input_is_empty(cdp: &CdpClient, selectors: &DomSelectors) -> bool {
     let sel_json = serde_json::to_string(&selectors.input).unwrap_or_else(|_| "[]".into());
     let script = format!(
@@ -441,24 +405,29 @@ pub(super) async fn select_or_open_leased_tab(
         ));
     }
     if continue_chat {
-        if let Some(sess) = session
-            && let Some(found) = pages
+        let mut matched_any = false;
+        if let Some(sess) = session.filter(|sess| is_specific_gemini_chat_url(&sess.chat_url)) {
+            let mut matches: Vec<_> = pages
                 .iter()
-                .find(|t| t.id == sess.target_id || t.url == sess.chat_url)
-        {
-            return match CdpTargetLease::try_acquire(
-                cdp_port, &found.id, task_id, batch_id, ttl_sec,
-            ) {
-                Ok(Some(lease)) => Ok(((*found).clone(), true, false, lease)),
-                Ok(None) => Err(
-                    "target tab for --continue is currently leased by another active worker".into(),
-                ),
-                Err(err) => Err(format!("failed to acquire CDP target lease: {err}")),
-            };
+                .copied()
+                .filter(|tab| gemini_tab_urls_match(&tab.url, &sess.chat_url))
+                .collect();
+            // A target id is only a preference among tabs with the correct conversation.
+            matches.sort_by_key(|tab| tab.id != sess.target_id);
+            for found in matches {
+                matched_any = true;
+                match CdpTargetLease::try_acquire(cdp_port, &found.id, task_id, batch_id, ttl_sec) {
+                    Ok(Some(lease)) => return Ok((found.clone(), true, false, lease)),
+                    Ok(None) => continue,
+                    Err(err) => return Err(format!("failed to acquire CDP target lease: {err}")),
+                }
+            }
         }
-        return Err(
-            "no matching previous delegate session tab found for --continue; start a fresh chat with --new-chat".into(),
-        );
+        return Err(if matched_any {
+            "target tab for --continue is currently leased by another active worker".into()
+        } else {
+            "no matching previous delegate session conversation found for --continue; start a fresh chat with --new-chat".into()
+        });
     }
     // Reuse an already-hydrated idle fresh `/app` landing tab when available to avoid
     // cold-booting heavy Gemini landing pages and piling up orphan tabs.

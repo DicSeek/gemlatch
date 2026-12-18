@@ -55,9 +55,9 @@ fn tool_manifest_is_safe_by_default_eight_tools() {
     let (_temp, tools) = workspace();
     assert!(!tools.allow_shell_exec());
     let definitions = tool_definitions(false);
-    assert_eq!(definitions.len(), 8);
+    assert_eq!(definitions.len(), 9);
     assert!(definitions.iter().all(|tool| tool.name != "shell_exec"));
-    assert_eq!(tool_definitions(true).len(), 9);
+    assert_eq!(tool_definitions(true).len(), 10);
     assert!(
         tool_definitions(true)
             .iter()
@@ -91,7 +91,7 @@ async fn shell_exec_opted_in_via_allowlist_config() {
     fs::write(&allowlist, source).unwrap();
     let tools = AgentTools::new(temp.path(), allowlist).unwrap();
     assert!(tools.allow_shell_exec());
-    assert_eq!(tool_definitions(tools.allow_shell_exec()).len(), 9);
+    assert_eq!(tool_definitions(tools.allow_shell_exec()).len(), 10);
 }
 
 fn patch(path: &str, old_str: &str, new_str: &str) -> PatchEdit {
@@ -193,7 +193,7 @@ async fn snapshot_appends_real_readonly_git_status_and_diff_stat() {
     let (temp, tools) = workspace();
     fs::write(temp.path().join("tracked.rs"), "old\n").unwrap();
     assert!(
-        Command::new("git")
+        gemlatch::process::background_git()
             .args(["init", "-q"])
             .current_dir(temp.path())
             .status()
@@ -201,7 +201,7 @@ async fn snapshot_appends_real_readonly_git_status_and_diff_stat() {
             .success()
     );
     assert!(
-        Command::new("git")
+        gemlatch::process::background_git()
             .args(["add", "tracked.rs"])
             .current_dir(temp.path())
             .status()
@@ -603,7 +603,7 @@ async fn verify_failure_is_returned_and_ledgered_without_silent_rollback() {
 async fn git_readonly_verify_returns_diff_snapshot_ledger_and_rollback() {
     let (temp, tools) = workspace();
     assert!(
-        Command::new("git")
+        gemlatch::process::background_git()
             .args(["init", "-q"])
             .current_dir(temp.path())
             .status()
@@ -614,7 +614,7 @@ async fn git_readonly_verify_returns_diff_snapshot_ledger_and_rollback() {
     let original = "DUP\r\nDUP\r\nUNIQUE\r\n";
     let file = temp.path().join("dup_fixture.txt");
     fs::write(&file, original).unwrap();
-    let before = Command::new("git")
+    let before = gemlatch::process::background_git()
         .args(["status", "--short"])
         .current_dir(temp.path())
         .output()
@@ -676,7 +676,7 @@ async fn git_readonly_verify_returns_diff_snapshot_ledger_and_rollback() {
         .await;
     assert!(restored.starts_with("[RESTORED] "), "{restored}");
     assert_eq!(fs::read(&file).unwrap(), original.as_bytes());
-    let after = Command::new("git")
+    let after = gemlatch::process::background_git()
         .args(["status", "--short"])
         .current_dir(temp.path())
         .output()
@@ -955,7 +955,7 @@ fn binary_startup_fails_closed_for_missing_malformed_or_in_root_allowlist() {
 async fn nested_git_workspace_does_not_leak_sibling_status() {
     let repo = tempdir().unwrap();
     assert!(
-        Command::new("git")
+        gemlatch::process::background_git()
             .args(["init", "-q"])
             .current_dir(repo.path())
             .status()

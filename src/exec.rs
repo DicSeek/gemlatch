@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -177,6 +178,12 @@ pub struct ExecResult {
     pub output: String,
     pub redacted: usize,
     pub elapsed_ms: u128,
+}
+
+#[derive(Clone, Debug)]
+pub struct ReadonlyPresetIdentity {
+    pub preset_version: &'static str,
+    pub definition_fingerprint: String,
 }
 
 impl ExecResult {
@@ -365,6 +372,39 @@ impl AllowlistExecutor {
         self.validate(name, args)
     }
 
+    pub fn readonly_preset_identity(
+        &self,
+        name: &str,
+        args: &[String],
+    ) -> Option<ReadonlyPresetIdentity> {
+        let preset = self.presets.get(name)?;
+        if !preset.config.read_only {
+            return None;
+        }
+        let (_, final_args) = self.prepare(name, args).ok()?;
+        // read_only is an operator assertion, not an input declaration. Cargo/build
+        // scripts, custom binaries, and arbitrary git commands may see inputs that
+        // cannot be fingerprinted here. Re-run them on every verification.
+        if preset.config.program != "git" || final_args != ["status", "--short"] {
+            return None;
+        }
+        let encoded = serde_json::to_vec(&serde_json::json!({
+            "program": &preset.config.program,
+            "fixed_args": &preset.config.fixed_args,
+            "default_args": &preset.config.default_args,
+            "allow_extra_args": preset.config.allow_extra_args,
+            "allowed_subcommands": &preset.config.allowed_subcommands,
+            "allowed_arg_pattern": &preset.config.allowed_arg_pattern,
+            "read_only": preset.config.read_only,
+            "final_args": final_args,
+        }))
+        .ok()?;
+        Some(ReadonlyPresetIdentity {
+            preset_version: "2-git-status",
+            definition_fingerprint: crate::read_output::sha256_hex(&encoded),
+        })
+    }
+
     pub async fn execute(
         &self,
         name: &str,
@@ -429,6 +469,10 @@ impl AllowlistExecutor {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("CARGO_TERM_COLOR", "never");
+        command.env_remove("RUSTC_WRAPPER");
+        if let Some(wrapper) = validated_rustc_wrapper() {
+            command.env("RUSTC_WRAPPER", wrapper);
+        }
         if let Some(target) = &self.cargo_target_dir {
             command.env("CARGO_TARGET_DIR", strip_verbatim_prefix(target));
         }
@@ -502,6 +546,36 @@ impl AllowlistExecutor {
         }
         Ok((&preset.config, final_args))
     }
+}
+
+pub(crate) fn validated_rustc_wrapper() -> Option<OsString> {
+    let value = std::env::var_os("RUSTC_WRAPPER")?;
+    let text = value.to_string_lossy();
+    if text.is_empty() || text.len() > 1024 || text.chars().any(|character| character.is_control())
+    {
+        return None;
+    }
+    let path = PathBuf::from(&value);
+    if path.is_absolute() || path.components().count() > 1 {
+        return path.is_file().then_some(value);
+    }
+    let path_entries = std::env::var_os("PATH")?;
+    for directory in std::env::split_paths(&path_entries) {
+        let candidate = directory.join(&path);
+        if candidate.is_file() {
+            return Some(value);
+        }
+        #[cfg(windows)]
+        {
+            for extension in ["exe", "cmd", "bat", "com"] {
+                let with_extension = candidate.with_extension(extension);
+                if with_extension.is_file() {
+                    return Some(value);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn program_name(program: &str) -> String {

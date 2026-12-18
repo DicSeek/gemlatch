@@ -46,32 +46,51 @@ Produces `target/release/gemlatch.exe` (Windows) or `target/release/gemlatch` (L
 | `scripts/` | **Daily gateway & tunnel operations (Windows)** — run directly by the user | `start.bat`, `start-delegate.bat`, `start.ps1`, `start-chrome.ps1`, `stop.ps1`, `rotate-key.ps1`, `verify-public.ps1`, `e2e-verify.ps1` |
 | `examples/` | **Opt-in delegation & allowlist templates** — copied/adapted for host agents (Claude Code / Cursor / Antigravity) | `dispatch-delegate.ps1`, `dispatch-delegate.sh`, `delegation-rule*.md`, `allowlist.*.toml` (see [examples/README.md](../examples/README.md)) |
 
-Runtime artifacts (`.runtime/secret.key`, `.runtime/current-mcp-url.txt`, logs, PIDs) are stored under `.runtime/` (gitignored).
+Runtime artifacts (`.runtime/secret.key`, `.runtime/lead.key`, `.runtime/current-mcp-url.txt`, `.runtime/current-lead-mcp-url.txt`, logs, PIDs) are stored under `.runtime/` (gitignored).
 
 ```powershell
-.\scripts\start.ps1 -Workspace "D:\path\to\your\project"                         # Default safe mode (8 tools, -Tunnel auto: prefers ngrok, else cloudflared)
+.\scripts\start.ps1 -Workspace "D:\path\to\your\project"                         # Default safe mode (9 tools, -Tunnel auto: prefers ngrok, else cloudflared)
 .\scripts\start.ps1 -Workspace "D:\path\to\your\project" -Tunnel ngrok           # Force ngrok (pass -NgrokDomain <domain> once to save to .runtime/ngrok-domain.txt)
 .\scripts\start.ps1 -Workspace "D:\path\to\your\project" -Tunnel cloudflared     # Force cloudflared Quick Tunnel
 .\scripts\start.ps1 -Workspace "D:\path\to\your\project" -EnableDelegate         # Subagent delegation (worker + host batch tools, -Tunnel auto; debug Chrome 9222)
+.\scripts\start.ps1 -Workspace "D:\path\to\your\project" -EnableDelegate -EnableWebLead -MaxGlobalWorkers 4  # Add Web Lead Mode (/mcp/lead/<lead_key>, writes .runtime/current-lead-mcp-url.txt)
+.\scripts\start.ps1 -Workspace "D:\path\to\your\project" -EnableDelegate -EnableWebLead -RotateLeadKey       # Rotate lead.key independently of secret.key
+.\scripts\start-delegate.bat -EnableWebLead                                      # Windows double-click/CLI shortcut with Web Lead enabled
 .\scripts\start-chrome.ps1                                                       # Launch Chrome (or fallback to Edge with gemlatch-edge-profile) on CDP 9222 at https://gemini.google.com/app?hl=en
 .\gemlatch.exe install-rule --agent antigravity --mention <AppName>              # Install host-agent delegation rule (antigravity | claude | cursor)
-.\gemlatch.exe install-rule --agent claude --mention <AppName> --mode skill     # On-demand SKILL.md instead of an always-on rule (no per-chat context cost)
+.\gemlatch.exe install-rule --agent codex --mention <AppName>                   # Hybrid rule + skill + safe Codex MCP config
+.\gemlatch.exe install-rule --agent claude --mention <AppName> --mode skill     # Skill-only install (no resident rule)
 .\scripts\start.ps1 -Workspace "D:\path\to\your\project" -TunnelProtocol http2   # Use HTTP/2 for cloudflared if UDP 7844 (QUIC) is blocked
 .\scripts\stop.ps1                                                               # Stop gateway & tunnel (removes current-mcp-url.txt, keeps secret.key)
 .\scripts\rotate-key.ps1                                                         # Rotate 256-bit key (keeps previous tunnel provider/domain)
 .\scripts\verify-public.ps1 -FullSmoke                                           # Read-only public endpoint check (never prints secret.key)
-.\gemlatch.exe doctor --port 3006 --cdp-port 9222                                # One-command health check (add --skip-cdp for Mode 1 only)
+.\gemlatch.exe doctor --port 3006 --cdp-port 9222                                # One-command health check (add --skip-cdp for Mode 1 only; checks Web Lead when enabled)
 ```
 
-On startup, `start.ps1` generates/reuses `.runtime/secret.key`, launches the selected tunnel (`cloudflared` or `ngrok`), verifies a live public `POST /mcp/<key>` `initialize` (`2025-11-25`) handshake, writes the full URL to `.runtime/current-mcp-url.txt`, and copies it to your clipboard. **Treat the full MCP URL as a password.**
+On startup, `start.ps1` generates/reuses `.runtime/secret.key` (and `.runtime/lead.key` when `-EnableWebLead` is passed), launches the selected tunnel (`cloudflared` or `ngrok`), verifies a live public `POST /mcp/<key>` `initialize` (`2025-11-25`) handshake, writes the full URL to `.runtime/current-mcp-url.txt` (and `.runtime/current-lead-mcp-url.txt` for Web Lead, respecting `-RedactUrl`), and copies it to your clipboard. **Treat both full MCP URLs as passwords.**
 
 ### 4. Linux / macOS / Manual CLI
 
 ```bash
 ./target/release/gemlatch --root /path/to/your/project --allowlist ./allowlist.toml --key-file ./secret.key --host 127.0.0.1 --port 3006 --enable-delegate
+# Optional Web Lead Mode (v0.8.0 — requires --enable-delegate; lead.key defaults alongside secret.key):
+./target/release/gemlatch --root /path/to/your/project --allowlist ./allowlist.toml --key-file ./secret.key --lead-key-file ./lead.key --enable-delegate --enable-web-lead --max-global-workers 4
 # Optional cross-directory browsing/editing without delegation:
 ./target/release/gemlatch --unrestricted-fs --root /path/to/projects --allowlist ./allowlist.toml
 ```
+
+New v0.8.0 CLI flags: `--enable-web-lead` (opt-in, requires `--enable-delegate`), `--lead-key-file <PATH>` (defaults to `lead.key` alongside `secret.key`), `--rotate-lead-key`, and `--max-global-workers <N>` (default `4`, valid range `1..=8`, shared across `LocalHost` batches, `WebLead` batches, and standalone `--concurrent` tasks).
+
+`install-rule` defaults to `--mode hybrid`: a concise always-on rule handles routing and safety while the full dispatch/recovery manual lives in the on-demand `gemlatch-delegation/SKILL.md`. Use `--mode always_on` for the legacy full rule or `--mode skill` for skill-only. For Codex, the installer also merges this block into `~/.codex/config.toml` (or `<project>/.codex/config.toml`) without rewriting unrelated tables:
+
+```toml
+[mcp_servers.gemlatch]
+url = "http://127.0.0.1:3006/mcp"
+bearer_token_env_var = "GEMLATCH_MCP_KEY"
+enabled_tools = ["workspace_snapshot", "code_context", "batch_submit", "batch_status", "batch_wait"]
+```
+
+Set `GEMLATCH_MCP_KEY` to the key from `secret.key`; the server accepts it only in `Authorization: Bearer ...` and still validates the MCP protocol version and body limit. Legacy `/mcp/{key}` and `/mcp/lead/{key}` routes remain supported.
 
 Keep `--allowlist` outside `--root` (startup fails closed otherwise). If `./secret.key` does not exist yet, `gemlatch` auto-creates it on first run with `0600` permissions (omit `--key-file` to default to `secret.key` alongside the binary; Windows `scripts/start.ps1` uses `.runtime/secret.key`). In a second terminal, run `ngrok http 127.0.0.1:3006` (recommended) or `cloudflared tunnel --url http://127.0.0.1:3006 --no-autoupdate`, then combine `https://<your-domain>` with the 43-char key in `./secret.key`: `https://<your-domain>/mcp/<43-char-key>`.
 
@@ -80,7 +99,14 @@ Keep `--allowlist` outside `--root` (startup fails closed otherwise). If `./secr
 1. **Set Google Account language to English (United States)** at [myaccount.google.com/language](https://myaccount.google.com/language) and reload Gemini Web.
 2. **Open Developer Mode**: at [gemini.google.com](https://gemini.google.com), open the top-left sidebar and click `</> Developer Mode` under **Preferences**.
 3. **Create a Custom MCP App**: paste your full `https://.../mcp/<key>` URL and select `Streamable HTTP`.
-4. **Verify the discovered tool count.** Expect **8** (safe mode), **9** (`--enable-shell-exec`), **10** (`--enable-delegate`), or **11** (both). With `--enable-read-image`, each count increases by one, up to **12** tools with all three flags. Run `.\scripts\verify-public.ps1 -FullSmoke` if counts differ.
+4. **Verify the discovered tool count.** Run `.\scripts\verify-public.ps1 -FullSmoke` if counts differ.
+
+| Mode / Role | Base | `+ --enable-shell-exec` | `+ --enable-read-image` (both opt-ins) |
+|---|---|---|---|
+| Default safe mode (`/mcp/<key>`) | **9** | **10** | **11** |
+| Worker (`--enable-delegate`, `/mcp/<key>` via tunnel) | **11** | **12** | **13** |
+| Web Lead (`--enable-delegate --enable-web-lead`, `/mcp/lead/<lead_key>`) | **16** | **17** | **18** |
+| LocalHost (`--enable-delegate`, `http://127.0.0.1:3006/mcp/<key>`) | **18** | **19** | **20** |
 5. **Chat with `@<AppName>`**: mention `@<AppName>` **once per new conversation** to activate it (follow-up turns in the same chat do not need `@`; `gemlatch delegate --new-chat --mention <name>` handles activation and `--continue` skips `@`).
 
 ![Demo 1: @gemlatch local coding agent & official Allow/Deny card](images/demo-1-coding-agent.gif)
@@ -99,6 +125,7 @@ For host-agent subagent wiring (Chrome 136 CDP, `examples/delegation-rule*.md`, 
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+python -m unittest discover -s scripts -p "test_*.py"
 ```
 
 Process-tree tests compile `tests/support/process_fixture.rs` with `rustc` at runtime, so `rustc` must be on `PATH`. On Windows with gateway + tunnel running, run the 14-item end-to-end suite via `.\scripts\e2e-verify.ps1 -Workspace "D:\path\to\your\project"`. For a standalone local HTTP read-only smoke test without a tunnel, use [`tests/http_smoke.py`](../tests/http_smoke.py).
