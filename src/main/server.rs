@@ -1,5 +1,6 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::{Path as AxumPath, Query, State};
@@ -8,6 +9,7 @@ use axum::middleware;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use gemlatch::exec::AllowlistExecutor;
+use gemlatch::local_request::RequestRole;
 use gemlatch::runtime_state::RuntimeState;
 use gemlatch::sandbox::{ReadRootSpec, strip_verbatim_prefix};
 use gemlatch::task_bus::{CancelTaskRequest, FinalizeTaskRequest, SubmitTaskRequest, TaskBusError};
@@ -50,8 +52,11 @@ pub(super) struct WorkspaceManager {
     pub(super) switch_lock: tokio::sync::Mutex<()>,
     pub(super) allowlist_path: PathBuf,
     pub(super) key_file_path: PathBuf,
+    pub(super) lead_key_file_path: PathBuf,
     pub(super) allow_shell_exec: bool,
     pub(super) enable_delegate: bool,
+    pub(super) enable_web_lead: bool,
+    pub(super) max_global_workers: usize,
     pub(super) allow_read_image: bool,
     pub(super) unrestricted_fs: bool,
     pub(super) protected_paths: Vec<PathBuf>,
@@ -59,7 +64,7 @@ pub(super) struct WorkspaceManager {
     pub(super) allow_broad_read_root: bool,
     pub(super) no_redact: bool,
     pub(super) runtime: Option<Arc<RuntimeState>>,
-    pub(super) redaction_key: Option<String>,
+    pub(super) redaction_keys: Vec<String>,
 }
 
 impl WorkspaceManager {
@@ -113,6 +118,7 @@ impl WorkspaceManager {
     }
 
     pub(super) fn build_tools(&self, root: &Path) -> super::AppResult<AgentTools> {
+        let redaction_refs: Vec<&str> = self.redaction_keys.iter().map(String::as_str).collect();
         let tools = AgentTools::new_with_read_options(
             root,
             &self.allowlist_path,
@@ -123,7 +129,7 @@ impl WorkspaceManager {
         )?
         .with_shell_exec(self.allow_shell_exec)
         .with_read_image(self.allow_read_image)
-        .with_redaction(self.no_redact, self.redaction_key.as_deref())?;
+        .with_redaction_secrets(self.no_redact, &redaction_refs)?;
         if self.runtime.is_some()
             && let Some(bus) = self.current_tools().task_bus()
         {
@@ -221,6 +227,47 @@ impl WorkspaceManager {
                     })),
                 ));
             }
+            if self.lead_key_file_path.exists()
+                && let Err(error) =
+                    AllowlistExecutor::ensure_outside_root(new_root, &self.lead_key_file_path)
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": "lead_key_file_inside_root",
+                        "message": format!("lead.key cannot reside inside --root in sandbox mode: {error}"),
+                    })),
+                ));
+            }
+        }
+        let canonical_new_root = std::fs::canonicalize(new_root).map_err(|error| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "invalid_root",
+                    "message": format!("cannot resolve root {}: {error}", new_root.display()),
+                })),
+            )
+        })?;
+        for protected in &self.protected_paths {
+            let resolved_protected = std::fs::canonicalize(protected).unwrap_or_else(|_| {
+                protected
+                    .parent()
+                    .and_then(|parent| std::fs::canonicalize(parent).ok())
+                    .and_then(|parent| protected.file_name().map(|name| parent.join(name)))
+                    .unwrap_or_else(|| protected.clone())
+            });
+            if canonical_new_root.starts_with(&resolved_protected)
+                || resolved_protected.starts_with(&canonical_new_root)
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": "protected_path",
+                        "message": "root overlaps a protected gateway path",
+                    })),
+                ));
+            }
         }
 
         self.claim_workspace(new_root)
@@ -260,22 +307,33 @@ pub(super) struct LocalAppState {
     pub(super) server: McpServer,
     pub(super) manager: Arc<WorkspaceManager>,
     pub(super) port: u16,
+    pub(super) batch_scheduler_launches: Arc<Mutex<HashSet<String>>>,
 }
 
 pub(super) fn app(
     server: McpServer,
     manager: Arc<WorkspaceManager>,
     key: SecretKey,
+    lead_key: Option<SecretKey>,
     port: u16,
     shutdown: CancellationToken,
 ) -> Router {
-    app_with_max_mcp_body(server, manager, key, port, shutdown, MAX_MCP_BODY_BYTES)
+    app_with_max_mcp_body(
+        server,
+        manager,
+        key,
+        lead_key,
+        port,
+        shutdown,
+        MAX_MCP_BODY_BYTES,
+    )
 }
 
 pub(super) fn app_with_max_mcp_body(
     server: McpServer,
     manager: Arc<WorkspaceManager>,
     key: SecretKey,
+    lead_key: Option<SecretKey>,
     port: u16,
     shutdown: CancellationToken,
     max_body_bytes: usize,
@@ -283,38 +341,73 @@ pub(super) fn app_with_max_mcp_body(
     let allow_shell_exec = server.allow_shell_exec();
     let enable_delegate = server.enable_delegate();
     let allow_read_image = server.allow_read_image();
-    let tool_count = tool_definitions_with_options(server.tool_options()).len();
-    let config = StreamableHttpServerConfig::default()
-        .with_legacy_session_mode(false)
-        .with_json_response(true)
-        .with_cancellation_token(shutdown)
-        .disable_allowed_hosts()
-        .with_allowed_origins([
-            "https://gemini.google.com:443".to_owned(),
-            format!("http://127.0.0.1:{port}"),
-            format!("http://localhost:{port}"),
-        ])
-        .enforce_origin_validation();
+    let tool_names: Vec<_> = tool_definitions_with_options(server.tool_options())
+        .into_iter()
+        .map(|tool| tool.name.into_owned())
+        .collect();
+    let tool_count = tool_names.len();
+    let make_config = || {
+        StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true)
+            .with_cancellation_token(shutdown.clone())
+            .disable_allowed_hosts()
+            .with_allowed_origins([
+                "https://gemini.google.com:443".to_owned(),
+                format!("http://127.0.0.1:{port}"),
+                format!("http://localhost:{port}"),
+            ])
+            .enforce_origin_validation()
+    };
     let guard = server.execution_guard();
     let local_state = LocalAppState {
         server: server.clone(),
         manager,
         port,
+        batch_scheduler_launches: Arc::new(Mutex::new(HashSet::new())),
     };
+    let server_for_lead = server.clone();
+    let server_for_service = server.clone();
     let service = StreamableHttpService::new(
-        move || Ok(server.clone()),
+        move || Ok(server_for_service.clone()),
         Arc::new(LocalSessionManager::default()),
-        config,
+        make_config(),
     );
-    let mcp = Router::new()
-        .route_service("/mcp/{secret_key}", service)
-        .route_layer(middleware::from_fn_with_state(
-            McpAuthState {
-                key: Arc::new(key),
-                max_body_bytes,
-            },
-            authenticate_mcp,
-        ));
+    let server_for_bearer = server.clone();
+    let bearer_service = StreamableHttpService::new(
+        move || Ok(server_for_bearer.clone()),
+        Arc::new(LocalSessionManager::default()),
+        make_config(),
+    );
+    let mut mcp = Router::new()
+        .route_service("/mcp", bearer_service)
+        .route_service("/mcp/{secret_key}", service);
+    let lead_key = lead_key.map(Arc::new);
+    if lead_key.is_some() {
+        let lead_server = server_for_lead.with_endpoint_role(RequestRole::WebLead);
+        let lead_server_for_bearer = lead_server.clone();
+        let lead_bearer_service = StreamableHttpService::new(
+            move || Ok(lead_server_for_bearer.clone()),
+            Arc::new(LocalSessionManager::default()),
+            make_config(),
+        );
+        let lead_service = StreamableHttpService::new(
+            move || Ok(lead_server.clone()),
+            Arc::new(LocalSessionManager::default()),
+            make_config(),
+        );
+        mcp = mcp
+            .route_service("/mcp/lead", lead_bearer_service)
+            .route_service("/mcp/lead/{lead_key}", lead_service);
+    }
+    let mcp = mcp.route_layer(middleware::from_fn_with_state(
+        McpAuthState {
+            key: Arc::new(key),
+            lead_key,
+            max_body_bytes,
+        },
+        authenticate_mcp,
+    ));
     let local = Router::new()
         .route(
             "/health",
@@ -364,8 +457,11 @@ pub(super) fn app_with_max_mcp_body(
                     "status": "ok",
                     "version": env!("CARGO_PKG_VERSION"),
                     "tools": tool_count,
+                    "tool_names": tool_names,
                     "shell_exec": allow_shell_exec,
                     "delegate": enable_delegate,
+                    "web_lead": state.manager.enable_web_lead,
+                    "max_global_workers": state.manager.max_global_workers,
                     "read_image": allow_read_image,
                     "redaction": tools.redactor().is_enabled(),
                     "snapshot_recovery": tools.recovery_status(),
@@ -420,7 +516,7 @@ pub(super) fn app_with_max_mcp_body(
                     "read_roots": read_roots,
                     "protected_paths": protected_paths,
                     "redaction": tools.redaction_config(),
-                    "redaction_key_file": state.manager.redaction_key.as_ref().map(|_| &state.manager.key_file_path),
+                    "redaction_key_file": (!state.manager.redaction_keys.is_empty()).then_some(&state.manager.key_file_path),
                 }))
             })
             .post(

@@ -1,6 +1,5 @@
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
 use gemlatch::delegate::worktree;
 use gemlatch::redact::{RedactionConfig, Redactor};
@@ -8,7 +7,7 @@ use gemlatch::runtime_state::{Isolation, Lease, RuntimeState};
 use tempfile::{TempDir, tempdir};
 
 fn git(root: &Path, args: &[&str]) -> String {
-    let output = Command::new("git")
+    let output = gemlatch::process::background_git()
         .current_dir(root)
         .args([
             "-c",
@@ -71,6 +70,9 @@ impl Fixture {
                 export_patch_only: patch_only,
                 cargo_target_dir: None,
                 private_cargo_target: false,
+                pooled_cargo_target: false,
+                cargo_target_lock: None,
+                worktree_prepare_ms: 0,
             }),
         };
         worktree::create(&lease, &runtime).await.unwrap();

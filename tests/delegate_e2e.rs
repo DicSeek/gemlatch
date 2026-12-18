@@ -153,7 +153,12 @@ enum MockMode {
     RateLimited,
     ApprovalCard,
     TimeoutGenerating,
+    PreviousGenerating,
+    ExistingDraft,
+    SwitchedConversation,
     LostSendConfirmation,
+    LostSendButClaimed,
+    DriftAfterSend,
     MissingMentionChip,
     DelayedSendConfirmation,
     FallbackReply(String),
@@ -279,12 +284,13 @@ async fn spawn_mock_chrome(
             } else {
                 1
             };
+            let fresh = req_line.contains("/json/new");
             let tab = json!({
                 "id": format!("TAB_{tab_num}"),
                 "type": "page",
                 "title": "Gemini",
-                "url": format!("https://gemini.google.com/app/session{tab_num}"),
-                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/page/TAB_{tab_num}")
+                "url": if fresh { "https://gemini.google.com/app" } else { "https://gemini.google.com/app/session123" },
+                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/page/TAB_{tab_num}?fresh={fresh}")
             });
             let body = if req_line.contains("/json/new") {
                 tab.to_string()
@@ -318,12 +324,23 @@ async fn spawn_mock_chrome(
             let gw_key = gw_key.clone();
             let mode = mode.clone();
             tokio::spawn(async move {
-                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                let mut opened_fresh = false;
+                #[allow(clippy::result_large_err, reason = "the mock implements tungstenite's mandatory handshake response type")]
+                let capture_route = |
+                    req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                    response: tokio_tungstenite::tungstenite::handshake::server::Response,
+                | {
+                    opened_fresh = req.uri().query() == Some("fresh=true");
+                    Ok(response)
+                };
+                let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, capture_route).await
+                else {
                     return;
                 };
                 let mut prompt_sent = false;
                 let mut follow_up_sent = false;
                 let mut send_clicked = false;
+                let mut send_count = 0;
                 let mut post_send_probes = 0;
                 let mut approval_detected = false;
                 let mut switched_to_task = false;
@@ -371,6 +388,7 @@ async fn spawn_mock_chrome(
                                     mode,
                                     MockMode::NormalMcp
                                         | MockMode::DelayedSendConfirmation
+                                        | MockMode::LostSendButClaimed
                                         | MockMode::NormalTaskHydrogen
                                         | MockMode::FallbackModelPro
                                         | MockMode::FallbackModelCarbonDisabledNeon
@@ -397,15 +415,30 @@ async fn spawn_mock_chrome(
                         }
                         "Runtime.evaluate" => {
                             let expr = req["params"]["expression"].as_str().unwrap_or("");
-                            assert!(
-                                !approval_detected || !expr.contains(".click()"),
-                                "page clicks after approval detection"
-                            );
+                            if approval_detected {
+                                // Only the page observation imports the dormant mention helper
+                                // without calling it. Every other click stays forbidden.
+                                let read_probe = expr
+                                    .contains("const loginRedirect = lowerUrl.includes(")
+                                    && expr.contains("const userMessages = Array.from(")
+                                    && expr.contains("last_reply: ");
+                                let clicks = expr.matches(".click()").count();
+                                let dormant = read_probe
+                                    && expr.contains("if (domClick === true) matched.el.click();");
+                                assert_eq!(
+                                    clicks,
+                                    usize::from(dormant),
+                                    "page clicks after approval detection"
+                                );
+                            }
                             if expr.contains("btn.click()") {
                                 send_clicked = true;
+                                send_count += 1;
                                 if matches!(
                                     mode,
                                     MockMode::LostSendConfirmation
+                                        | MockMode::LostSendButClaimed
+                                        | MockMode::DriftAfterSend
                                         | MockMode::MissingMentionChip
                                         | MockMode::DelayedSendConfirmation
                                 ) {
@@ -414,8 +447,10 @@ async fn spawn_mock_chrome(
                             }
                             if expr.contains("loginRedirect") && send_clicked {
                                 post_send_probes += 1;
-                                if matches!(mode, MockMode::LostSendConfirmation)
-                                    && post_send_probes == 1
+                                if matches!(
+                                    mode,
+                                    MockMode::LostSendConfirmation | MockMode::LostSendButClaimed
+                                ) && post_send_probes == 1
                                 {
                                     // Keep the connection usable but drop this observation reply.
                                     continue;
@@ -456,6 +491,9 @@ async fn spawn_mock_chrome(
                                     MockMode::ApprovalCard if approval_detected => {
                                         Some(APPROVAL_PARTIAL.to_owned())
                                     }
+                                    MockMode::DriftAfterSend if post_send_probes > 1 => {
+                                        Some("UNRELATED PRIVATE REPLY?".into())
+                                    }
                                     MockMode::TimeoutGenerating if prompt_sent => {
                                         Some(TIMEOUT_PARTIAL.to_owned())
                                     }
@@ -467,14 +505,14 @@ async fn spawn_mock_chrome(
                                         ))
                                     }
                                     _ => nonce_replies.lock().unwrap().as_ref().map(|replies| {
-                                        replies[usize::from(follow_up_sent)].clone()
+                                        replies[usize::from(send_count > 1)].clone()
                                     }),
                                 };
                             let val = if expr.contains("loginRedirect") {
                                 let login_redirect = matches!(mode, MockMode::LoginRedirect);
                                 let reply_count = reply
                                     .as_ref()
-                                    .map_or(0, |_| 1 + usize::from(follow_up_sent));
+                                    .map_or(0, |_| 1 + usize::from(send_count > 1));
                                 let reply_text = reply.as_deref().unwrap_or_default();
                                 let (ui_mode, web_model) = match &mode {
                                     MockMode::SwitchChatToTask => (
@@ -510,8 +548,15 @@ async fn spawn_mock_chrome(
                                 };
                                 let page_url = if login_redirect {
                                     "https://accounts.google.com/ServiceLogin"
+                                } else if matches!(mode, MockMode::SwitchedConversation)
+                                    || (matches!(mode, MockMode::DriftAfterSend)
+                                        && post_send_probes > 1)
+                                {
+                                    "https://gemini.google.com/app/unrelated"
+                                } else if opened_fresh && !send_clicked {
+                                    "https://gemini.google.com/app"
                                 } else if matches!(mode, MockMode::RedirectToSpecificChat) {
-                                    if prompt_sent {
+                                    if send_clicked {
                                         "https://gemini.google.com/app/9f3eb000901ad530"
                                     } else {
                                         "https://gemini.google.com/app"
@@ -537,11 +582,13 @@ async fn spawn_mock_chrome(
                                     "login_redirect": login_redirect,
                                     "captcha_or_rate_limit": false,
                                     "input_ready": !login_redirect,
-                                    "input_empty": true,
-                                    "send_enabled": true,
-                                    "generating": prompt_sent && matches!(mode, MockMode::TimeoutGenerating),
+                                    "input_empty": !matches!(mode, MockMode::ExistingDraft) && (!prompt_sent || send_clicked),
+                                    "user_message_count": if !matches!(mode, MockMode::LostSendConfirmation) && (!matches!(mode, MockMode::DelayedSendConfirmation) || post_send_probes >= 8) { send_count } else { 0 },
+                                    "send_enabled": !matches!(mode, MockMode::PreviousGenerating),
+                                    "generating": matches!(mode, MockMode::PreviousGenerating) || (send_clicked && matches!(mode, MockMode::TimeoutGenerating)),
                                     "approval_card_visible": approval_detected,
                                     "reply_count": reply_count,
+                                    "last_user_task_id": if send_clicked { last_task_id.lock().unwrap().clone() } else { None },
                                     "last_reply_len": reply_text.trim().len(),
                                     "last_reply_preview": reply_text.trim(),
                                     "ui_mode": ui_mode,
@@ -652,7 +699,7 @@ async fn run_cli(args: Vec<String>) -> std::process::Output {
 }
 
 fn git_in(root: &std::path::Path, args: &[&str]) -> Vec<u8> {
-    let result = Command::new("git")
+    let result = gemlatch::process::background_git()
         .current_dir(root)
         .args([
             "-c",
@@ -1350,6 +1397,161 @@ async fn unconfirmed_mention_stops_before_prompt_and_slow_ack_sends_once() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn delegate_never_types_in_a_switched_conversation_or_over_an_existing_draft() {
+    let gw = GatewayGuard::spawn(true).await;
+    for (mode, evidence) in [
+        (MockMode::SwitchedConversation, "conversation changed"),
+        (MockMode::ExistingDraft, "unsent draft"),
+    ] {
+        let (port, requests) = spawn_mock_chrome(gw.port, gw.key.clone(), mode).await;
+        let out = run_cli(vec![
+            "delegate".into(),
+            "--prompt".into(),
+            "Never transmit this".into(),
+            "--port".into(),
+            gw.port.to_string(),
+            "--cdp-port".into(),
+            port.to_string(),
+            "--tab-url".into(),
+            "https://gemini.google.com/app/session123?hl=zh-CN".into(),
+        ])
+        .await;
+        assert_eq!(
+            out.status.code(),
+            Some(12),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(evidence),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "the protected tab must receive no input"
+        );
+    }
+}
+
+#[tokio::test]
+async fn delegate_does_not_dispatch_while_a_previous_reply_generates() {
+    let gw = GatewayGuard::spawn(true).await;
+    let (port, requests) =
+        spawn_mock_chrome(gw.port, gw.key.clone(), MockMode::PreviousGenerating).await;
+    let gateway_port = gw.port;
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_gemlatch"))
+            .args([
+                "delegate",
+                "--prompt",
+                "Do not send",
+                "--port",
+                &gateway_port.to_string(),
+                "--cdp-port",
+                &port.to_string(),
+                "--tab-url",
+                "https://gemini.google.com/app/session123",
+            ])
+            .env("GEMLATCH_READY_TIMEOUT_SEC", "1")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(12),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "no input or send must be issued during old generation"
+    );
+}
+
+#[tokio::test]
+async fn delegate_recovers_lost_page_confirmation_when_exact_task_is_claimed() {
+    let gw = GatewayGuard::spawn(true).await;
+    let (port, requests) =
+        spawn_mock_chrome(gw.port, gw.key.clone(), MockMode::LostSendButClaimed).await;
+    let out = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "Once only".into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        port.to_string(),
+        "--timeout-sec".into(),
+        "20".into(),
+    ])
+    .await;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report["chat_url"], "https://gemini.google.com/app/session123",
+        "{report}"
+    );
+    let requests = requests.lock().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|s| s.as_str() == "mock send click")
+            .count(),
+        1,
+        "{requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn delegate_never_reads_or_nudges_a_conversation_that_replaced_the_confirmed_chat() {
+    let gw = GatewayGuard::spawn(true).await;
+    let (port, requests) =
+        spawn_mock_chrome(gw.port, gw.key.clone(), MockMode::DriftAfterSend).await;
+    let out = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "Once only".into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        port.to_string(),
+        "--timeout-sec".into(),
+        "5".into(),
+    ])
+    .await;
+    assert_eq!(
+        out.status.code(),
+        Some(5),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report["chat_url"],
+        "https://gemini.google.com/app/session123"
+    );
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("UNRELATED PRIVATE REPLY"));
+    assert_eq!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.as_str() == "mock send click")
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -2782,6 +2984,13 @@ async fn install_rule_dry_run_and_output_install_the_same_rule() {
         script.display().to_string(),
         "--output".into(),
         target.display().to_string(),
+        "--skill-output".into(),
+        dir.path()
+            .join("skills")
+            .join("gemlatch-delegation")
+            .join("SKILL.md")
+            .display()
+            .to_string(),
     ];
     let mut dry_args = args.clone();
     dry_args.push("--dry-run".into());
@@ -2790,15 +2999,38 @@ async fn install_rule_dry_run_and_output_install_the_same_rule() {
     assert!(!output_dir.exists());
     let dry_text = String::from_utf8(dry_run.stdout).unwrap();
     let target_line = format!("Target: {}\n\n", target.display());
-    let rendered = dry_text.strip_prefix(&target_line).unwrap();
+    let after_target = dry_text.strip_prefix(&target_line).unwrap();
+    let (rendered, skill) = after_target
+        .split_once("\n\nSkill target:")
+        .map(|(rule, rest)| {
+            (
+                rule,
+                rest.split_once("\n\n")
+                    .map(|(_, skill)| skill)
+                    .unwrap_or(""),
+            )
+        })
+        .unwrap_or((after_target, ""));
     assert!(rendered.starts_with("---\ndescription:"));
     assert!(rendered.contains("alwaysApply: true"));
-    assert!(rendered.contains(script.to_str().unwrap()));
-    assert!(rendered.contains(&format!("{mention_flag} 'MY'")));
+    assert!(rendered.contains("gemlatch-delegation"));
+    assert!(!rendered.contains(&format!("{mention_flag} 'MY'")));
+    assert!(skill.contains(script.to_str().unwrap()));
+    assert!(skill.contains(&format!("{mention_flag} 'MY'")));
 
     let install = run_cli(args).await;
     assert_eq!(install.status.code(), Some(0));
     assert_eq!(fs::read_to_string(target).unwrap(), rendered);
+    assert_eq!(
+        fs::read_to_string(
+            dir.path()
+                .join("skills")
+                .join("gemlatch-delegation")
+                .join("SKILL.md")
+        )
+        .unwrap(),
+        skill
+    );
 }
 
 #[tokio::test]
@@ -2925,6 +3157,8 @@ async fn new_chat_reuses_idle_fresh_app_tab_and_accepts_interactive_ready_state(
                                     "login_redirect": false,
                                     "captcha_or_rate_limit": false,
                                     "input_ready": true,
+                                    "input_empty": !inserted || sent,
+                                    "user_message_count": usize::from(sent),
                                     "send_enabled": true,
                                     "generating": false,
                                     "approval_card_visible": false,
@@ -3304,6 +3538,8 @@ async fn delegate_attach_validates_policy_uploads_before_send_and_fails_closed_o
                                         "login_redirect": false,
                                         "captcha_or_rate_limit": false,
                                         "input_ready": true,
+                                        "input_empty": true,
+                                        "user_message_count": usize::from(send_clicked),
                                         "send_enabled": true,
                                         "generating": false,
                                         "approval_card_visible": false,
