@@ -35,28 +35,26 @@ function takeoverCode(e) {
   return null;
 }
 
-// Resolve the operative page: prefer the stable p1 label; after the user took
-// over and handed the space back, fall back to the page the user was viewing
-// (userPage) and finally to a fresh page.
-async function resolvePage(task, ownership) {
-  try {
-    return await task.page("p1");
-  } catch (e) {
-    if (ownership === "agentDelegatedToUser" && typeof task.userPage === "function") {
-      const userPage = await task.userPage();
-      if (userPage) return userPage;
-    }
-    return await task.newPage();
-  }
+// A page(label) handle does not prove the label still exists. A handback can
+// leave a single page under another label, which is safe to reuse.
+function workingLabel(tabs) {
+  if (tabs.some(({ label }) => label === "p1")) return "p1";
+  if (tabs.length === 0) return null;
+  if (tabs.length === 1 && tabs[0].label) return tabs[0].label;
+  throw new Error("cannot identify the GemLatch working page; leave just the intended tab in the task space and retry");
+}
+
+async function resolvePage(task) {
+  const label = workingLabel(await task.tabs());
+  return label ? task.page(label) : task.newPage();
 }
 
 async function findTask() {
   const spaces = await listTaskSpaces();
   const entry = spaces.find((s) => s.name === SPACE);
   let task;
-  let ownership;
   if (entry) {
-    ownership = entry.ownership;
+    const ownership = entry.ownership;
     if (ownership === "user") {
       // Agent finished and kept pages; claim them back as-is.
       task = await claimTaskSpace(SPACE);
@@ -69,10 +67,9 @@ async function findTask() {
       task = await useTaskSpace(SPACE);
     }
   } else {
-    ownership = "agent";
     task = await createTaskSpace(SPACE);
   }
-  return { task, ownership };
+  return task;
 }
 
 // Runtime.evaluate with CDP semantics (returnByValue + awaitPromise), falling
@@ -166,11 +163,15 @@ async function runFinish(args) {
   if (ownership === "user") {
     return { released: false, reason: "already_released" };
   }
-  const keep = Array.isArray(args.keep)
+  let keep = Array.isArray(args.keep)
     ? args.keep.filter((label) => typeof label === "string")
     : [];
   try {
     const task = await useTaskSpace(SPACE);
+    if (keep.length === 1 && keep[0] === "p1") {
+      const label = workingLabel(await task.tabs());
+      keep = label ? [label] : [];
+    }
     await task.finish({ keep });
     return { released: true, keep };
   } catch (e) {
@@ -188,8 +189,7 @@ async function main() {
     writeFileSync(OUT, JSON.stringify({ ok: true, value: await runFinish(cfg.args || {}) }));
     process.exit(0);
   }
-  const { task, ownership } = await findTask();
-  const page = await resolvePage(task, ownership);
+  const page = await resolvePage(await findTask());
   let value;
   try {
     value = await executeState(page, state, cfg.args || {});
