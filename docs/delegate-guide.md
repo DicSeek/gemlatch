@@ -420,7 +420,7 @@ gemlatch wait <task_id> --timeout 600 --format json
 
 批次清单可用 `tasks[].ego_space` 分配独立空间，并用 `tasks[].workspace` 指定项目目录。`tasks[].priority` 接受整数，数值越高的就绪任务越先派发。未填写时为零，同优先级沿用既有排序。网关启动的批次若因额度暂停，且检查点确认任务尚未发送，网关运行期间会在记录的冷却时间到期后尝试恢复。取消批次或手动改变批次状态后，旧的恢复计划失效。发送状态未知的项目沿用检查点保护，避免重复派发。
 
-Agent 可运行 `gemlatch task status <task-id>` 查看任务详情，或运行 `gemlatch task watch <task-id>` 持续接收逐行 JSON。字段 `dispatch_phase`、`worker_claimed` 和 `acceptance_passed` 分别表示页面回执、领取和验收。任务报告中的 `chat_url` 和 `report_path` 可用于恢复会话和查看产物。 如果发送开始后执行进程退出，网关会在原任务期限内保留工作区和任务 ID，状态流显示 `interrupted`。仍在原会话中的 Gemini 可以按原 ID 继续调用 MCP 工具并提交报告。 Agent 可运行 `gemlatch task recover-receipt <task-id> --ego-space <space>` 查找已打开的原对话并核对页面回执。命令只读取页面，输出原对话地址和任务状态。
+Agent 可运行 `gemlatch task status <task-id>` 查看任务详情，或运行 `gemlatch task watch <task-id>` 持续接收逐行 JSON。字段 `dispatch_phase`、`worker_claimed` 和 `acceptance_passed` 分别表示页面回执、领取和验收。任务报告中的 `chat_url` 和 `report_path` 可用于恢复会话和查看产物。 如果发送开始后执行进程退出，网关会在原任务期限内保留工作区和任务 ID，状态流显示 `interrupted`。仍在原会话中的 Gemini 可以按原 ID 继续调用 MCP 工具并提交报告。网关会在后台按原任务 ID 查找已打开的对话，续接页面状态观察。只读任务的结果标记连续两次一致后，网关会保存最终回复。 Agent 可运行 `gemlatch task recover-receipt <task-id> --ego-space <space>` 查找已打开的原对话并核对页面回执。命令只读取页面，输出原对话地址和任务状态。
 
 用 `gemlatch task batch-submit --batch-file tasks.json --idempotency-key project-run --priority 10` 提交批次。运行 `gemlatch task batch-status --summary` 查看批次与优先级。网关负责按优先级和入队时间调度等待的批次，同一工作目录一次运行一个批次。用 `gemlatch task batch-pause <batch-id>` 暂停批次的新任务派发，已运行的任务会完成当前一轮，用 `gemlatch task batch-resume <batch-id>` 重新入队，用 `gemlatch task batch-priority <batch-id> --priority 10` 调整优先级。
 
@@ -428,3 +428,5 @@ Agent 可运行 `gemlatch task status <task-id>` 查看任务详情，或运行 
 
 
 视觉验收可由 Agent 把参考图和截图保存在任务工作目录。用 `gemlatch task compare-images --reference reference.png --actual actual.png --output comparison.png` 生成并排图，或加 `--overlay 50` 生成叠图。命令输出逐像素变化数与产物路径。Agent 可以用原任务的 `task append` 指定这些路径，交给启用了 `read_image` 的 Gemini 对照，也可以在新任务中用 `delegate --attach` 随提示附图。
+
+若要把本地构建、截屏和对照一次交接给 Gemini，运行 `gemlatch task visual-check <task-id> --allowlist allowlist.toml --preset build --preset capture --reference design.png --actual capture.png --output comparison.png`。预设按给定顺序在原任务工作目录运行。截图与对照输出路径须为新路径。命令会把三张图的工作区相对路径追加到原任务。机器可接着用 `task watch` 读取最终验收结果。

@@ -76,3 +76,84 @@ pub(super) fn compare(
         }),
     }))
 }
+
+pub(super) async fn review(
+    port: u16,
+    task_id: &str,
+    allowlist: &Path,
+    presets: &[String],
+    reference: &Path,
+    actual: &Path,
+    output: &Path,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    use gemlatch::exec::AllowlistExecutor;
+    use gemlatch::local_http::{get_json, post_json};
+    use gemlatch::sandbox::SandboxPath;
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    gemlatch::runtime_state::validate_task_id(task_id)?;
+    let task_path = format!("/local/tasks/{task_id}");
+    let timeout = Duration::from_secs(5);
+    let health = get_json::<serde_json::Value>(port, "/health", timeout).await?;
+    if health["read_image"] != true {
+        return Err("the gateway must enable read_image for visual review".into());
+    }
+    let snapshot = get_json::<serde_json::Value>(port, &task_path, timeout).await?;
+    if snapshot["activity"] == "terminal" {
+        return Err("the original task has ended".into());
+    }
+    let root = snapshot["task"]["execution_root"]
+        .as_str()
+        .ok_or("the task has no bound execution workspace")?;
+    if [reference, actual, output]
+        .iter()
+        .any(|path| path.is_absolute())
+    {
+        return Err("image paths must be relative to the task workspace".into());
+    }
+    let sandbox = SandboxPath::new(root)?;
+    let reference_path = sandbox.resolve_existing(reference)?;
+    let actual_path = sandbox.resolve_for_write(actual)?;
+    let comparison_path = sandbox.resolve_for_write(output)?;
+    if actual_path == comparison_path || actual_path.exists() || comparison_path.exists() {
+        return Err("capture and comparison require distinct new output paths".into());
+    }
+    let executor = AllowlistExecutor::load(root, allowlist)?;
+    for preset in presets {
+        executor.validate(preset, &[])?;
+    }
+    let mut steps = Vec::with_capacity(presets.len());
+    for preset in presets {
+        let result = executor
+            .execute(preset, &[], None, CancellationToken::new())
+            .await?;
+        if !result.passed() {
+            return Err(format!("preset {preset} failed: {}", result.render()).into());
+        }
+        steps.push(json!({"preset": preset, "elapsed_ms": result.elapsed_ms}));
+    }
+    let actual_path = sandbox.resolve_existing(actual)?;
+    let comparison_path = sandbox.resolve_for_write(output)?;
+    let comparison = compare(&reference_path, &actual_path, &comparison_path, None)?;
+    let images = json!({"reference": reference, "actual": actual, "comparison": output});
+    let instruction = format!(
+        "Visual acceptance for the current task. Use read_image on these workspace-relative paths: {images}. Compare the running UI against the reference, fix any differences, and report the visual verdict and any remaining differences in the final task report."
+    );
+    let receipt = post_json::<serde_json::Value>(
+        port,
+        &format!("{task_path}/instructions"),
+        &json!(instruction),
+        timeout,
+    )
+    .await
+    .map_err(|error| {
+        format!(
+            "comparison saved at {}; could not queue review: {error}",
+            comparison_path.display()
+        )
+    })?;
+    Ok(
+        json!({"task_id": task_id, "steps": steps, "images": images, "comparison": comparison, "instruction": receipt}),
+    )
+}

@@ -648,6 +648,17 @@ pub(super) fn app_with_max_mcp_body(
             }),
         )
         .route(
+            "/local/tasks/{id}/browser-recovery",
+            post(|State(state): State<LocalAppState>, AxumPath(id): AxumPath<String>, Json(binding): Json<gemlatch::task_bus::BrowserRecovery>| async move {
+                let Some(bus) = state.server.task_bus() else {
+                    return Err((StatusCode::FORBIDDEN, Json(json!({"error": "delegate mode is disabled"}))));
+                };
+                bus.bind_browser_recovery(&id, binding)
+                    .map(|()| Json(json!({"bound": true})))
+                    .map_err(|error| (task_bus_status(&error), Json(json!({"error": error.to_string()}))))
+            }).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
             "/local/tasks/{id}/dispatch",
             post(|State(state): State<LocalAppState>, AxumPath(id): AxumPath<String>, Json(phase): Json<gemlatch::task_bus::DispatchPhase>| async move {
                 let Some(bus) = state.server.task_bus() else {

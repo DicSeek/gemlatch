@@ -71,10 +71,24 @@ pub struct CdpTarget {
 
 pub async fn list_targets(cdp_port: u16, timeout: Duration) -> Result<Vec<CdpTarget>, CdpError> {
     match crate::ego_bridge::resolve_driver(cdp_port).await {
-        crate::ego_bridge::ResolvedDriver::Ego => ego_list_targets().await.map_err(CdpError::Ego),
+        crate::ego_bridge::ResolvedDriver::Ego => {
+            ego_list_targets(false).await.map_err(CdpError::Ego)
+        }
         crate::ego_bridge::ResolvedDriver::Cdp => {
             Ok(get_json(cdp_port, "/json/list", timeout).await?)
         }
+    }
+}
+
+pub(crate) async fn list_recovery_targets(
+    cdp_port: u16,
+    ego: bool,
+    timeout: Duration,
+) -> Result<Vec<CdpTarget>, CdpError> {
+    if ego {
+        ego_list_targets(true).await.map_err(CdpError::Ego)
+    } else {
+        Ok(get_json(cdp_port, "/json/list", timeout).await?)
     }
 }
 
@@ -99,11 +113,15 @@ impl EgoTab {
     }
 }
 
-async fn ego_list_targets() -> Result<Vec<CdpTarget>, String> {
+async fn ego_list_targets(existing_only: bool) -> Result<Vec<CdpTarget>, String> {
     let space = crate::ego_bridge::ego_space_name();
-    let tabs =
-        crate::ego_bridge::run_state_in_space(&space, "list", json!({}), Duration::from_secs(20))
-            .await?;
+    let tabs = crate::ego_bridge::run_state_in_space(
+        &space,
+        "list",
+        json!({"existingOnly": existing_only}),
+        Duration::from_secs(20),
+    )
+    .await?;
     let tabs: Vec<EgoTab> = serde_json::from_value(tabs).map_err(|err| err.to_string())?;
     Ok(tabs
         .into_iter()

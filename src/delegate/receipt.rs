@@ -3,11 +3,13 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::cdp::{CdpClient, list_targets};
-use crate::gemini_dom::{DomSelectors, probe_page};
+use crate::cdp::{CdpClient, list_recovery_targets, list_targets};
+use crate::gemini_dom::{DomSelectors, PageProbe, extract_nonce_result, probe_page_with_reply};
 use crate::local_http::{get_json, post_json};
 use crate::runtime_state::validate_task_id;
-use crate::task_bus::DispatchPhase;
+use crate::task_bus::{
+    BrowserObservation, BrowserRecovery, DispatchPhase, FinalizeTaskRequest, TaskBus, TaskStatus,
+};
 
 use super::session::{TaskEnvelope, is_specific_gemini_chat_url};
 
@@ -52,39 +54,9 @@ async fn recover_receipt(
         return Err("this task has no recorded Send attempt".into());
     }
     let selectors = DomSelectors::load_optional(selectors)?;
-    let targets = list_targets(cdp_port, timeout).await?;
-    let mut chat_url = None;
-    let mut unreadable_tabs = 0;
-    for target in targets
-        .iter()
-        .filter(|target| target.target_type == "page" && is_specific_gemini_chat_url(&target.url))
-    {
-        let Some(socket) = &target.web_socket_debugger_url else {
-            unreadable_tabs += 1;
-            continue;
-        };
-        let probe = tokio::time::timeout(timeout, async {
-            let client = CdpClient::connect(socket, timeout).await?;
-            probe_page(&client, &selectors).await
-        })
-        .await;
-        let Ok(Ok(probe)) = probe else {
-            unreadable_tabs += 1;
-            continue;
-        };
-        if probe.last_user_task_id.as_deref() != Some(task_id)
-            || !is_specific_gemini_chat_url(&probe.url)
-        {
-            continue;
-        }
-        if chat_url.as_ref().is_some_and(|url| url != &probe.url) {
-            return Err("the task ID appears in multiple Gemini conversations".into());
-        }
-        chat_url = Some(probe.url);
-    }
-    let chat_url = chat_url.ok_or_else(|| {
-        format!("the task ID was not found in the open Gemini conversations ({unreadable_tabs} unreadable tabs)")
-    })?;
+    let (page, _, unreadable_tabs) =
+        find_original_message(cdp_port, &selectors, task_id, None).await?;
+    let chat_url = page.url;
     let _: Value = post_json(
         port,
         &format!("/local/tasks/{task_id}/dispatch"),
@@ -101,4 +73,128 @@ async fn recover_receipt(
         "worker_claimed": current.task.claimed_at.is_some(),
         "unreadable_tabs": unreadable_tabs
     }))
+}
+
+async fn find_original_message(
+    cdp_port: u16,
+    selectors: &DomSelectors,
+    task_id: &str,
+    recovery_uses_ego: Option<bool>,
+) -> Result<(PageProbe, String, usize), String> {
+    let timeout = Duration::from_secs(4);
+    let targets = match recovery_uses_ego {
+        Some(ego) => list_recovery_targets(cdp_port, ego, timeout).await,
+        None => list_targets(cdp_port, timeout).await,
+    }
+    .map_err(|error| error.to_string())?;
+    let mut matched: Option<(PageProbe, String)> = None;
+    let mut unreadable_tabs = 0;
+    for target in targets
+        .iter()
+        .filter(|target| target.target_type == "page" && is_specific_gemini_chat_url(&target.url))
+    {
+        let Some(socket) = &target.web_socket_debugger_url else {
+            unreadable_tabs += 1;
+            continue;
+        };
+        let probe = tokio::time::timeout(timeout, async {
+            let client = CdpClient::connect(socket, timeout).await?;
+            probe_page_with_reply(&client, selectors).await
+        })
+        .await;
+        let Ok(Ok((probe, reply))) = probe else {
+            unreadable_tabs += 1;
+            continue;
+        };
+        if probe.last_user_task_id.as_deref() != Some(task_id)
+            || !is_specific_gemini_chat_url(&probe.url)
+        {
+            continue;
+        }
+        if matched
+            .as_ref()
+            .is_some_and(|(previous, _)| previous.url != probe.url)
+        {
+            return Err("the task ID appears in multiple Gemini conversations".into());
+        }
+        matched = Some((probe, reply));
+    }
+    let (page, reply) = matched.ok_or_else(|| {
+        format!("the task ID was not found in the open Gemini conversations ({unreadable_tabs} unreadable tabs)")
+    })?;
+    Ok((page, reply, unreadable_tabs))
+}
+
+pub async fn observe_interrupted_task(
+    bus: std::sync::Arc<TaskBus>,
+    task_id: String,
+    binding: BrowserRecovery,
+) {
+    crate::ego_bridge::TASK_EGO_SPACE
+        .scope(binding.ego_space.clone(), async {
+            let mut previous_result = None;
+            loop {
+                let Ok(snapshot) = bus.get_task(&task_id) else {
+                    return;
+                };
+                if snapshot.task.status.is_terminal() || !snapshot.task.worker_interrupted {
+                    return;
+                }
+                let observed = tokio::time::timeout(
+                    Duration::from_secs(25),
+                    find_original_message(
+                        binding.cdp_port,
+                        &binding.selectors,
+                        &task_id,
+                        Some(binding.ego_space.is_some()),
+                    ),
+                )
+                .await;
+                if let Ok(Ok((page, reply, _))) = observed {
+                    let _ = bus.record_dispatch_phase(&task_id, DispatchPhase::Sent);
+                    let _ = bus.record_recovered_chat(&task_id, &page.url);
+                    let _ = bus.record_browser_observation(
+                        &task_id,
+                        BrowserObservation {
+                            generating: page.generating,
+                            user_in_control: false,
+                            model: page.web_model,
+                        },
+                    );
+                    let result = snapshot
+                        .task
+                        .nonce
+                        .as_deref()
+                        .filter(|_| {
+                            !page.generating && !page.approval_card_visible && !page.rate_limited
+                        })
+                        .and_then(|nonce| extract_nonce_result(&reply, nonce))
+                        .map(|result| (page.url, result.to_owned()));
+                    if let Some((url, text)) = result.as_ref()
+                        && previous_result.as_ref() == Some(&(url.clone(), text.clone()))
+                    {
+                        let _ = bus.finalize_task(
+                            &task_id,
+                            FinalizeTaskRequest {
+                                status: TaskStatus::Completed,
+                                summary: Some(text.clone()),
+                                changed_files: vec![],
+                                verification: None,
+                                blockers: vec![],
+                                questions: vec![],
+                                risk_points: vec![],
+                                abort_inflight: false,
+                                approval_card: false,
+                            },
+                        );
+                        return;
+                    }
+                    previous_result = result;
+                } else {
+                    previous_result = None;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        })
+        .await;
 }

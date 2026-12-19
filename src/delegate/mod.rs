@@ -7,7 +7,7 @@ mod doctor;
 pub mod merge;
 mod monitor;
 mod receipt;
-pub use receipt::run_recover_receipt;
+pub use receipt::{observe_interrupted_task, run_recover_receipt};
 mod report;
 mod review;
 mod session;

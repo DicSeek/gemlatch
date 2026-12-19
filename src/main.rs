@@ -692,6 +692,30 @@ async fn run_main() {
                         1
                     }
                 },
+                TaskAction::VisualCheck {
+                    task_id,
+                    port,
+                    allowlist,
+                    preset,
+                    reference,
+                    actual,
+                    output,
+                } => {
+                    match visual::review(
+                        port, &task_id, &allowlist, &preset, &reference, &actual, &output,
+                    )
+                    .await
+                    {
+                        Ok(receipt) => {
+                            println!("{receipt}");
+                            0
+                        }
+                        Err(error) => {
+                            eprintln!("gemlatch task visual-check: {error}");
+                            1
+                        }
+                    }
+                }
                 TaskAction::Cancel {
                     port,
                     task_id,

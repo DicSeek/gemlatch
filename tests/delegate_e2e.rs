@@ -485,6 +485,7 @@ async fn spawn_mock_chrome(
                                         | MockMode::DriftAfterSend
                                         | MockMode::MissingMentionChip
                                         | MockMode::DelayedSendConfirmation
+                                        | MockMode::TimeoutGenerating
                                 ) {
                                     recorded.lock().unwrap().push("mock send click".into());
                                 }
@@ -659,9 +660,10 @@ async fn spawn_mock_chrome(
                                     "reply_count": reply_count,
                                     "last_user_task_id": if let MockMode::ReceiptFromOriginalMessage { task_id } = &mode {
                                         Some(task_id.clone())
-                                    } else if send_clicked
+                                    } else if (matches!(mode, MockMode::TimeoutGenerating) && ws_id > 1)
+                                        || (send_clicked
                                         && !matches!(mode, MockMode::LostSendConfirmation)
-                                        && (!matches!(mode, MockMode::DelayedSendConfirmation) || post_send_probes >= 26)
+                                        && (!matches!(mode, MockMode::DelayedSendConfirmation) || post_send_probes >= 26))
                                     { last_task_id.lock().unwrap().clone() } else { None },
                                     "last_reply_len": reply_text.trim().len(),
                                     "last_reply_preview": reply_text.trim(),
@@ -1015,7 +1017,7 @@ async fn interrupted_worker_retains_work_until_the_original_deadline() {
     let gateway = GatewayGuard::spawn(true).await;
     let root = isolated_repo(&gateway);
     let before = git_in(&root, &["status", "--porcelain=v1", "-z"]);
-    let (chrome, _) = spawn_mock_chrome(
+    let (chrome, events) = spawn_mock_chrome(
         gateway.port,
         gateway.key.clone(),
         MockMode::TimeoutGenerating,
@@ -1097,7 +1099,9 @@ async fn interrupted_worker_retains_work_until_the_original_deadline() {
         )
         .await
         .unwrap();
-        if state["activity"] == "interrupted" {
+        if state["activity"] == "interrupted"
+            && state["task"]["recovered_chat_url"] == "https://gemini.google.com/app/session123"
+        {
             assert_eq!(state["task"]["task_id"], id);
             break;
         }
@@ -1107,6 +1111,16 @@ async fn interrupted_worker_retains_work_until_the_original_deadline() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    assert_eq!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event.contains("mock send click"))
+            .count(),
+        1,
+        "the automatic observer must not send another message",
+    );
     assert!(lease_path.exists());
     assert!(isolation.worktree_path.is_dir());
     assert!(lease.expires_at > gemlatch::clock::Utc::now());

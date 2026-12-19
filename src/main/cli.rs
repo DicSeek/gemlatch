@@ -522,6 +522,23 @@ pub(super) enum TaskAction {
         #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
         overlay: Option<u8>,
     },
+    /// Run approved build and capture presets and request Gemini review on the original task.
+    VisualCheck {
+        task_id: String,
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        #[arg(long)]
+        allowlist: PathBuf,
+        /// Ordered allowlist preset names for build, launch and capture.
+        #[arg(long, required = true)]
+        preset: Vec<String>,
+        #[arg(long)]
+        reference: PathBuf,
+        #[arg(long)]
+        actual: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Cancel an active task.
     Cancel {
         #[arg(long, default_value_t = 3006)]

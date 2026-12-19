@@ -218,6 +218,13 @@ pub enum DispatchPhase {
     Sent,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BrowserRecovery {
+    pub cdp_port: u16,
+    pub ego_space: Option<String>,
+    pub selectors: crate::gemini_dom::DomSelectors,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserObservation {
     pub generating: bool,
@@ -242,6 +249,10 @@ pub struct TaskRecord {
     pub dispatch_phase: Option<DispatchPhase>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub worker_interrupted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_recovery: Option<BrowserRecovery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered_chat_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser_observation: Option<BrowserObservation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -985,6 +996,8 @@ impl TaskBus {
             status: TaskStatus::Pending,
             dispatch_phase: None,
             worker_interrupted: false,
+            browser_recovery: None,
+            recovered_chat_url: None,
             browser_observation: None,
             execution_root: Some(sandbox.root().to_path_buf()),
             instructions: Vec::new(),
@@ -1816,6 +1829,39 @@ impl TaskBus {
             if task.dispatch_phase == Some(DispatchPhase::Sending) {
                 task.dispatch_phase = Some(DispatchPhase::SendStateUnknown);
             }
+            Ok(true)
+        })
+    }
+
+    pub fn bind_browser_recovery(
+        &self,
+        task_id: &str,
+        binding: BrowserRecovery,
+    ) -> Result<(), TaskBusError> {
+        self.update_task_observation(task_id, |task| {
+            if !task.managed
+                || task.status.is_terminal()
+                || task.dispatch_phase != Some(DispatchPhase::Preparing)
+            {
+                return Err(TaskBusError::Conflict(
+                    "browser recovery must be bound before Send".into(),
+                ));
+            }
+            task.browser_recovery = Some(binding);
+            Ok(true)
+        })
+    }
+
+    pub(crate) fn record_recovered_chat(
+        &self,
+        task_id: &str,
+        url: &str,
+    ) -> Result<(), TaskBusError> {
+        self.update_task_observation(task_id, |task| {
+            if task.recovered_chat_url.as_deref() == Some(url) {
+                return Ok(false);
+            }
+            task.recovered_chat_url = Some(url.to_owned());
             Ok(true)
         })
     }

@@ -1693,6 +1693,30 @@ impl DelegatePage<'_> {
         {
             return Err(StartError::Delegate(paused_before_send()));
         }
+        if opts.managed.is_some() {
+            let binding = crate::task_bus::BrowserRecovery {
+                cdp_port: opts.cdp_port,
+                ego_space: web_meta
+                    .target_id
+                    .as_deref()
+                    .filter(|id| id.starts_with("ego://"))
+                    .map(|_| crate::ego_bridge::ego_space_name()),
+                selectors: (*selectors).clone(),
+            };
+            post_json::<Value>(
+                opts.port,
+                &format!("/local/tasks/{task_id}/browser-recovery"),
+                &json!(binding),
+                Duration::from_secs(4),
+            )
+            .await
+            .map_err(|error| {
+                StartError::Delegate(
+                    classify_http_error(&error, "persisting the browser recovery binding")
+                        .with_send_phase("not_sent"),
+                )
+            })?;
+        }
         record_dispatch_phase(opts.port, task_id, crate::task_bus::DispatchPhase::Sending)
             .await
             .map_err(|error| StartError::Delegate(error.with_send_phase("not_sent")))?;

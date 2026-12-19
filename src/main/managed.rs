@@ -834,10 +834,17 @@ impl WorkspaceManager {
         }
         let manager = Arc::clone(self);
         tokio::spawn(async move {
+            let mut observers =
+                std::collections::HashMap::<String, tokio::task::JoinHandle<()>>::new();
             let mut timer = tokio::time::interval(Duration::from_secs(2));
             loop {
                 tokio::select! {
-                    _ = shutdown.cancelled() => return,
+                    _ = shutdown.cancelled() => {
+                        for observer in observers.into_values() {
+                            observer.abort();
+                        }
+                        return;
+                    },
                     _ = timer.tick() => {
                         let _switch = manager.switch_lock.lock().await;
                         let Some(runtime) = &manager.runtime else { continue; };
@@ -848,6 +855,7 @@ impl WorkspaceManager {
                                 continue;
                             }
                         };
+                        observers.retain(|_, observer| !observer.is_finished());
                         for lease in leases {
                             match runtime.recovery_diagnostic_for(&lease.task_id) {
                                 Ok(Some(record)) if record.next_retry_unix > unix_now() => continue,
@@ -861,12 +869,28 @@ impl WorkspaceManager {
                                 _ => {}
                             }
                             match manager.recovery_needed(&lease) {
-                                Ok(false) => continue,
+                                Ok(false) => {
+                                    if !observers.contains_key(&lease.task_id)
+                                        && let Some(bus) = manager.current_tools().task_bus()
+                                        && let Ok(snapshot) = bus.get_task(&lease.task_id)
+                                        && snapshot.task.worker_interrupted
+                                        && let Some(binding) = snapshot.task.browser_recovery
+                                    {
+                                        let observer = tokio::spawn(gemlatch::delegate::observe_interrupted_task(
+                                            bus, lease.task_id.clone(), binding,
+                                        ));
+                                        observers.insert(lease.task_id.clone(), observer);
+                                    }
+                                    continue;
+                                },
                                 Err(error) => {
                                     manager.record_recovery_or_log(runtime, Some(&lease.task_id), "blocked", &error.to_string());
                                     continue;
                                 }
                                 Ok(true) => {}
+                            }
+                            if let Some(observer) = observers.remove(&lease.task_id) {
+                                observer.abort();
                             }
                             guard.cancel_task(&lease.task_id);
                             let legacy = Self::is_legacy_lease(runtime, &lease.task_id).unwrap_or(false);
@@ -1087,6 +1111,12 @@ impl WorkspaceManager {
             Err(error) => return Err(internal(error)),
         };
         let mut report = DelegateReport::from_task(&snapshot.task);
+        report
+            .chat_url
+            .clone_from(&snapshot.task.recovered_chat_url);
+        if snapshot.task.dispatch_phase == Some(gemlatch::task_bus::DispatchPhase::Sent) {
+            report.send_phase = Some("sent".into());
+        }
         if !report.status.is_terminal() {
             report.status = TaskStatus::TimedOut;
             report.summary =

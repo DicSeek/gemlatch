@@ -46,7 +46,7 @@ async function resolvePage(task, targetId) {
   return task.page(matches[0].label);
 }
 
-async function findTask() {
+async function findTask(createIfMissing) {
   const spaces = await listTaskSpaces();
   const entry = spaces.find((s) => s.name === SPACE);
   let task;
@@ -63,8 +63,10 @@ async function findTask() {
     } else {
       task = await useTaskSpace(SPACE);
     }
-  } else {
+  } else if (createIfMissing) {
     task = await createTaskSpace(SPACE);
+  } else {
+    throw new Error("the original ego task space is no longer available");
   }
   return task;
 }
@@ -183,7 +185,7 @@ async function main() {
   const args = cfg.args || {};
   let value;
   try {
-    const task = await findTask();
+    const task = await findTask(state === "ping" || state === "open" || (state === "list" && !args.existingOnly));
     if (state === "ping") {
       value = "pong";
     } else if (state === "list") {
