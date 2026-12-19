@@ -149,6 +149,9 @@ impl DelegatePage<'_> {
     }
 
     async fn bound_reply(&self) -> Option<String> {
+        if self.web_meta.send_phase.as_deref() == Some("send_state_unknown") {
+            return None;
+        }
         let (probe, reply) = probe_page_with_reply(&self.cdp, self.selectors)
             .await
             .ok()?;
@@ -276,6 +279,12 @@ impl DelegatePage<'_> {
             self.allow_created_chat = false;
             self.current_url = candidate.to_owned();
         }
+        if self.web_meta.send_phase.as_deref() == Some("send_state_unknown") {
+            if observed_task_id != Some(self.task_id) {
+                return false;
+            }
+            self.web_meta.send_phase = Some("sent".into());
+        }
         maybe_update_session_chat_url(
             self.opts.persist_session,
             self.workspace_root,
@@ -357,23 +366,6 @@ async fn handle_dispatch_error(opts: &DelegateOptions, task_id: &str, blocking: 
         )
         .await;
     }
-}
-
-async fn dispatch_claimed(port: u16, task_id: &str) -> bool {
-    let route = format!("/local/tasks/{task_id}");
-    for attempt in 0..3 {
-        if attempt != 0 {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-        }
-        if let Ok(snapshot) =
-            get_json::<TaskEnvelope>(port, &route, Duration::from_millis(400)).await
-            && snapshot.task.task_id == task_id
-            && snapshot.task.claimed_at.is_some()
-        {
-            return true;
-        }
-    }
-    false
 }
 
 fn paused_before_send() -> DelegateError {
@@ -1122,7 +1114,6 @@ pub(super) async fn execute_prepared(
             ));
         }
         Some(Ok(baseline)) => {
-            page.web_meta.send_phase = Some("sent".into());
             page.web_meta.target_id = Some(target.id.clone());
             ui_guard.release_after_send(opts.launch_stagger_ms).await;
             baseline
@@ -1593,38 +1584,13 @@ impl DelegatePage<'_> {
             if matches!(err, DomError::ApprovalRequired { .. }) {
                 return Err(StartError::from_dom(err));
             }
-            if !dispatch_claimed(opts.port, task_id).await {
-                return Err(StartError::Delegate(
-                    DelegateError::new(
-                        DelegateErrorKind::CdpUnavailable,
-                        format!("failed to confirm trigger prompt: {err}"),
-                    )
-                    .with_send_phase("send_state_unknown"),
-                ));
-            }
-            // The exact task was claimed despite the missing page acknowledgement.
-            // A known fresh landing may now bind the created chat once, but only
-            // when that page also exposes our exact task ID in its user turn.
+            // The click may have reached Gemini. Keep the original task available
+            // and let the watchdog observe its page receipt and gateway state.
             *allow_created_chat = is_fresh_gemini_app_url(current_url);
+            return Ok(baseline);
         }
         web_meta.send_phase = Some("sent".into());
-        if let Err(error) = patch_batch_item(opts, None, None, None, Some("sent"), None, None).await
-        {
-            web_meta.send_phase = Some("send_state_unknown".into());
-            let _ = patch_batch_item(
-                opts,
-                None,
-                None,
-                None,
-                Some("send_state_unknown"),
-                None,
-                None,
-            )
-            .await;
-            return Err(StartError::Delegate(
-                error.with_send_phase("send_state_unknown"),
-            ));
-        }
+        let _ = patch_batch_item(opts, None, None, None, Some("sent"), None, None).await;
         Ok(baseline)
     }
 }
@@ -1935,6 +1901,7 @@ async fn watchdog_loop(
                 .await
                 {
                     if env.task.status.is_terminal() {
+                        page.refresh_chat_url(session, last_saved_url).await;
                         return Ok(build_final_report(
                             &page.report_context(Some(&env)),
                             env.task.status,
@@ -1990,6 +1957,7 @@ async fn watchdog_loop(
             }
         };
 
+        let receipt_pending = page.web_meta.send_phase.as_deref() == Some("send_state_unknown");
         let bound_probe = probe_res.as_ref().is_ok_and(|probe| {
             page.observe_chat_url(
                 &probe.value.url,
@@ -1999,6 +1967,10 @@ async fn watchdog_loop(
             )
         });
 
+        if receipt_pending && bound_probe {
+            let _ = patch_batch_item(page.opts, None, None, None, Some("sent"), None, None).await;
+        }
+
         let task =
             wait_res.map_err(|err| classify_http_error(&err, "Gateway observation failed"))?;
         let env = task.value;
@@ -2006,7 +1978,9 @@ async fn watchdog_loop(
         if env.task.status.is_terminal() {
             page.refresh_chat_url(session, last_saved_url).await;
             let status = env.task.status;
-            let reply = if has_partial_output(status) {
+            let reply = if has_partial_output(status)
+                && page.web_meta.send_phase.as_deref() != Some("send_state_unknown")
+            {
                 let preview = if bound_probe {
                     probe_res
                         .as_ref()
@@ -2046,6 +2020,10 @@ async fn watchdog_loop(
 
         let probe = match probe_res {
             Ok(probe) => probe,
+            Err(_) if receipt_pending => {
+                sleep_remainder(iter_started, Duration::from_millis(500)).await;
+                continue;
+            }
             Err(err) => return Err(page.cdp_monitor_error(err).await),
         };
         if !bound_probe {
