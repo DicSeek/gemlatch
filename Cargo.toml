@@ -1,10 +1,11 @@
 [package]
 name = "gemlatch"
-version = "0.8.0"
-edition = "2024"
-rust-version = "1.96"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
 description = "Turn Gemini Web into your local Coding Agent and a native Antigravity Subagent — single-binary Rust Streamable HTTP MCP gateway with closed-loop delegation, workspace hot-switch, atomic patches, and rollback."
-license = "GPL-3.0-only"
+license.workspace = true
+repository.workspace = true
 readme = "README.md"
 keywords = ["mcp", "gemini", "antigravity", "subagent", "coding-agent"]
 categories = ["command-line-utilities", "development-tools"]
@@ -12,6 +13,13 @@ categories = ["command-line-utilities", "development-tools"]
 [workspace]
 members = ["."]
 resolver = "3"
+
+[workspace.package]
+version = "0.8.0"
+edition = "2024"
+rust-version = "1.96"
+license = "GPL-3.0-only"
+repository = "https://github.com/DicSeek/gemlatch"
 
 [profile.dev]
 debug = "line-tables-only"

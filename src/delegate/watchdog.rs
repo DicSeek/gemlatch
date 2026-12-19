@@ -40,6 +40,23 @@ use super::{
     exit_reason_for_code,
 };
 
+pub(super) fn extract_approval_tool(reply: &str) -> Option<String> {
+    let marker = "Let Gemini use ";
+    let idx = reply.find(marker)?;
+    let rest = &reply[idx + marker.len()..];
+    let raw = rest.split(['?', '？', '\n', '\r']).next()?.trim();
+    let cleaned = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty()
+        || cleaned.len() > 80
+        || !cleaned
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.'))
+    {
+        return None;
+    }
+    Some(cleaned)
+}
+
 const DEFAULT_READY_TIMEOUT_SEC: u64 = 60;
 
 pub(super) fn parse_ready_timeout_secs(raw: Option<&str>) -> u64 {
@@ -203,10 +220,16 @@ impl DelegatePage<'_> {
             )
             .await;
             let reason = block.reason();
+            let duration_ms = Some(self.started.elapsed().as_millis() as u64);
             let confirmation = finalize_remote(
                 self.opts.port,
                 self.task_id,
-                FinalizeRemoteInput::new(TaskStatus::RateLimited, reason),
+                FinalizeRemoteInput {
+                    actual_model: self.web_meta.web_model.as_deref(),
+                    error_code: Some("rate_limited"),
+                    duration_ms,
+                    ..FinalizeRemoteInput::new(TaskStatus::RateLimited, reason)
+                },
             )
             .await;
             let mut report = build_final_report(
@@ -229,31 +252,51 @@ impl DelegatePage<'_> {
             );
             notify_approval_required();
         }
-        let reason = block.reason();
-        let blockers = [reason.to_owned()];
-        let (confirmation, reply) = tokio::join!(
-            finalize_remote(
-                self.opts.port,
-                self.task_id,
-                FinalizeRemoteInput {
-                    blockers: &blockers,
-                    approval_card,
-                    ..FinalizeRemoteInput::new(TaskStatus::NeedsHuman, reason)
-                }
-            ),
-            async {
-                let captured = self.capture_reply(reply_preview).await;
-                if approval_card && captured.is_empty() {
-                    // The approval UI can mount just before the partial text appears.
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    self.capture_reply(reply_preview).await
-                } else {
-                    captured
-                }
+        let reply = {
+            let captured = self.capture_reply(reply_preview).await;
+            if approval_card && captured.is_empty() {
+                // The approval UI can mount just before the partial text appears.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                self.capture_reply(reply_preview).await
+            } else {
+                captured
+            }
+        };
+        let approval_tool = approval_card
+            .then(|| extract_approval_tool(&reply))
+            .flatten();
+        let reason_owned = match (&block, &approval_tool) {
+            (HumanBlock::ApprovalCard, Some(tool)) => {
+                format!(
+                    "Gemini Web is showing an Allow/Deny approval card in Chrome (tool: {tool})."
+                )
+            }
+            _ => block.reason().to_owned(),
+        };
+        let error_code = match block {
+            HumanBlock::ApprovalCard => "approval_card",
+            HumanBlock::Login => "login_required",
+            HumanBlock::Captcha => "captcha_required",
+            HumanBlock::RateLimited(_) => "rate_limited",
+        };
+        let duration_ms = Some(self.started.elapsed().as_millis() as u64);
+        let blockers = [reason_owned.clone()];
+        let confirmation = finalize_remote(
+            self.opts.port,
+            self.task_id,
+            FinalizeRemoteInput {
+                blockers: &blockers,
+                approval_card,
+                actual_model: self.web_meta.web_model.as_deref(),
+                error_code: Some(error_code),
+                duration_ms,
+                approval_tool: approval_tool.as_deref(),
+                ..FinalizeRemoteInput::new(TaskStatus::NeedsHuman, &reason_owned)
             },
-        );
+        )
+        .await;
         confirmed_report(
-            build_human_report(&self.report_context(envelope), reason, reply).await,
+            build_human_report(&self.report_context(envelope), &reason_owned, reply).await,
             confirmation,
         )
     }
@@ -2298,6 +2341,9 @@ async fn finish_timeout(
             FinalizeRemoteInput {
                 blockers: &blockers,
                 abort_inflight: true,
+                actual_model: page.web_meta.web_model.as_deref(),
+                error_code: Some("timed_out"),
+                duration_ms: Some(page.started.elapsed().as_millis() as u64),
                 ..FinalizeRemoteInput::new(TaskStatus::TimedOut, reason)
             }
         ),
@@ -2384,12 +2430,21 @@ fn confirmed_report(
 }
 
 async fn finalize_nonce_report(page: &DelegatePage<'_>, report: DelegateReport) -> DelegateReport {
+    let error_code = (report.status != TaskStatus::Completed)
+        .then_some(report.exit_reason.as_str())
+        .filter(|s| !s.is_empty());
     let confirmation = finalize_remote(
         page.opts.port,
         page.task_id,
         FinalizeRemoteInput {
             blockers: &report.blockers,
             risk_points: &report.risk_points,
+            actual_model: report
+                .web_model
+                .as_deref()
+                .or(page.web_meta.web_model.as_deref()),
+            error_code,
+            duration_ms: Some(report.duration_ms),
             ..FinalizeRemoteInput::new(report.status, &report.summary)
         },
     )
@@ -2450,6 +2505,9 @@ async fn finish_with_sentinel(
         Some(stat) => stat.into(),
         None => page.report_context(envelope).git_stat().await,
     };
+    let error_code = (status != TaskStatus::Completed).then_some(super::exit_reason_for_code(
+        super::exit_code_for_status(status),
+    ));
     let confirmation = finalize_remote(
         page.opts.port,
         page.task_id,
@@ -2459,6 +2517,9 @@ async fn finish_with_sentinel(
             blockers: &blockers,
             questions: &sentinel.questions,
             risk_points: &risk_points,
+            actual_model: page.web_meta.web_model.as_deref(),
+            error_code,
+            duration_ms: Some(page.started.elapsed().as_millis() as u64),
             ..FinalizeRemoteInput::new(status, &sentinel.summary)
         },
     )
@@ -2516,11 +2577,17 @@ async fn finish_with_fallback(
     } else {
         vec![]
     };
+    let error_code = Some(super::exit_reason_for_code(super::exit_code_for_status(
+        status,
+    )));
     let confirmation = finalize_remote(
         page.opts.port,
         page.task_id,
         FinalizeRemoteInput {
             questions: &questions,
+            actual_model: page.web_meta.web_model.as_deref(),
+            error_code,
+            duration_ms: Some(page.started.elapsed().as_millis() as u64),
             ..FinalizeRemoteInput::new(status, fallback_summary)
         },
     )
@@ -2745,5 +2812,26 @@ mod tests {
         }
         assert!(!desktop_notify_disabled(Some("0")));
         assert!(!desktop_notify_disabled(None));
+    }
+
+    #[test]
+    fn extract_approval_tool_parses_gemini_permission_cards() {
+        let sample = "MY\n\nLet Gemini use report task done?\n\nChoose to let Gemini take action on this app without asking again.";
+        assert_eq!(
+            super::extract_approval_tool(sample).as_deref(),
+            Some("report task done")
+        );
+        assert_eq!(
+            super::extract_approval_tool("Let Gemini use safe_patch？").as_deref(),
+            Some("safe_patch")
+        );
+        assert_eq!(
+            super::extract_approval_tool("plain reply without card"),
+            None
+        );
+        assert_eq!(
+            super::extract_approval_tool("Let Gemini use rm -rf /; bad?"),
+            None
+        );
     }
 }
