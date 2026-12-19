@@ -79,6 +79,8 @@ pub struct FullDelegateReport {
     pub target_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_claimed: Option<bool>,
     #[serde(default)]
     pub metrics: TaskMetrics,
 }
@@ -139,6 +141,8 @@ pub struct DelegateReport {
     pub target_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_claimed: Option<bool>,
     #[serde(default)]
     pub metrics: TaskMetrics,
 }
@@ -168,6 +172,7 @@ impl DelegateReport {
             self.retry_after_sec = None;
         }
         self.status = task.status;
+        self.worker_claimed = Some(task.claimed_at.is_some());
         let review_rejected = task.status == TaskStatus::Completed
             && self.review.is_some()
             && matches!(
@@ -462,6 +467,7 @@ pub(super) fn assemble_and_persist_reports(
     let web_model = ctx.web_meta.web_model.as_deref().map(safe);
     let target_id = ctx.web_meta.target_id.as_deref().map(safe);
     let send_phase = ctx.web_meta.send_phase.as_deref().map(safe);
+    let worker_claimed = ctx.envelope.map(|env| env.task.claimed_at.is_some());
     let requested_models = ctx
         .requested_models
         .iter()
@@ -506,6 +512,7 @@ pub(super) fn assemble_and_persist_reports(
         prompt_truncated_bytes: ctx.web_meta.prompt_truncated_bytes,
         target_id: target_id.clone(),
         send_phase: send_phase.clone(),
+        worker_claimed,
         metrics: metrics.clone(),
         ..Default::default()
     };
@@ -567,6 +574,7 @@ pub(super) fn assemble_and_persist_reports(
         prompt_truncated_bytes: ctx.web_meta.prompt_truncated_bytes,
         target_id,
         send_phase,
+        worker_claimed,
         metrics,
         ..Default::default()
     };
@@ -637,6 +645,7 @@ pub fn update_managed_full_report(path: &Path, compact: &DelegateReport) -> io::
         full.risk_points.clone_from(&compact.risk_points);
         full.blockers.clone_from(&compact.blockers);
     }
+    full.worker_claimed = compact.worker_claimed.or(full.worker_claimed);
     full.acceptance_passed = compact.acceptance_passed;
     full.acceptance_attempts = compact.acceptance_attempts;
     full.exit_code = compact.exit_code;
@@ -1011,12 +1020,26 @@ pub(super) fn emit_report(report: &DelegateReport, format: OutputFormat, max_std
             if let Some(retry) = report.retry_after_sec {
                 out.push_str(&format!("- **Retry after** {retry}s\n"));
             }
+            if let Some(phase) = report.send_phase.as_deref() {
+                let receipt = match phase {
+                    "sent" => "confirmed",
+                    "not_sent" => "not sent",
+                    _ => "unconfirmed",
+                };
+                out.push_str(&format!("- **Page receipt**: {receipt}\n"));
+            }
+            if let Some(claimed) = report.worker_claimed {
+                let claim = if claimed { "claimed" } else { "unclaimed" };
+                out.push_str(&format!("- **Gemini task claim**: {claim}\n"));
+            }
             if let Some(passed) = report.acceptance_passed {
                 out.push_str(&format!(
                     "- **Acceptance**: {} (attempts: {})\n",
                     if passed { "PASS" } else { "FAIL" },
                     report.acceptance_attempts
                 ));
+            } else {
+                out.push_str("- **Acceptance**: no result\n");
             }
             if let Some(url) = &report.chat_url {
                 out.push_str(&format!("- **Chat**: {url}\n"));
