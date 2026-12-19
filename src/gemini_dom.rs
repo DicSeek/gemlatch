@@ -408,6 +408,7 @@ async fn probe_page_inner(
                 last_reply_preview: trimmedText.slice(-240),
                 last_reply: {full_reply},
                 ui_mode: uiMode,
+                task_plan_visible: uiMode === null && hasVisibleTaskPlan(document, isVis),
                 web_model: webModel,
             }};
         }})()"#
@@ -417,8 +418,12 @@ async fn probe_page_inner(
         Some(serde_json::Value::String(reply)) => reply,
         _ => String::new(),
     };
-    let probe = serde_json::from_value(val)
+    let task_plan_visible = val["task_plan_visible"].as_bool() == Some(true);
+    let mut probe: PageProbe = serde_json::from_value(val)
         .map_err(|err| CdpError::Protocol(format!("invalid page probe response: {err}")))?;
+    if probe.ui_mode.is_none() && task_plan_visible && is_specific_gemini_chat_url(&probe.url) {
+        probe.ui_mode = Some("task".into());
+    }
     Ok((probe, reply))
 }
 
@@ -1042,6 +1047,13 @@ pub fn ui_mode_matches(observed: Option<&str>, expected: &str) -> bool {
 
 fn canonical_model_name(text: &str) -> Option<&'static str> {
     let lower = text.to_lowercase();
+    for token in lower.split(|c: char| !c.is_alphanumeric()) {
+        match token {
+            "helium" | "氦" => return Some("Helium"),
+            "hydrogen" | "氢" | "氫" => return Some("Hydrogen"),
+            _ => {}
+        }
+    }
     if lower.contains("更深入的分析")
         || lower.contains("更深入分析")
         || lower.contains("深入分析")
@@ -1050,9 +1062,9 @@ fn canonical_model_name(text: &str) -> Option<&'static str> {
     {
         return Some("Neon");
     }
-    if lower.contains("日常帮助") || lower.contains("everyday help") || lower.contains("hydrogen")
+    if lower.contains("日常帮助") || lower.contains("日常幫助") || lower.contains("everyday help")
     {
-        return Some("Hydrogen");
+        return Some("Helium");
     }
     if lower.contains("代码和复杂工作")
         || lower.contains("code & complex work")
@@ -1194,8 +1206,12 @@ async fn locate_model_option_point(
             if (!needles.length && !expectedCanon) return null;
             const canonicalModel = (text) => {{
                 const t = String(text || '').toLowerCase();
+                for (const token of t.split(/[^\p{{L}}\p{{N}}]+/u)) {{
+                    if (token === 'helium' || token === '氦') return 'helium';
+                    if (token === 'hydrogen' || token === '氢' || token === '氫') return 'hydrogen';
+                }}
                 if (t.includes('更深入的分析') || t.includes('更深入分析') || t.includes('深入分析') || t.includes('deeper analysis') || t.includes('neon')) return 'neon';
-                if (t.includes('日常帮助') || t.includes('everyday help') || t.includes('hydrogen')) return 'hydrogen';
+                if (t.includes('日常帮助') || t.includes('日常幫助') || t.includes('everyday help')) return 'helium';
                 if (t.includes('代码和复杂工作') || t.includes('code & complex work') || t.includes('carbon')) return 'carbon';
                 const first = t.split(/\r?\n/).map(s => s.trim()).find(Boolean) || '';
                 if (first === '自动' || first === 'auto' || t.includes('根据需求调整回答') || t.includes('adapts to your needs')) return 'auto';
@@ -2185,13 +2201,19 @@ mod tests {
             Some("Neon")
         );
         assert_eq!(canonical_model_name("Deeper analysis 4 Neon"), Some("Neon"));
-        assert_eq!(canonical_model_name("日常帮助"), Some("Hydrogen"));
+        assert_eq!(canonical_model_name("日常帮助"), Some("Helium"));
         assert_eq!(canonical_model_name("自动"), Some("Auto"));
         assert_eq!(canonical_model_name("代码和复杂工作"), Some("Carbon"));
         assert!(web_model_matches(Some("更深入的分析"), "Neon"));
         assert!(!web_model_matches(Some("更深入的分析"), "Hydrogen"));
         assert!(web_model_matches(Some("自动"), "Auto"));
         assert!(!web_model_matches(Some("日常帮助"), "Neon"));
+        assert!(web_model_matches(Some("日常帮助 氦"), "Helium"));
+        assert!(web_model_matches(Some("日常幫助 氦"), "Helium"));
+        assert!(web_model_matches(Some("Everyday help Helium"), "氦"));
+        assert!(!web_model_matches(Some("Everyday help Helium"), "Hydrogen"));
+        assert!(!web_model_matches(Some("日常帮助 氦"), "氢"));
+        assert!(web_model_matches(Some("日常幫助 氫"), "Hydrogen"));
     }
 
     #[test]

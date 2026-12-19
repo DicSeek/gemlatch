@@ -143,6 +143,7 @@ enum MockMode {
     FallbackModelAlreadyActiveHydrogen,
     RedirectToSpecificChat,
     SwitchChatToTask,
+    LocalizedModelMenu,
     CrossReviewApprove,
     CrossReviewBlocker,
     CrossReviewApprovalCard,
@@ -155,6 +156,7 @@ enum MockMode {
     TimeoutGenerating,
     PreviousGenerating,
     ContinueModeUnknown,
+    ContinueTaskPlan,
     EditorHydrating,
     GeneratingAtClick,
     ExistingDraft,
@@ -364,6 +366,7 @@ async fn spawn_mock_chrome(
                                         | MockMode::GeneratingAtClick
                                         | MockMode::PreviousGenerating
                                         | MockMode::ContinueModeUnknown
+                                        | MockMode::ContinueTaskPlan
                                         | MockMode::ExistingDraft
                                         | MockMode::DriftAfterSend
                                 ),
@@ -413,6 +416,7 @@ async fn spawn_mock_chrome(
                                 if matches!(
                                     mode,
                                     MockMode::NormalMcp
+                                        | MockMode::ContinueTaskPlan
                                         | MockMode::EditorHydrating
                                         | MockMode::DelayedSendConfirmation
                                         | MockMode::LostSendButClaimed
@@ -555,8 +559,9 @@ async fn spawn_mock_chrome(
                                 let (ui_mode, web_model) = match &mode {
                                     MockMode::SwitchChatToTask => (
                                         json!(if switched_to_task { "task" } else { "chat" }),
-                                        json!("Hydrogen"),
+                                        json!("氦"),
                                     ),
+                                    MockMode::LocalizedModelMenu => (json!("task"), json!("氦")),
                                     MockMode::NormalTaskHydrogen => {
                                         (json!("task"), json!("Hydrogen"))
                                     }
@@ -580,6 +585,7 @@ async fn spawn_mock_chrome(
                                     MockMode::WrongModeChatNeon => (json!("chat"), json!("Neon")),
                                     MockMode::PreviousGenerating
                                     | MockMode::ContinueModeUnknown => (Value::Null, json!("Neon")),
+                                    MockMode::ContinueTaskPlan => (Value::Null, json!("氦")),
                                     MockMode::TaskWithoutModelPicker => {
                                         (json!("task"), Value::Null)
                                     }
@@ -641,6 +647,10 @@ async fn spawn_mock_chrome(
                                     assert!(expr.contains("document.documentElement.lang"));
                                     probe["page_lang"] = json!(lang);
                                 }
+                                if matches!(mode, MockMode::ContinueTaskPlan) {
+                                    assert!(expr.contains("hasVisibleTaskPlan(document, isVis)"));
+                                    probe["task_plan_visible"] = json!(true);
+                                }
                                 if matches!(mode, MockMode::RateLimited) {
                                     probe["rate_limited"] = json!(true);
                                     probe["retry_after_sec"] = json!(120);
@@ -654,6 +664,11 @@ async fn spawn_mock_chrome(
                             {
                                 match &mode {
                                     MockMode::FallbackModelPro => json!(["Neon", "Pro", "Flash"]),
+                                    MockMode::LocalizedModelMenu => json!([
+                                        {"label": "程式碼和複雜工作 Carbon", "disabled": true, "requires_upgrade": true},
+                                        {"label": "更深入的分析 Neon", "disabled": false},
+                                        {"label": "日常幫助 氦", "disabled": false}
+                                    ]),
                                     MockMode::FallbackModelCarbonDisabledNeon => json!([
                                         {"label": "Code & complex work 4 Carbon", "disabled": true, "requires_upgrade": true},
                                         {"label": "Neon", "disabled": false},
@@ -1195,7 +1210,7 @@ async fn task_models_reports_the_selected_model_and_menu_without_dispatching() {
     let (port, inserted) = spawn_mock_chrome(
         gateway.port,
         gateway.key.clone(),
-        MockMode::FallbackModelCarbonDisabledNeon,
+        MockMode::LocalizedModelMenu,
     )
     .await;
     let result = run_cli(vec![
@@ -1208,11 +1223,12 @@ async fn task_models_reports_the_selected_model_and_menu_without_dispatching() {
     ])
     .await;
     let listing = cli_json(&result, 0);
-    assert_eq!(listing["current_model"], "Hydrogen");
+    assert_eq!(listing["current_model"], "氦");
     assert_eq!(listing["menu_status"], "listed");
     assert_eq!(listing["models"][0]["requires_upgrade"], true);
     assert_eq!(listing["models"][0]["disabled"], true);
-    assert_eq!(listing["models"][1]["label"], "Neon");
+    assert_eq!(listing["models"][1]["label"], "更深入的分析 Neon");
+    assert_eq!(listing["models"][2]["label"], "日常幫助 氦");
     assert!(inserted.lock().unwrap().is_empty());
     assert!(gateway.active_task_id().await.is_none());
 }
@@ -1607,6 +1623,41 @@ async fn delegate_continue_requires_task_mode_evidence_even_with_neon() {
     assert_eq!(error["send_phase"], "not_sent");
     assert!(String::from_utf8_lossy(&out.stderr).contains("no matching saved mode"));
     assert!(requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn delegate_continues_existing_task_from_its_plan_control_without_a_mode_switch() {
+    let gateway = GatewayGuard::spawn(true).await;
+    let (port, requests) = spawn_mock_chrome(
+        gateway.port,
+        gateway.key.clone(),
+        MockMode::ContinueTaskPlan,
+    )
+    .await;
+    let result = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "Continue the existing task".into(),
+        "--port".into(),
+        gateway.port.to_string(),
+        "--cdp-port".into(),
+        port.to_string(),
+        "--tab-url".into(),
+        "https://gemini.google.com/app/session123".into(),
+        "--task-reasoning".into(),
+        "everyday".into(),
+        "--timeout-sec".into(),
+        "10".into(),
+    ])
+    .await;
+    let report = cli_json(&result, 0);
+    assert_eq!(report["ui_mode"], "task");
+    assert_eq!(report["web_model"], "氦");
+    assert_eq!(
+        report["chat_url"],
+        "https://gemini.google.com/app/session123"
+    );
+    assert_eq!(requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -2398,8 +2449,8 @@ async fn delegate_enforces_task_mode_and_hydrogen_model_fail_closed() {
         "gemlatch".into(),
         "--ui-mode".into(),
         "task".into(),
-        "--web-model".into(),
-        "Hydrogen".into(),
+        "--task-reasoning".into(),
+        "everyday".into(),
         "--timeout-sec".into(),
         "15".into(),
     ])
@@ -2412,6 +2463,7 @@ async fn delegate_enforces_task_mode_and_hydrogen_model_fail_closed() {
     );
     let sent: Value = serde_json::from_slice(&switched.stdout).expect("valid switched report");
     assert_eq!(sent["ui_mode"], "task");
+    assert_eq!(sent["web_model"], "氦");
     let actions = switched_input.lock().unwrap();
     let click = actions
         .iter()

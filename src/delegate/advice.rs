@@ -407,7 +407,7 @@ fn model_tier(candidates: &[String], reasoning: Option<TaskReasoning>) -> ModelT
             .any(|needle| lower.contains(needle))
         {
             tier = ModelTier::Deep;
-        } else if ["hydrogen", "flash", "everyday"]
+        } else if ["helium", "氦", "hydrogen", "flash", "everyday"]
             .iter()
             .any(|needle| lower.contains(needle))
         {
@@ -445,7 +445,7 @@ fn task_model_blocked(
         let synthetic = match reasoning {
             Some(TaskReasoning::Deep) => vec!["neon".to_owned()],
             Some(TaskReasoning::Everyday) | Some(TaskReasoning::Auto) => {
-                vec!["hydrogen".to_owned()]
+                vec!["helium".to_owned()]
             }
             None => Vec::new(),
         };
