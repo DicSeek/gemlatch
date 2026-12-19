@@ -174,6 +174,8 @@ Summary: all active checks passed (port=3006, cdp_port=9222, skip_cdp=false).
   - 若显式传入 `--ui-mode` 或 `--web-model`，仍保持 fail-closed 门禁校验（不满足则返回退出码 `13`）。
   - 派发前会在原标签上重新探测。看到可能仍在生成的停止控件时，即使编辑区已经可见且为空，也会等待。若收到 `send_phase: "not_sent"`，先在原标签确认回复已结束、授权已处理、编辑区为空且模式符合要求，再重试。续接期间 GemLatch 不会自动点击停止或刷新标签。若发送状态未知，先检查原会话是否已经收到消息。
 
+续接时，GemLatch 会显示同一会话上一次可查到的任务结果。旧会话没有保存任务关联时，状态会显示为未知。任务超时的报告会提示原会话看起来可重试、仍有阻塞，或暂时无法核实。重试前仍会核对原会话及所要求的模式。
+
 ### 2.2 Task 模式推理强度
 
 - Task 模式下未指定 `--web-model` 且未配置 `GEMLATCH_WEB_MODEL` 时，GemLatch 会根据任务文本自动选择档位；`--task-reasoning auto` 可显式启用自动判断。复杂实现、架构/性能/安全审查、根因分析和多步骤任务倾向选 `Deeper analysis / Neon`；简短问答和简单任务默认选 `Everyday help / Hydrogen`。判断在本地完成，不会额外调用模型。

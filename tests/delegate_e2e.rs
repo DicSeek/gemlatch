@@ -1283,6 +1283,15 @@ async fn delegate_new_chat_continue_markdown_and_selectors_work() {
         String::from_utf8_lossy(&out2.stderr)
     );
     assert!(String::from_utf8_lossy(&out2.stdout).contains("## GemLatch Delegate Report"));
+    let status = String::from_utf8_lossy(&out2.stderr);
+    assert!(
+        status.contains("Previous task status: Completed"),
+        "{status}"
+    );
+    assert!(
+        status.contains("Continuation sent in the original conversation"),
+        "{status}"
+    );
     assert!(!inserted.lock().unwrap().iter().any(|s| s == "@"));
 }
 
@@ -1392,8 +1401,19 @@ async fn login_approval_and_timeout_exit_cleanly_without_leaking_active_task() {
     ])
     .await;
     assert_eq!(out3.status.code(), Some(5));
+    let status = String::from_utf8_lossy(&out3.stderr);
+    assert!(
+        status.contains("Task status: TimedOut. Continuation is blocked"),
+        "{status}"
+    );
     let report: Value = serde_json::from_slice(&out3.stdout).unwrap();
-    assert_recovered_report(&report, &report_path, TIMEOUT_PARTIAL);
+    let full = assert_recovered_report(&report, &report_path, TIMEOUT_PARTIAL);
+    assert!(
+        full["action_required"]
+            .as_str()
+            .is_some_and(|action| action.contains("still shows a stop control")),
+        "{full}"
+    );
     assert!(
         gw.active_task_id().await.is_none(),
         "timeout must finalize task"

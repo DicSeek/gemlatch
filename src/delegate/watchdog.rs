@@ -174,7 +174,8 @@ impl DelegatePage<'_> {
             ui_mode: self.web_meta.ui_mode.clone(),
             web_model: self.web_meta.web_model.clone(),
             updated_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-            task_id: self.opts.allow_concurrent.then(|| self.task_id.to_owned()),
+            task_id: (self.web_meta.send_phase.as_deref() == Some("sent"))
+                .then(|| self.task_id.to_owned()),
             batch_id: self.opts.batch_id.clone(),
         }
     }
@@ -938,6 +939,40 @@ pub(super) async fn execute_prepared(
     } else {
         None
     };
+    if opts.continue_chat {
+        let mut previous_status = None;
+        if let Some(id) = session.as_ref().and_then(|saved| saved.task_id.as_deref())
+            && crate::runtime_state::validate_task_id(id).is_ok()
+            && let Ok(snapshot) = get_json::<TaskEnvelope>(
+                opts.port,
+                &format!("/local/tasks/{id}"),
+                Duration::from_millis(800),
+            )
+            .await
+            && snapshot.task.task_id == id
+        {
+            previous_status = Some(snapshot.task.status);
+            if !snapshot.task.status.is_terminal() || snapshot.mcp_heartbeat.in_flight_calls > 0 {
+                handle_dispatch_error(&opts, &task_id, false).await;
+                return Err(DelegateError::new(
+                    DelegateErrorKind::WorkspaceConflict,
+                    format!(
+                        "Previous task status: {:?}. Continuation is blocked while the previous task or its tools are still running.",
+                        snapshot.task.status
+                    ),
+                )
+                .with_send_phase("not_sent"));
+            }
+        }
+        match previous_status {
+            Some(status) => eprintln!(
+                "Previous task status: {status:?}. Checking the original conversation before sending."
+            ),
+            None => eprintln!(
+                "Previous task status: unknown. Checking the original conversation before sending."
+            ),
+        }
+    }
     // A cross-review must run in its own clean session: reusing a previous
     // delegate tab would let the review conversation overwrite the primary
     // session's chat_url in the shared session file.
@@ -983,6 +1018,9 @@ pub(super) async fn execute_prepared(
         Ok(quad) => quad,
         Err(err) => {
             handle_dispatch_error(&opts, &task_id, true).await;
+            if opts.continue_chat {
+                eprintln!("Continuation blocked before sending.");
+            }
             return Err(DelegateError::new(DelegateErrorKind::CdpUnavailable, err)
                 .with_send_phase("not_sent"));
         }
@@ -1158,6 +1196,9 @@ pub(super) async fn execute_prepared(
             ));
         }
         Some(Ok(baseline)) => {
+            if opts.continue_chat {
+                eprintln!("Continuation sent in the original conversation.");
+            }
             page.web_meta.send_phase = Some("sent".into());
             page.web_meta.target_id = Some(target.id.clone());
             ui_guard.release_after_send(opts.launch_stagger_ms).await;
@@ -1168,6 +1209,9 @@ pub(super) async fn execute_prepared(
             url,
             last_reply_preview,
         })) => {
+            if opts.continue_chat && page.web_meta.send_phase.is_none() {
+                eprintln!("Continuation blocked before sending. Gemini needs your attention.");
+            }
             if let Some(pause) = &opts.dispatch_paused {
                 pause.cancel();
             }
@@ -1192,7 +1236,10 @@ pub(super) async fn execute_prepared(
                 && is_specific_gemini_chat_url(&page.current_url)
                 && let Some(root) = page.workspace_root
             {
-                let sess = page.session(target.id);
+                let mut sess = page.session(target.id);
+                if sess.task_id.is_none() {
+                    sess.task_id = session.as_ref().and_then(|saved| saved.task_id.clone());
+                }
                 let _ = match task_scoped {
                     Some(tid) => save_session_for_task(root, tid, &sess),
                     None => save_session(root, &sess),
@@ -1222,6 +1269,9 @@ pub(super) async fn execute_prepared(
             handle_dispatch_error(&opts, &task_id, false).await;
             if page.web_meta.send_phase.is_none() && err.send_phase.is_none() {
                 err = err.with_send_phase("not_sent");
+            }
+            if opts.continue_chat && err.send_phase.as_deref() == Some("not_sent") {
+                eprintln!("Continuation blocked before sending.");
             }
             err.message = redactor.redact(TextKind::Source, &err.message);
             return Err(err);
@@ -2366,7 +2416,7 @@ async fn finish_timeout(
 ) -> DelegateReport {
     let reason = "Delegation exceeded its execution or bounded acceptance deadline";
     let blockers = [reason.to_owned()];
-    let (confirmation, reply) = tokio::join!(
+    let (confirmation, observation) = tokio::join!(
         finalize_remote(
             page.opts.port,
             page.task_id,
@@ -2376,16 +2426,54 @@ async fn finish_timeout(
                 ..FinalizeRemoteInput::new(TaskStatus::TimedOut, reason)
             }
         ),
-        tokio::time::timeout(Duration::from_secs(1), page.capture_reply(fallback)),
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            probe_page_with_reply(&page.cdp, page.selectors),
+        ),
     );
+    let observed = observation.ok().and_then(Result::ok);
+    let reply = observed.as_ref().and_then(|(probe, reply)| {
+        (gemini_tab_urls_match(&probe.url, &page.current_url) && !reply.is_empty())
+            .then_some(reply.as_str())
+    });
+    let action = if matches!(&confirmation, Ok(TaskStatus::TimedOut)) {
+        let action = timeout_continuation_message(
+            &page.current_url,
+            observed.as_ref().map(|(probe, _)| probe),
+        );
+        eprintln!("Task status: TimedOut. {action}");
+        action
+    } else {
+        reason
+    };
     let report = build_final_report(
         &page.report_context(env),
         TaskStatus::TimedOut,
-        Some(reply.unwrap_or_else(|_| fallback.into())),
-        Some(reason.into()),
+        Some(reply.unwrap_or(fallback).to_owned()),
+        Some(action.into()),
     )
     .await;
     confirmed_report(report, confirmation)
+}
+
+fn timeout_continuation_message(url: &str, probe: Option<&PageProbe>) -> &'static str {
+    if !is_specific_gemini_chat_url(url) {
+        return "Continuation is unverified. This task has no confirmed conversation URL.";
+    }
+    let Some(probe) = probe.filter(|probe| gemini_tab_urls_match(&probe.url, url)) else {
+        return "Continuation is unverified. Reopen the original Gemini conversation and check its state.";
+    };
+    if HumanBlock::from_probe(probe).is_some() {
+        "Continuation is blocked. Resolve the issue shown in the original Gemini conversation first."
+    } else if probe.generating {
+        "Continuation is blocked. The original Gemini conversation still shows a stop control. Wait until the reply finishes."
+    } else if !probe.input_ready {
+        "Continuation is unverified. Wait for the editor in the original Gemini conversation."
+    } else if !probe.input_empty {
+        "Continuation is blocked. The original Gemini conversation has an unsent draft."
+    } else {
+        "The original Gemini conversation looks idle. You can try --continue. The page and mode will be checked again before sending."
+    }
 }
 
 async fn build_nonce_report(
