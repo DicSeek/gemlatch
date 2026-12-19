@@ -210,3 +210,12 @@ Rollback preflights the entire manifest, saves compensation, and journals each r
 | Acceptance commands | At most 16 per task; existing per-command timeout at most 600 seconds |
 
 Managed report storage uses an admission threshold, not deletion of old recovery data. Archive only completed, unreferenced reports and confirmed-delivered raw recovery artifacts; never remove records referenced by a live lease or pending snapshot transaction. Managed task history remains until explicit operator archival and is protected by its byte budget. No automatic age-based deletion can remove the only recovery copy.
+
+## Ecosystem
+
+| Project | Role |
+|---|---|
+| GemLatch | Single-binary MCP gateway for local coding and multimodal Gemini Web delegation. |
+| OrchRuntime | SQLite-backed DAG scheduling for concurrent Codex and GemLatch tasks. [DicSeek/orch-runtime](https://github.com/DicSeek/orch-runtime) |
+| tracejit | Deterministic repository preflight, encrypted traces, and release compliance gates. [DicSeek/tracejit](https://github.com/DicSeek/tracejit) |
+| mergetx | Rust declaration-level three-way merges, Cargo validation, and atomic Git ref updates. [DicSeek/mergetx](https://github.com/DicSeek/mergetx) |
