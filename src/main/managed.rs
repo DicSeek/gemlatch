@@ -960,30 +960,59 @@ impl WorkspaceManager {
     }
 
     fn recovery_needed(&self, lease: &Lease) -> std::io::Result<bool> {
-        if lease.orphaned() {
+        use gemlatch::task_bus::DispatchPhase;
+
+        if lease.orphaned() && lease.expires_at <= gemlatch::clock::Utc::now() {
             return Ok(true);
         }
         let runtime = self.runtime.as_ref().expect("managed runtime");
-        let Some(mut health) = runtime
+        let health = runtime
             .worker_health_for(&lease.task_id)?
-            .filter(|h| h.task_id == lease.task_id)
-        else {
+            .filter(|health| health.task_id == lease.task_id);
+        let bus = self.current_tools().task_bus();
+        let snapshot = bus
+            .as_ref()
+            .and_then(|bus| bus.get_task(&lease.task_id).ok());
+        let worker_gone = lease.orphaned()
+            || lease.worker_pid.is_some_and(|pid| {
+                !worker_may_be_alive(
+                    pid,
+                    health
+                        .as_ref()
+                        .and_then(|health| health.process_identity.as_deref()),
+                )
+            });
+        if worker_gone {
+            let cancelled = health
+                .as_ref()
+                .is_some_and(|health| health.cancellation_unix.is_some());
+            if !cancelled
+                && lease.active_root.is_dir()
+                && lease.expires_at > gemlatch::clock::Utc::now()
+                && let Some(snapshot) = &snapshot
+                && !snapshot.task.status.is_terminal()
+                && matches!(
+                    snapshot.task.dispatch_phase,
+                    Some(
+                        DispatchPhase::Sending
+                            | DispatchPhase::SendStateUnknown
+                            | DispatchPhase::Sent
+                    )
+                )
+                && let Some(bus) = bus
+            {
+                bus.record_worker_interruption(&lease.task_id)
+                    .map_err(std::io::Error::other)?;
+                return Ok(false);
+            }
+            return Ok(true);
+        }
+        let Some(mut health) = health else {
             // Legacy workers have a hard deadline, never an indefinite PID-only lease.
             return Ok(lease.expires_at <= gemlatch::clock::Utc::now());
         };
         let previous = health.clone();
         let now = unix_now();
-        if let Some(pid) = lease.worker_pid
-            && health.process_identity.is_some()
-            && process_identity(pid)
-                .is_some_and(|current| health.process_identity.as_deref() != Some(current.as_str()))
-        {
-            return Ok(true);
-        }
-        let snapshot = self
-            .current_tools()
-            .task_bus()
-            .and_then(|b| b.get_task(&lease.task_id).ok());
         let accepting = snapshot
             .as_ref()
             .is_some_and(|s| s.mcp_heartbeat.acceptance_in_flight > 0);
@@ -1490,11 +1519,16 @@ pub(super) async fn monitor_batch_scheduler(
     if !matches!(checkpoint.status.as_str(), "queued" | "running") {
         return;
     }
-    checkpoint.status = "failed".into();
-    checkpoint.paused_reason = Some(format!(
-        "{reason}; scheduler stderr: {}",
-        log_path.display()
-    ));
+    if checkpoint.pause_requested {
+        checkpoint.status = "paused".into();
+        checkpoint.paused_reason = Some("user_paused".into());
+    } else {
+        checkpoint.status = "failed".into();
+        checkpoint.paused_reason = Some(format!(
+            "{reason}; scheduler stderr: {}",
+            log_path.display()
+        ));
+    }
     checkpoint.updated_at = gemlatch::clock::Utc::now().to_rfc3339();
     checkpoint.revision = checkpoint.revision.saturating_add(1);
     let _ = runtime.set_batch_checkpoint(&checkpoint);
@@ -1600,6 +1634,14 @@ pub(super) async fn run_managed_batch_queue(
                     worker_may_be_alive(pid, batch.scheduler_identity.as_deref())
                 })
             {
+                continue;
+            }
+            if batch.pause_requested && matches!(batch.status.as_str(), "queued" | "running") {
+                batch.status = "paused".into();
+                batch.paused_reason = Some("user_paused".into());
+                batch.revision = batch.revision.saturating_add(1);
+                batch.updated_at = gemlatch::clock::Utc::now().to_rfc3339();
+                let _ = runtime.set_batch_checkpoint(&batch);
                 continue;
             }
             let ready = matches!(batch.status.as_str(), "queued" | "running")
@@ -2307,23 +2349,32 @@ pub(super) fn routes() -> Router<LocalAppState> {
                     || batch.scheduler_pid.is_some_and(|pid| worker_may_be_alive(
                         pid, batch.scheduler_identity.as_deref()
                     ));
-                if active || !matches!(batch.status.as_str(), "queued" | "paused") {
-                    return Err(workspace_conflict("queue controls apply while a batch is waiting"));
-                }
+                // A running scheduler owns the revision. Record a pause request
+                // without invalidating its in-flight checkpoint writes.
                 match action {
-                    BatchQueueControl::Pause if batch.status == "queued" => {
-                        batch.status = "paused".into();
-                        batch.paused_reason = Some("user_paused".into());
+                    BatchQueueControl::Pause if matches!(batch.status.as_str(), "queued" | "running") => {
+                        batch.pause_requested = true;
+                        if !active {
+                            batch.status = "paused".into();
+                            batch.paused_reason = Some("user_paused".into());
+                        }
                     }
-                    BatchQueueControl::Resume if batch.paused_reason.as_deref() == Some("user_paused") => {
+                    BatchQueueControl::Resume if !active && batch.paused_reason.as_deref() == Some("user_paused") => {
+                        batch.pause_requested = false;
                         batch.status = "queued".into();
                         batch.paused_reason = None;
                     }
-                    BatchQueueControl::Priority { priority } => batch.queue_priority = priority,
+                    BatchQueueControl::Priority { priority }
+                        if !active && matches!(batch.status.as_str(), "queued" | "paused") =>
+                    {
+                        batch.queue_priority = priority;
+                    }
                     _ => return Err(workspace_conflict("the batch cannot make that queue transition")),
                 }
                 batch.updated_at = gemlatch::clock::Utc::now().to_rfc3339();
-                batch.revision = batch.revision.saturating_add(1);
+                if !active {
+                    batch.revision = batch.revision.saturating_add(1);
+                }
                 runtime.set_batch_checkpoint(&batch).map_err(internal)?;
                 Ok(Json(BatchSummary::from(batch)))
             }),
@@ -2524,6 +2575,7 @@ pub(super) fn routes() -> Router<LocalAppState> {
                     }
                     let supplied_manifest = checkpoint.manifest_json.is_some();
                     checkpoint.managed_cdp_port = None;
+                    checkpoint.pause_requested = false;
                     if let Some(existing) = runtime.batch_progress(&batch_id).map_err(internal)? {
                         let resuming = checkpoint.scheduler_id != existing.scheduler_id;
                         if checkpoint.items.len() != existing.items.len() || checkpoint.revision != existing.revision || (resuming && (
@@ -2543,6 +2595,7 @@ pub(super) fn routes() -> Router<LocalAppState> {
                         checkpoint.origin = existing.origin;
                         checkpoint.managed_cdp_port = existing.managed_cdp_port;
                         checkpoint.queue_priority = existing.queue_priority;
+                        checkpoint.pause_requested = existing.pause_requested;
                         checkpoint.cooldown_resume_attempted_for = existing.cooldown_resume_attempted_for;
                         if existing.status == "cancelled" {
                             checkpoint.status = "cancelled".into();
@@ -2604,6 +2657,7 @@ pub(super) fn routes() -> Router<LocalAppState> {
                         "batch_id": batch_id,
                         "status": checkpoint.status,
                         "revision": checkpoint.revision,
+                        "pause_requested": checkpoint.pause_requested,
                         "manifest_hash": checkpoint.manifest_hash,
                         "checkpoint_path": strip_verbatim_prefix(path),
                     })))
@@ -2861,6 +2915,46 @@ mod recovery_tests {
         assert_eq!(full["status"], "cancelled");
         assert_eq!(full["git_diff_stat"], stat);
         assert!(manager.managed_lease().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn lost_worker_leaves_the_original_post_send_task_claimable() {
+        use gemlatch::task_bus::DispatchPhase;
+
+        let (_temp, manager, _) = fixture();
+        let request = serde_json::from_value(json!({"prompt":"start", "managed":{}})).unwrap();
+        manager.submit_task(request).await.unwrap();
+        let mut lease = manager.managed_lease().unwrap().unwrap();
+        lease.worker_pid = Some(0);
+        let bus = manager.current_tools().task_bus().unwrap();
+        bus.record_dispatch_phase(&lease.task_id, DispatchPhase::Preparing)
+            .unwrap();
+        assert!(manager.recovery_needed(&lease).unwrap());
+        bus.record_dispatch_phase(&lease.task_id, DispatchPhase::Sending)
+            .unwrap();
+        assert!(!manager.recovery_needed(&lease).unwrap());
+        let snapshot = bus.get_task(&lease.task_id).unwrap();
+        assert_eq!(snapshot.activity(), "interrupted");
+        assert_eq!(
+            snapshot.task.dispatch_phase,
+            Some(DispatchPhase::SendStateUnknown)
+        );
+        assert!(!snapshot.task.status.is_terminal());
+        bus.record_dispatch_phase(&lease.task_id, DispatchPhase::Sent)
+            .unwrap();
+        assert!(!manager.recovery_needed(&lease).unwrap());
+        let report = serde_json::from_value(json!({"status":"completed"})).unwrap();
+        bus.finalize_task(&lease.task_id, report).unwrap();
+        assert!(manager.recovery_needed(&lease).unwrap());
+        manager.recover(&lease).await.unwrap();
+        let saved = manager
+            .runtime()
+            .unwrap()
+            .completed_report(&lease.task_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.task_id, lease.task_id);
+        assert_eq!(saved.status, TaskStatus::Completed);
     }
 
     #[tokio::test]

@@ -220,6 +220,8 @@ pub struct BatchCheckpoint {
     #[serde(default)]
     pub queue_priority: i32,
     #[serde(default)]
+    pub pause_requested: bool,
+    #[serde(default)]
     pub cooldown_resume_attempted_for: Option<u64>,
     pub scheduler_pid: Option<u32>,
     pub scheduler_identity: Option<String>,
@@ -274,6 +276,7 @@ pub struct BatchSummary {
     paused_reason: Option<String>,
     cooldown_until_unix: Option<u64>,
     queue_priority: i32,
+    pause_requested: bool,
     managed: bool,
     total: usize,
     by_status: BTreeMap<String, usize>,
@@ -297,6 +300,7 @@ impl From<BatchCheckpoint> for BatchSummary {
             paused_reason: cp.paused_reason,
             cooldown_until_unix: cp.cooldown_until_unix,
             queue_priority: cp.queue_priority,
+            pause_requested: cp.pause_requested,
             managed: cp.managed_cdp_port.is_some(),
             total: cp.items.len(),
             by_status,

@@ -6,6 +6,8 @@ pub mod cdp_lease;
 mod doctor;
 pub mod merge;
 mod monitor;
+mod receipt;
+pub use receipt::run_recover_receipt;
 mod report;
 mod review;
 mod session;

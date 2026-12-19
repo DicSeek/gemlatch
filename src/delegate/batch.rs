@@ -1628,6 +1628,7 @@ async fn persist_checkpoint(
     checkpoint.revision = resp["revision"].as_u64().ok_or_else(|| {
         LocalHttpError::Protocol("gateway did not acknowledge checkpoint revision".into())
     })?;
+    checkpoint.pause_requested = resp["pause_requested"].as_bool().unwrap_or(false);
     if resp["status"] == "cancelled" {
         checkpoint.status = "cancelled".into();
         checkpoint.paused_reason = None;
@@ -2721,6 +2722,9 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
         }
 
         loop {
+            if checkpoint.pause_requested && !cancelled_by_user {
+                paused_reason.get_or_insert_with(|| "user_paused".into());
+            }
             // Propagate dependency failures to pending tasks (fixed-point for chains).
             let mut propagated = true;
             while propagated {
@@ -2809,6 +2813,11 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                         Ok(_) if checkpoint.status == "cancelled" => {
                             cancelled_by_user = true;
                             cancel_token.cancel();
+                            ready.clear();
+                        }
+                        Ok(path) if checkpoint.pause_requested => {
+                            checkpoint_path = path;
+                            paused_reason.get_or_insert_with(|| "user_paused".into());
                             ready.clear();
                         }
                         Ok(path) => checkpoint_path = path,
@@ -3058,6 +3067,12 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
     let skipped = items_out.iter().filter(|i| i.status == "skipped").count();
     let failed = total.saturating_sub(succeeded + skipped);
     let mut batch_exit_code = aggregate_batch_exit_code(&error_codes);
+    if batch_exit_code == EXIT_COMPLETED
+        && skipped > 0
+        && paused_reason.as_deref() == Some("user_paused")
+    {
+        batch_exit_code = EXIT_NEEDS_HUMAN;
+    }
     let batch_status = if cancelled_by_user {
         "cancelled".to_owned()
     } else if batch_exit_code == EXIT_COMPLETED && skipped == 0 {

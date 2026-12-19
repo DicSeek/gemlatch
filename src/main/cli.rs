@@ -552,7 +552,7 @@ pub(super) enum TaskAction {
         #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
         priority: i32,
     },
-    /// Pause a queued gateway-managed batch.
+    /// Pause queued work after the batch’s current tasks finish.
     BatchPause {
         #[arg(long, default_value_t = 3006)]
         port: u16,
@@ -571,6 +571,18 @@ pub(super) enum TaskAction {
         batch_id: String,
         #[arg(long, allow_hyphen_values = true)]
         priority: i32,
+    },
+    /// Locate the original Gemini message and confirm its receipt by task ID.
+    RecoverReceipt {
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        #[arg(long, default_value_t = 9222)]
+        cdp_port: u16,
+        #[arg(long)]
+        ego_space: Option<String>,
+        #[arg(long)]
+        selectors: Option<PathBuf>,
+        task_id: String,
     },
     /// Stream task activity as newline-delimited JSON until completion.
     Watch {

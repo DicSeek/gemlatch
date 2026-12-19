@@ -169,6 +169,9 @@ enum MockMode {
     DriftAfterSend,
     MissingMentionChip,
     DelayedSendConfirmation,
+    ReceiptFromOriginalMessage {
+        task_id: String,
+    },
     FallbackReply(String),
     NonceReply {
         case: NonceCase,
@@ -654,7 +657,9 @@ async fn spawn_mock_chrome(
                                     "generating": matches!(mode, MockMode::PreviousGenerating) || (send_clicked && matches!(mode, MockMode::TimeoutGenerating)),
                                     "approval_card_visible": approval_detected,
                                     "reply_count": reply_count,
-                                    "last_user_task_id": if send_clicked
+                                    "last_user_task_id": if let MockMode::ReceiptFromOriginalMessage { task_id } = &mode {
+                                        Some(task_id.clone())
+                                    } else if send_clicked
                                         && !matches!(mode, MockMode::LostSendConfirmation)
                                         && (!matches!(mode, MockMode::DelayedSendConfirmation) || post_send_probes >= 26)
                                     { last_task_id.lock().unwrap().clone() } else { None },
@@ -1006,7 +1011,7 @@ async fn wait_for_lease_release(lease_path: &std::path::Path) {
 }
 
 #[tokio::test]
-async fn expired_dead_worker_is_recovered_without_wait_side_effects() {
+async fn interrupted_worker_retains_work_until_the_original_deadline() {
     let gateway = GatewayGuard::spawn(true).await;
     let root = isolated_repo(&gateway);
     let before = git_in(&root, &["status", "--porcelain=v1", "-z"]);
@@ -1083,8 +1088,35 @@ async fn expired_dead_worker_is_recovered_without_wait_side_effects() {
     unsafe {
         assert_eq!(libc::kill(pid as i32, libc::SIGKILL), 0);
     }
-    wait_for_lease_release(&lease_path).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let state: Value = get_json(
+            gateway.port,
+            &format!("/local/tasks/{id}"),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        if state["activity"] == "interrupted" {
+            assert_eq!(state["task"]["task_id"], id);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "gateway did not observe the worker exit"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(lease_path.exists());
+    assert!(isolation.worktree_path.is_dir());
     assert!(lease.expires_at > gemlatch::clock::Utc::now());
+    let mut expired = lease.clone();
+    expired.expires_at = gemlatch::clock::Utc::now() - gemlatch::clock::TimeDelta::seconds(1);
+    gemlatch::runtime_state::RuntimeState::open(gateway._dir.path(), gateway.port)
+        .unwrap()
+        .set_lease(&expired)
+        .unwrap();
+    wait_for_lease_release(&lease_path).await;
     let recovered = cli_json(
         &run_cli(
             ["wait", id, "--port", &port, "--timeout", "1"]
@@ -1500,6 +1532,67 @@ async fn task_append_is_visible_in_gateway_status() {
     assert_eq!(event["status"], "cancelled");
     assert!(events.body.contains("event: task"));
     assert!(events.body.contains("\"status\":\"cancelled\""));
+}
+
+#[tokio::test]
+async fn recover_receipt_finds_the_original_message_without_sending() {
+    let gateway = GatewayGuard::spawn(true).await;
+    let timeout = Duration::from_secs(3);
+    let created: Value = gemlatch::local_http::post_json(
+        gateway.port,
+        "/local/tasks",
+        &json!({"prompt": "reconcile the existing conversation"}),
+        timeout,
+    )
+    .await
+    .unwrap();
+    let id = created["task_id"].as_str().unwrap();
+    for phase in ["preparing", "sending", "send_state_unknown"] {
+        let _: Value = gemlatch::local_http::post_json(
+            gateway.port,
+            &format!("/local/tasks/{id}/dispatch"),
+            &json!(phase),
+            timeout,
+        )
+        .await
+        .unwrap();
+    }
+    let (cdp, events) = spawn_mock_chrome(
+        gateway.port,
+        gateway.key.clone(),
+        MockMode::ReceiptFromOriginalMessage { task_id: id.into() },
+    )
+    .await;
+    let output = run_cli(vec![
+        "task".into(),
+        "recover-receipt".into(),
+        id.into(),
+        "--port".into(),
+        gateway.port.to_string(),
+        "--cdp-port".into(),
+        cdp.to_string(),
+    ])
+    .await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["task_id"], id);
+    assert_eq!(
+        receipt["chat_url"],
+        "https://gemini.google.com/app/session123"
+    );
+    assert_eq!(receipt["dispatch_phase"], "sent");
+    assert_eq!(receipt["worker_claimed"], false);
+    assert!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|event| !event.contains("mock send click"))
+    );
 }
 
 #[tokio::test]

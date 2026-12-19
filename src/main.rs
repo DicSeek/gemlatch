@@ -737,6 +737,22 @@ async fn run_main() {
                     )
                     .await
                 }
+                TaskAction::RecoverReceipt {
+                    port,
+                    cdp_port,
+                    ego_space,
+                    selectors,
+                    task_id,
+                } => {
+                    gemlatch::delegate::run_recover_receipt(
+                        port,
+                        cdp_port,
+                        ego_space,
+                        selectors.as_deref(),
+                        &task_id,
+                    )
+                    .await
+                }
                 TaskAction::Watch { port, task_id } => {
                     gemlatch::delegate::run_task_watch(port, &task_id).await
                 }

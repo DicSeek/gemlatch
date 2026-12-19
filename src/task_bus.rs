@@ -240,6 +240,8 @@ pub struct TaskRecord {
     pub status: TaskStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_phase: Option<DispatchPhase>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worker_interrupted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser_observation: Option<BrowserObservation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -435,6 +437,9 @@ impl TaskSnapshot {
         }
         if self.mcp_heartbeat.in_flight_calls > 0 {
             return "tool_running";
+        }
+        if self.task.worker_interrupted {
+            return "interrupted";
         }
         if let Some(browser) = &self.task.browser_observation {
             if browser.user_in_control {
@@ -979,6 +984,7 @@ impl TaskBus {
             mode,
             status: TaskStatus::Pending,
             dispatch_phase: None,
+            worker_interrupted: false,
             browser_observation: None,
             execution_root: Some(sandbox.root().to_path_buf()),
             instructions: Vec::new(),
@@ -1795,6 +1801,21 @@ impl TaskBus {
                 ));
             }
             task.dispatch_phase = Some(phase);
+            Ok(true)
+        })
+    }
+
+    /// Retain a task whose original prompt might already be in Gemini.
+    /// The browser worker is gone, but MCP calls for the original ID still work.
+    pub fn record_worker_interruption(&self, task_id: &str) -> Result<(), TaskBusError> {
+        self.update_task_observation(task_id, |task| {
+            if task.status.is_terminal() || task.worker_interrupted {
+                return Ok(false);
+            }
+            task.worker_interrupted = true;
+            if task.dispatch_phase == Some(DispatchPhase::Sending) {
+                task.dispatch_phase = Some(DispatchPhase::SendStateUnknown);
+            }
             Ok(true)
         })
     }
