@@ -387,7 +387,6 @@ async fn spawn_mock_chrome(
                                 if matches!(
                                     mode,
                                     MockMode::NormalMcp
-                                        | MockMode::DelayedSendConfirmation
                                         | MockMode::LostSendButClaimed
                                         | MockMode::NormalTaskHydrogen
                                         | MockMode::FallbackModelPro
@@ -447,6 +446,23 @@ async fn spawn_mock_chrome(
                             }
                             if expr.contains("loginRedirect") && send_clicked {
                                 post_send_probes += 1;
+                                if matches!(mode, MockMode::DelayedSendConfirmation)
+                                    && post_send_probes == 26
+                                {
+                                    let tid = last_task_id.lock().unwrap().clone().unwrap();
+                                    let key = gw_key.clone();
+                                    let replies = nonce_replies.clone();
+                                    tokio::spawn(async move {
+                                        respond_to_task(
+                                            gw_port,
+                                            &key,
+                                            &tid,
+                                            MockMode::NormalMcp,
+                                            &replies,
+                                        )
+                                        .await;
+                                    });
+                                }
                                 if matches!(
                                     mode,
                                     MockMode::LostSendConfirmation | MockMode::LostSendButClaimed
@@ -583,12 +599,15 @@ async fn spawn_mock_chrome(
                                     "captcha_or_rate_limit": false,
                                     "input_ready": !login_redirect,
                                     "input_empty": !matches!(mode, MockMode::ExistingDraft) && (!prompt_sent || send_clicked),
-                                    "user_message_count": if !matches!(mode, MockMode::LostSendConfirmation) && (!matches!(mode, MockMode::DelayedSendConfirmation) || post_send_probes >= 8) { send_count } else { 0 },
+                                    "user_message_count": if !matches!(mode, MockMode::LostSendConfirmation) && (!matches!(mode, MockMode::DelayedSendConfirmation) || post_send_probes >= 26) { send_count } else { 0 },
                                     "send_enabled": !matches!(mode, MockMode::PreviousGenerating),
                                     "generating": matches!(mode, MockMode::PreviousGenerating) || (send_clicked && matches!(mode, MockMode::TimeoutGenerating)),
                                     "approval_card_visible": approval_detected,
                                     "reply_count": reply_count,
-                                    "last_user_task_id": if send_clicked { last_task_id.lock().unwrap().clone() } else { None },
+                                    "last_user_task_id": if send_clicked
+                                        && !matches!(mode, MockMode::LostSendConfirmation)
+                                        && (!matches!(mode, MockMode::DelayedSendConfirmation) || post_send_probes >= 26)
+                                    { last_task_id.lock().unwrap().clone() } else { None },
                                     "last_reply_len": reply_text.trim().len(),
                                     "last_reply_preview": reply_text.trim(),
                                     "ui_mode": ui_mode,
@@ -661,7 +680,7 @@ async fn spawn_mock_chrome(
                             } else if matches!(mode, MockMode::DelayedSendConfirmation)
                                 && expr.contains(".trim().length === 0")
                             {
-                                json!(post_send_probes >= 8)
+                                json!(post_send_probes >= 26)
                             } else if matches!(mode, MockMode::LostSendConfirmation)
                                 && expr.contains(".trim().length === 0")
                             {
@@ -1388,6 +1407,11 @@ async fn unconfirmed_mention_stops_before_prompt_and_slow_ack_sends_once() {
             String::from_utf8_lossy(&output.stdout)
         );
         assert!(gateway.active_task_id().await.is_none());
+        if !missing {
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["send_phase"], "sent");
+            assert_eq!(report["worker_claimed"], true);
+        }
         let requests = log.lock().unwrap();
         for action in ["mock send click", "get_pending_task"] {
             assert_eq!(
@@ -1555,7 +1579,7 @@ async fn delegate_never_reads_or_nudges_a_conversation_that_replaced_the_confirm
 }
 
 #[tokio::test]
-async fn delegate_stops_after_losing_initial_send_confirmation() {
+async fn delegate_times_out_without_resending_when_no_receipt_arrives() {
     let gw = GatewayGuard::spawn(true).await;
     let (cdp_port, requests) =
         spawn_mock_chrome(gw.port, gw.key.clone(), MockMode::LostSendConfirmation).await;
@@ -1573,18 +1597,13 @@ async fn delegate_stops_after_losing_initial_send_confirmation() {
     .await;
     assert_eq!(
         out.status.code(),
-        Some(12),
+        Some(5),
         "{}",
         String::from_utf8_lossy(&out.stdout)
     );
     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(result["reason"], "cdp_unavailable");
-    assert!(
-        result["detail"]
-            .as_str()
-            .unwrap()
-            .contains("Runtime.evaluate")
-    );
+    assert_eq!(result["send_phase"], "send_state_unknown");
+    assert_eq!(result["worker_claimed"], false);
     assert!(gw.active_task_id().await.is_none());
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 2, "{requests:?}");
