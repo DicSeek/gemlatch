@@ -8,8 +8,8 @@ use gemlatch::delegate::{
     BatchCliOptions, DelegateError, DelegateErrorKind, DelegateOptions, DoctorFormat,
     DoctorOptions, OutputFormat, TaskSubmitOptions, emit_error_json, parse_web_model_candidates,
     run_batch_cancel, run_batch_status, run_delegate, run_delegate_batch, run_delegate_worker,
-    run_doctor, run_probe_cdp, run_task_cancel, run_task_status, run_task_submit, run_wait,
-    run_workspace_get, run_workspace_set,
+    run_doctor, run_probe_cdp, run_task_cancel, run_task_models, run_task_status, run_task_submit,
+    run_wait, run_workspace_get, run_workspace_set,
 };
 use gemlatch::exec::AllowlistExecutor;
 use gemlatch::guard::ExecutionGuard;
@@ -628,6 +628,11 @@ async fn main() {
                     cdp_port,
                     selectors,
                 } => run_probe_cdp(cdp_port, selectors.as_deref()).await,
+                TaskAction::Models {
+                    cdp_port,
+                    tab_url,
+                    selectors,
+                } => run_task_models(cdp_port, tab_url.as_deref(), selectors.as_deref()).await,
                 TaskAction::Status { port, task_id } => {
                     run_task_status(port, task_id.as_deref()).await
                 }

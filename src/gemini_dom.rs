@@ -1130,12 +1130,16 @@ async fn locate_model_picker_point(
     cdp: &CdpClient,
     selectors: &DomSelectors,
     dom_click: bool,
+    expected_url: Option<&str>,
 ) -> Result<Option<(f64, f64)>, DomError> {
     let sel_json = serde_json::to_string(&selectors.model_picker).unwrap_or_else(|_| "[]".into());
+    let expected = serde_json::to_string(&expected_url).expect("URL can be encoded");
     let click_flag = if dom_click { "true" } else { "false" };
     let script = format!(
         r#"(() => {{
             {VISIBILITY_HELPER}
+            const expected = {expected};
+            if (expected && location.href !== expected) return null;
             for (const q of {sel_json}) {{
                 for (const b of document.querySelectorAll(q)) {{
                     if (!isVis(b)) continue;
@@ -1279,10 +1283,11 @@ pub async fn ensure_ui_mode(
     })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ModelOptionState {
     pub label: String,
     pub disabled: bool,
+    pub requires_upgrade: bool,
 }
 
 pub async fn ensure_web_model(
@@ -1318,7 +1323,12 @@ pub async fn list_visible_model_option_states(
                     const label = (el.innerText || el.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ');
                     if (label && !seen.has(label)) {{
                         seen.add(label);
-                        out.push({{ label, disabled: isDisabledOption(el) }});
+                        const upgradeSelector = '[data-test-id*="upsell"]';
+                        out.push({{
+                            label,
+                            disabled: isDisabledOption(el),
+                            requires_upgrade: !!(el.closest(upgradeSelector) || el.querySelector(upgradeSelector)),
+                        }});
                     }}
                 }}
             }}
@@ -1336,6 +1346,7 @@ pub async fn list_visible_model_option_states(
                         (!label.is_empty()).then(|| ModelOptionState {
                             label: label.to_owned(),
                             disabled: false,
+                            requires_upgrade: false,
                         })
                     } else if let Some(obj) = v.as_object() {
                         let label = obj.get("label")?.as_str()?.trim();
@@ -1349,6 +1360,10 @@ pub async fn list_visible_model_option_states(
                         Some(ModelOptionState {
                             label: label.to_owned(),
                             disabled,
+                            requires_upgrade: obj
+                                .get("requires_upgrade")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false),
                         })
                     } else {
                         None
@@ -1416,7 +1431,7 @@ async fn open_model_picker_options(
     }
     for attempt in 0..2 {
         let dom_click = attempt == 1;
-        if let Some((px, py)) = locate_model_picker_point(cdp, selectors, dom_click).await?
+        if let Some((px, py)) = locate_model_picker_point(cdp, selectors, dom_click, None).await?
             && !dom_click
         {
             cdp.mouse_click(px, py).await?;
@@ -1574,6 +1589,50 @@ pub async fn inspect_model_option_states(
     let _ = cdp.press_key("Escape", "Escape", 27).await;
     tokio::time::sleep(Duration::from_millis(120)).await;
     Ok(states)
+}
+
+/// Read the picker on the observed page without clicking a model or closing an
+/// already-open menu. The URL check is done in the picker click itself.
+pub(crate) async fn inspect_bound_model_options(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    url: &str,
+) -> Result<Vec<ModelOptionState>, DomError> {
+    let mut selectors = selectors.clone();
+    if selectors.model_option == DomSelectors::default().model_option {
+        // Generic menu items may belong to the composer upload menu.
+        selectors
+            .model_option
+            .retain(|selector| selector != "[role=\"menuitem\"]" && selector != "gem-menu-item");
+    }
+    let selectors = &selectors;
+    let existing = list_visible_model_option_states(cdp, selectors).await?;
+    if !existing.is_empty()
+        || locate_model_picker_point(cdp, selectors, true, Some(url))
+            .await?
+            .is_none()
+    {
+        return Ok(existing);
+    }
+    let read = async {
+        loop {
+            let options = list_visible_model_option_states(cdp, selectors).await?;
+            if !options.is_empty() {
+                return Ok(options);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let options = tokio::time::timeout(Duration::from_secs(3), read)
+        .await
+        .unwrap_or_else(|_| Ok(Vec::new()));
+    if probe_page(cdp, selectors)
+        .await
+        .is_ok_and(|probe| probe.url == url)
+    {
+        let _ = cdp.press_key("Escape", "Escape", 27).await;
+    }
+    options
 }
 
 /// Read-only preflight: check existing Gemini app tabs for the requested model(s) being
@@ -2213,14 +2272,17 @@ attachment_preview = [".my-preview"]
             ModelOptionState {
                 label: "Code & complex work 4 Carbon".into(),
                 disabled: true,
+                requires_upgrade: false,
             },
             ModelOptionState {
                 label: "Neon".into(),
                 disabled: false,
+                requires_upgrade: false,
             },
             ModelOptionState {
                 label: "Hydrogen".into(),
                 disabled: false,
+                requires_upgrade: false,
             },
         ];
         assert_eq!(

@@ -655,7 +655,7 @@ async fn spawn_mock_chrome(
                                 match &mode {
                                     MockMode::FallbackModelPro => json!(["Neon", "Pro", "Flash"]),
                                     MockMode::FallbackModelCarbonDisabledNeon => json!([
-                                        {"label": "Code & complex work 4 Carbon", "disabled": true},
+                                        {"label": "Code & complex work 4 Carbon", "disabled": true, "requires_upgrade": true},
                                         {"label": "Neon", "disabled": false},
                                         {"label": "Hydrogen", "disabled": false}
                                     ]),
@@ -1187,6 +1187,34 @@ async fn delegate_preflight_failures_return_exit_code_one() {
     assert_eq!(err_json2["ok"], false);
     assert_eq!(err_json2["exit_code"], 12);
     assert_eq!(err_json2["reason"], "cdp_unavailable");
+}
+
+#[tokio::test]
+async fn task_models_reports_the_selected_model_and_menu_without_dispatching() {
+    let gateway = GatewayGuard::spawn(true).await;
+    let (port, inserted) = spawn_mock_chrome(
+        gateway.port,
+        gateway.key.clone(),
+        MockMode::FallbackModelCarbonDisabledNeon,
+    )
+    .await;
+    let result = run_cli(vec![
+        "task".into(),
+        "models".into(),
+        "--cdp-port".into(),
+        port.to_string(),
+        "--tab-url".into(),
+        "https://gemini.google.com/app/session123".into(),
+    ])
+    .await;
+    let listing = cli_json(&result, 0);
+    assert_eq!(listing["current_model"], "Hydrogen");
+    assert_eq!(listing["menu_status"], "listed");
+    assert_eq!(listing["models"][0]["requires_upgrade"], true);
+    assert_eq!(listing["models"][0]["disabled"], true);
+    assert_eq!(listing["models"][1]["label"], "Neon");
+    assert!(inserted.lock().unwrap().is_empty());
+    assert!(gateway.active_task_id().await.is_none());
 }
 
 #[tokio::test]

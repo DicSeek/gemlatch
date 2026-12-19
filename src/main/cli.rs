@@ -479,6 +479,15 @@ pub(super) enum TaskAction {
         #[arg(long)]
         selectors: Option<PathBuf>,
     },
+    /// List the selected model and the model menu options on an open Gemini tab.
+    Models {
+        #[arg(long, default_value_t = 9222)]
+        cdp_port: u16,
+        #[arg(long)]
+        tab_url: Option<String>,
+        #[arg(long)]
+        selectors: Option<PathBuf>,
+    },
     /// Inspect status and MCP heartbeat for a task (or the latest task).
     Status {
         #[arg(long, default_value_t = 3006)]

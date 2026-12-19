@@ -176,6 +176,8 @@ Summary: all active checks passed (port=3006, cdp_port=9222, skip_cdp=false).
 
 续接时，GemLatch 会显示同一会话上一次可查到的任务结果。旧会话没有保存任务关联时，状态会显示为未知。任务超时的报告会提示原会话看起来可重试、仍有阻塞，或暂时无法核实。重试前仍会核对原会话及所要求的模式。
 
+运行 `gemlatch task models` 可以查看已打开 Gemini 标签页的当前模型和菜单选项。存在多个 Gemini 标签页时，用 `--tab-url` 指定会话。输出 JSON 的 `current_model` 是当前选中的模型，`models` 里的 `disabled` 和 `requires_upgrade` 分别表示页面禁用和升级入口。页面忙碌或模型菜单不可读时，`menu_status` 会说明情况。查询不切换模型或派发任务。
+
 ### 2.2 Task 模式推理强度
 
 - Task 模式下未指定 `--web-model` 且未配置 `GEMLATCH_WEB_MODEL` 时，GemLatch 会根据任务文本自动选择档位；`--task-reasoning auto` 可显式启用自动判断。复杂实现、架构/性能/安全审查、根因分析和多步骤任务倾向选 `Deeper analysis / Neon`；简短问答和简单任务默认选 `Everyday help / Hydrogen`。判断在本地完成，不会额外调用模型。
