@@ -1787,6 +1787,50 @@ async fn watchdog_fallback_sentinel_and_needs_input_finalize_cleanly() {
     );
 }
 
+#[tokio::test]
+async fn tool_unavailable_fallback_carries_recovery_hint() {
+    let gw = GatewayGuard::spawn(true).await;
+    let (cdp_port, _) = spawn_mock_chrome(
+        gw.port,
+        gw.key.clone(),
+        MockMode::FallbackReply(
+            "I don't have access to the gemlatch tools (get_pending_task or report_task_done) in this session."
+                .into(),
+        ),
+    )
+    .await;
+    let out = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "tool unavailable delivery test".into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        cdp_port.to_string(),
+        "--no-nudge".into(),
+        "--timeout-sec".into(),
+        "20".into(),
+    ])
+    .await;
+    assert_eq!(out.status.code(), Some(7));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["status"], "completed_unreported");
+    let full = read_full_report(&report);
+    assert!(
+        full["summary"]
+            .as_str()
+            .unwrap()
+            .contains("could not access GemLatch tools"),
+        "summary must mark the delivery failure: {full}"
+    );
+    let action = full["action_required"].as_str().unwrap_or_default();
+    assert!(
+        action.contains("retry") && action.contains("fresh chat"),
+        "action_required must give a verifiable recovery path: {action}"
+    );
+    assert!(gw.active_task_id().await.is_none());
+}
+
 async fn verify_nonce_case(template: &str, case: NonceCase) {
     let gw = GatewayGuard::spawn(true).await;
     let report_path = gw._dir.path().join("custom/nonce-report.json");

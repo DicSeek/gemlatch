@@ -2483,6 +2483,31 @@ async fn finish_with_sentinel(
     confirmed_report(report, confirmation)
 }
 
+/// Detect a Gemini Web reply that explicitly says the gemlatch tools were
+/// unavailable in the session. This is the signature of a delivery failure
+/// (the model never got a working tool window), not a completed task that
+/// merely forgot to call report_task_done. Used only to attach an actionable
+/// recovery hint to the fallback report; the status/exit code is unchanged.
+fn report_mentions_tool_unavailable(reply: Option<&str>) -> bool {
+    let Some(reply) = reply else {
+        return false;
+    };
+    let lower = reply.to_ascii_lowercase();
+    [
+        "don't have access to the gemlatch tools",
+        "do not have access to the gemlatch tools",
+        "gemlatch toolset is not available",
+        "gemlatch tools are not available",
+        "no access to the gemlatch tools",
+        "无法调用 gemlatch 工具",
+        "无法调用工具",
+        "工具不可用",
+        "没有工具权限",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 async fn finish_with_fallback(
     page: &DelegatePage<'_>,
     envelope: Option<&TaskEnvelope>,
@@ -2505,11 +2530,27 @@ async fn finish_with_fallback(
     } else {
         TaskStatus::CompletedUnreported
     };
+    // A model that explicitly says the gemlatch tools were unavailable never
+    // delivered anything. Mark it as such and give an actionable recovery hint
+    // so callers do not mistake exit 7 for a successful-but-unreported task.
+    let no_source_changes =
+        git_stat.trim().is_empty() || git_stat.starts_with("[Git status unavailable");
+    let tool_unavailable = !looks_like_question
+        && no_source_changes
+        && report_mentions_tool_unavailable(reply.as_deref());
     let fallback_summary = if looks_like_question {
         "Gemini Web asked a clarifying question; see web_reply_excerpt."
+    } else if tool_unavailable {
+        "Gemini Web could not access GemLatch tools; no work was delivered (see web_reply_excerpt)."
     } else {
         "Gemini Web finished without calling report_task_done; see web_reply_excerpt and git_diff_stat."
     };
+    let action_required = tool_unavailable.then(|| {
+        "GemLatch tools were not ready in the Gemini Web session; no files were changed. \
+         Confirm the tool integration is connected in a fresh chat, then retry the task. \
+         Do not treat this as a completed task."
+            .to_owned()
+    });
     let reply = reply.unwrap_or_else(|| reply_preview.to_owned());
     let questions = if looks_like_question {
         vec![reply.clone()]
@@ -2532,6 +2573,7 @@ async fn finish_with_fallback(
             summary: fallback_summary.into(),
             git_stat,
             questions,
+            action_required,
             web_reply_excerpt: Some(reply),
             allow_compact_excerpt: true,
             ..Default::default()
@@ -2545,7 +2587,7 @@ async fn finish_with_fallback(
 mod tests {
     use super::{
         AcceptanceDeadline, Duration, HumanBlock, Instant, McpHeartbeat, PageProbe, ReplyStability,
-        desktop_notify_disabled,
+        desktop_notify_disabled, report_mentions_tool_unavailable,
     };
 
     #[test]
@@ -2745,5 +2787,25 @@ mod tests {
         }
         assert!(!desktop_notify_disabled(Some("0")));
         assert!(!desktop_notify_disabled(None));
+    }
+
+    #[test]
+    fn detects_explicit_tool_unavailable_replies() {
+        for reply in [
+            "I don't have access to the gemlatch tools (get_pending_task or report_task_done) in this session.",
+            "the gemlatch toolset is not available in this session",
+            "没有工具权限，无法调用工具",
+            "GemLatch tools are not available; please check the integration.",
+        ] {
+            assert!(report_mentions_tool_unavailable(Some(reply)), "{reply}");
+        }
+        // A normal completion or a clarifying question must not be flagged.
+        assert!(!report_mentions_tool_unavailable(Some(
+            "Done. All changes applied."
+        )));
+        assert!(!report_mentions_tool_unavailable(Some(
+            "Which file should I edit?"
+        )));
+        assert!(!report_mentions_tool_unavailable(None));
     }
 }
