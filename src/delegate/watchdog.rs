@@ -174,7 +174,8 @@ impl DelegatePage<'_> {
             ui_mode: self.web_meta.ui_mode.clone(),
             web_model: self.web_meta.web_model.clone(),
             updated_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-            task_id: self.opts.allow_concurrent.then(|| self.task_id.to_owned()),
+            task_id: (self.web_meta.send_phase.as_deref() == Some("sent"))
+                .then(|| self.task_id.to_owned()),
             batch_id: self.opts.batch_id.clone(),
         }
     }
@@ -657,6 +658,29 @@ pub(super) async fn prepare_delegate(
 
     super::worker::filter_models(&mut opts, health.redaction.is_some()).await?;
 
+    // Quota preflight: if the requested model is disabled with a quota-reset label on an
+    // existing Gemini tab, stop before submitting a task, opening a tab, or creating a chat.
+    // Fetch the targets here (the main target list is resolved only after task submission).
+    let preflight_targets = list_targets(opts.cdp_port, Duration::from_secs(3))
+        .await
+        .unwrap_or_default();
+    if let Some(limit_label) = crate::gemini_dom::detect_preflight_model_limit(
+        &preflight_targets,
+        &selectors,
+        &opts.web_model_candidates,
+    )
+    .await
+    {
+        return Err(DelegateError::new(
+            DelegateErrorKind::RateLimited,
+            format!(
+                "Gemini Web model {} quota limit detected: {}; no new chat was started",
+                opts.web_model_candidates.join(", "),
+                limit_label
+            ),
+        ));
+    }
+
     let mode = if opts.continue_chat {
         "continue"
     } else {
@@ -915,6 +939,48 @@ pub(super) async fn execute_prepared(
     } else {
         None
     };
+    if opts.continue_chat {
+        let mut previous_status = None;
+        if let Some(id) = session.as_ref().and_then(|saved| saved.task_id.as_deref())
+            && crate::runtime_state::validate_task_id(id).is_ok()
+            && let Ok(snapshot) = get_json::<TaskEnvelope>(
+                opts.port,
+                &format!("/local/tasks/{id}"),
+                Duration::from_millis(800),
+            )
+            .await
+            && snapshot.task.task_id == id
+        {
+            previous_status = Some(snapshot.task.status);
+            if !snapshot.task.status.is_terminal() || snapshot.mcp_heartbeat.in_flight_calls > 0 {
+                handle_dispatch_error(&opts, &task_id, false).await;
+                return Err(DelegateError::new(
+                    DelegateErrorKind::WorkspaceConflict,
+                    format!(
+                        "Previous task status: {:?}. Continuation is blocked while the previous task or its tools are still running.",
+                        snapshot.task.status
+                    ),
+                )
+                .with_send_phase("not_sent"));
+            }
+        }
+        match previous_status {
+            Some(status) => eprintln!(
+                "Previous task status: {status:?}. Checking the original conversation before sending."
+            ),
+            None => eprintln!(
+                "Previous task status: unknown. Checking the original conversation before sending."
+            ),
+        }
+    }
+    // A cross-review must run in its own clean session: reusing a previous
+    // delegate tab would let the review conversation overwrite the primary
+    // session's chat_url in the shared session file.
+    let reuse_session = if !opts.continue_chat && opts.persist_session && !opts.cross_review {
+        workspace_root.as_deref().and_then(load_session)
+    } else {
+        None
+    };
     let targets = if opts.allow_concurrent {
         list_targets(opts.cdp_port, Duration::from_secs(3))
             .await
@@ -938,6 +1004,7 @@ pub(super) async fn execute_prepared(
         opts.cdp_port,
         &targets,
         session.as_ref(),
+        reuse_session.as_ref(),
         opts.continue_chat,
         opts.tab_url.as_deref(),
         &selectors,
@@ -951,7 +1018,11 @@ pub(super) async fn execute_prepared(
         Ok(quad) => quad,
         Err(err) => {
             handle_dispatch_error(&opts, &task_id, true).await;
-            return Err(DelegateError::new(DelegateErrorKind::CdpUnavailable, err));
+            if opts.continue_chat {
+                eprintln!("Continuation blocked before sending.");
+            }
+            return Err(DelegateError::new(DelegateErrorKind::CdpUnavailable, err)
+                .with_send_phase("not_sent"));
         }
     };
     let Some(ws_url) = target.web_socket_debugger_url.as_deref() else {
@@ -962,7 +1033,8 @@ pub(super) async fn execute_prepared(
         return Err(DelegateError::new(
             DelegateErrorKind::CdpUnavailable,
             "selected Chrome tab has no webSocketDebuggerUrl",
-        ));
+        )
+        .with_send_phase("not_sent"));
     };
     let pause = opts.dispatch_paused.clone().unwrap_or_default();
     let ui_lock_started = Instant::now();
@@ -1031,7 +1103,8 @@ pub(super) async fn execute_prepared(
             return Err(DelegateError::new(
                 DelegateErrorKind::CdpUnavailable,
                 format!("failed to acquire CDP UI dispatch lock: {err}"),
-            ));
+            )
+            .with_send_phase("not_sent"));
         }
     };
     let ui_hold_started = Instant::now();
@@ -1048,8 +1121,9 @@ pub(super) async fn execute_prepared(
             handle_dispatch_error(&opts, &task_id, true).await;
             return Err(DelegateError::new(
                 DelegateErrorKind::CdpUnavailable,
-                format!("CDP connect failed: {err}"),
-            ));
+                redactor.redact(TextKind::Source, &format!("CDP connect failed: {err}")),
+            )
+            .with_send_phase("not_sent"));
         }
     };
     let connect_ms = connect_started.elapsed().as_millis() as u64;
@@ -1122,6 +1196,9 @@ pub(super) async fn execute_prepared(
             ));
         }
         Some(Ok(baseline)) => {
+            if opts.continue_chat {
+                eprintln!("Continuation sent in the original conversation.");
+            }
             page.web_meta.send_phase = Some("sent".into());
             page.web_meta.target_id = Some(target.id.clone());
             ui_guard.release_after_send(opts.launch_stagger_ms).await;
@@ -1132,12 +1209,19 @@ pub(super) async fn execute_prepared(
             url,
             last_reply_preview,
         })) => {
+            if opts.continue_chat && page.web_meta.send_phase.is_none() {
+                eprintln!("Continuation blocked before sending. Gemini needs your attention.");
+            }
             if let Some(pause) = &opts.dispatch_paused {
                 pause.cancel();
             }
             drop(ui_guard);
             let bound = gemini_tab_urls_match(&url, &page.current_url);
-            let safe_preview = if bound {
+            let safe_preview = if bound
+                && matches!(
+                    page.web_meta.send_phase.as_deref(),
+                    Some("sent" | "send_state_unknown")
+                ) {
                 last_reply_preview.as_str()
             } else {
                 ""
@@ -1152,7 +1236,10 @@ pub(super) async fn execute_prepared(
                 && is_specific_gemini_chat_url(&page.current_url)
                 && let Some(root) = page.workspace_root
             {
-                let sess = page.session(target.id);
+                let mut sess = page.session(target.id);
+                if sess.task_id.is_none() {
+                    sess.task_id = session.as_ref().and_then(|saved| saved.task_id.clone());
+                }
                 let _ = match task_scoped {
                     Some(tid) => save_session_for_task(root, tid, &sess),
                     None => save_session(root, &sess),
@@ -1164,7 +1251,7 @@ pub(super) async fn execute_prepared(
                 dispatch_wait_started,
             ));
         }
-        Some(Err(StartError::Delegate(err))) => {
+        Some(Err(StartError::Delegate(mut err))) => {
             if super::batch::is_blocking_batch_exit(err.kind.exit_code())
                 && let Some(pause) = &opts.dispatch_paused
             {
@@ -1180,6 +1267,13 @@ pub(super) async fn execute_prepared(
                 let _ = close_tab(opts.cdp_port, &target.id, Duration::from_secs(2)).await;
             }
             handle_dispatch_error(&opts, &task_id, false).await;
+            if page.web_meta.send_phase.is_none() && err.send_phase.is_none() {
+                err = err.with_send_phase("not_sent");
+            }
+            if opts.continue_chat && err.send_phase.as_deref() == Some("not_sent") {
+                eprintln!("Continuation blocked before sending.");
+            }
+            err.message = redactor.redact(TextKind::Source, &err.message);
             return Err(err);
         }
     };
@@ -1287,6 +1381,9 @@ impl DelegatePage<'_> {
         });
         let fresh_url = required_chat.is_none();
         let selected_url = current_url.clone();
+        let expected_url = required_chat
+            .or((fresh_url && is_fresh_gemini_app_url(&selected_url))
+                .then_some(selected_url.as_str()));
         let ready_timeout = resolve_ready_timeout();
         let ready_deadline = Instant::now() + ready_timeout;
         let has_gates = opts.ui_mode.is_some() || !opts.web_model_candidates.is_empty();
@@ -1324,12 +1421,9 @@ impl DelegatePage<'_> {
                     last_reply_preview: probe.last_reply_preview,
                 });
             }
-            if let Some(expected) = required_chat
-                .or((fresh_url && is_fresh_gemini_app_url(&selected_url))
-                    .then_some(selected_url.as_str()))
-                && probe.input_ready
-                && !gemini_tab_urls_match(&probe.url, expected)
-            {
+            let url_matches =
+                expected_url.is_none_or(|expected| gemini_tab_urls_match(&probe.url, expected));
+            if probe.input_ready && !url_matches {
                 return Err(StartError::from_dom(DomError::DispatchBlocked(
                     "target conversation changed while waiting for the browser lock",
                 )));
@@ -1342,7 +1436,7 @@ impl DelegatePage<'_> {
                     .with_send_phase("not_sent"),
                 ));
             }
-            if !probe.url.is_empty() {
+            if url_matches && !probe.url.is_empty() {
                 current_url.clone_from(&probe.url);
             }
             let fresh_chat_ok =
@@ -1353,7 +1447,15 @@ impl DelegatePage<'_> {
             let page_complete = probe.ready_state.is_empty() || probe.ready_state == "complete";
             let page_interactive = probe.ready_state == "interactive";
 
-            if probe.input_ready && !probe.generating && fresh_chat_ok {
+            let editor_ready =
+                probe.input_ready && !probe.generating && fresh_chat_ok && url_matches;
+            if !editor_ready || !page_complete {
+                complete_without_gates_since = None;
+            }
+            if !editor_ready || !page_interactive {
+                interactive_ready_streak = 0;
+            }
+            if editor_ready {
                 if page_complete {
                     if gates_mounted {
                         let baseline = ReplyBaseline::from(&probe);
@@ -1383,22 +1485,45 @@ impl DelegatePage<'_> {
                         break baseline;
                     }
                 }
-            } else {
-                interactive_ready_streak = 0;
             }
             if Instant::now() >= ready_deadline {
-                return Err(StartError::Delegate(DelegateError::new(
+                if !url_matches {
+                    return Err(StartError::from_dom(DomError::DispatchBlocked(
+                        "target conversation changed; reopen the exact Gemini conversation and retry",
+                    )));
+                }
+                let (reason, recovery) = if probe.generating {
+                    (
+                        "Gemini Web did not finish a possible previous reply",
+                        "Wait for Gemini to finish in the same conversation before retrying.",
+                    )
+                } else if editor_ready && !gates_mounted {
+                    (
+                        "Gemini Web could not observe the required mode or model controls",
+                        "Check the selected conversation and mode before retrying.",
+                    )
+                } else {
+                    (
+                        "Gemini Web input box did not become ready",
+                        "Confirm the intended tab has an empty, ready editor and retry.",
+                    )
+                };
+                let mut error = DelegateError::new(
                     DelegateErrorKind::CdpUnavailable,
                     format!(
-                        "Gemini Web input box did not become ready within {}s (ready_state={:?}, input_ready={}, ui_mode={:?}, web_model={:?}, url={:?})",
+                        "{reason} within {}s (ready_state={:?}, input_ready={}, generating={}, ui_mode_detected={}, web_model_detected={}). {recovery}",
                         ready_timeout.as_secs(),
                         probe.ready_state,
                         probe.input_ready,
-                        probe.ui_mode,
-                        probe.web_model,
-                        probe.url
+                        probe.generating,
+                        probe.ui_mode.is_some(),
+                        probe.web_model.is_some(),
                     ),
-                )));
+                );
+                if probe.generating {
+                    error = error.with_send_phase("not_sent");
+                }
+                return Err(StartError::Delegate(error));
             }
             tokio::time::sleep(Duration::from_millis(400)).await;
         };
@@ -1412,7 +1537,7 @@ impl DelegatePage<'_> {
                     return Err(StartError::Delegate(DelegateError::new(
                         DelegateErrorKind::GateMismatch,
                         format!(
-                            "cannot verify required --ui-mode '{req_mode}' on --continue tab (saved session ui_mode: {saved_mode:?}); start a fresh tab with --new-chat"
+                            "cannot verify required --ui-mode '{req_mode}' on --continue tab: the page exposes no active mode and there is no matching saved mode for this conversation; verify the original tab shows the requested mode before retrying"
                         ),
                     )));
                 }
@@ -2291,7 +2416,7 @@ async fn finish_timeout(
 ) -> DelegateReport {
     let reason = "Delegation exceeded its execution or bounded acceptance deadline";
     let blockers = [reason.to_owned()];
-    let (confirmation, reply) = tokio::join!(
+    let (confirmation, observation) = tokio::join!(
         finalize_remote(
             page.opts.port,
             page.task_id,
@@ -2301,16 +2426,54 @@ async fn finish_timeout(
                 ..FinalizeRemoteInput::new(TaskStatus::TimedOut, reason)
             }
         ),
-        tokio::time::timeout(Duration::from_secs(1), page.capture_reply(fallback)),
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            probe_page_with_reply(&page.cdp, page.selectors),
+        ),
     );
+    let observed = observation.ok().and_then(Result::ok);
+    let reply = observed.as_ref().and_then(|(probe, reply)| {
+        (gemini_tab_urls_match(&probe.url, &page.current_url) && !reply.is_empty())
+            .then_some(reply.as_str())
+    });
+    let action = if matches!(&confirmation, Ok(TaskStatus::TimedOut)) {
+        let action = timeout_continuation_message(
+            &page.current_url,
+            observed.as_ref().map(|(probe, _)| probe),
+        );
+        eprintln!("Task status: TimedOut. {action}");
+        action
+    } else {
+        reason
+    };
     let report = build_final_report(
         &page.report_context(env),
         TaskStatus::TimedOut,
-        Some(reply.unwrap_or_else(|_| fallback.into())),
-        Some(reason.into()),
+        Some(reply.unwrap_or(fallback).to_owned()),
+        Some(action.into()),
     )
     .await;
     confirmed_report(report, confirmation)
+}
+
+fn timeout_continuation_message(url: &str, probe: Option<&PageProbe>) -> &'static str {
+    if !is_specific_gemini_chat_url(url) {
+        return "Continuation is unverified. This task has no confirmed conversation URL.";
+    }
+    let Some(probe) = probe.filter(|probe| gemini_tab_urls_match(&probe.url, url)) else {
+        return "Continuation is unverified. Reopen the original Gemini conversation and check its state.";
+    };
+    if HumanBlock::from_probe(probe).is_some() {
+        "Continuation is blocked. Resolve the issue shown in the original Gemini conversation first."
+    } else if probe.generating {
+        "Continuation is blocked. The original Gemini conversation still shows a stop control. Wait until the reply finishes."
+    } else if !probe.input_ready {
+        "Continuation is unverified. Wait for the editor in the original Gemini conversation."
+    } else if !probe.input_empty {
+        "Continuation is blocked. The original Gemini conversation has an unsent draft."
+    } else {
+        "The original Gemini conversation looks idle. You can try --continue. The page and mode will be checked again before sending."
+    }
 }
 
 async fn build_nonce_report(

@@ -143,6 +143,7 @@ enum MockMode {
     FallbackModelAlreadyActiveHydrogen,
     RedirectToSpecificChat,
     SwitchChatToTask,
+    LocalizedModelMenu,
     CrossReviewApprove,
     CrossReviewBlocker,
     CrossReviewApprovalCard,
@@ -154,6 +155,10 @@ enum MockMode {
     ApprovalCard,
     TimeoutGenerating,
     PreviousGenerating,
+    ContinueModeUnknown,
+    ContinueTaskPlan,
+    EditorHydrating,
+    GeneratingAtClick,
     ExistingDraft,
     SwitchedConversation,
     LostSendConfirmation,
@@ -268,6 +273,7 @@ async fn spawn_mock_chrome(
     let selected_model = Arc::new(Mutex::new(None::<String>));
     let tab_counter = Arc::new(Mutex::new(0usize));
     let ws_counter = Arc::new(Mutex::new(0usize));
+    let navigated_to_app = Arc::new(Mutex::new(false));
 
     tokio::spawn(async move {
         loop {
@@ -321,6 +327,7 @@ async fn spawn_mock_chrome(
                 *guard
             };
             let selected_model = selected_model.clone();
+            let navigated_to_app = navigated_to_app.clone();
             let gw_key = gw_key.clone();
             let mode = mode.clone();
             tokio::spawn(async move {
@@ -342,6 +349,7 @@ async fn spawn_mock_chrome(
                 let mut send_clicked = false;
                 let mut send_count = 0;
                 let mut post_send_probes = 0;
+                let mut editor_probes = 0;
                 let mut approval_detected = false;
                 let mut switched_to_task = false;
                 while let Some(Ok(msg)) = ws.next().await {
@@ -350,6 +358,27 @@ async fn spawn_mock_chrome(
                     let id = req["id"].as_u64().unwrap();
                     let method = req["method"].as_str().unwrap_or("");
                     let result = match method {
+                        "Page.navigate" => {
+                            assert!(
+                                !matches!(
+                                    mode,
+                                    MockMode::EditorHydrating
+                                        | MockMode::GeneratingAtClick
+                                        | MockMode::PreviousGenerating
+                                        | MockMode::ContinueModeUnknown
+                                        | MockMode::ContinueTaskPlan
+                                        | MockMode::ExistingDraft
+                                        | MockMode::DriftAfterSend
+                                ),
+                                "protected conversation must not be navigated"
+                            );
+                            // Tab-reuse navigates the old tab back to a blank /app.
+                            let url = req["params"]["url"].as_str().unwrap_or("");
+                            if url.contains("gemini.google.com/app") && !url.contains("/app/") {
+                                *navigated_to_app.lock().unwrap() = true;
+                            }
+                            json!({})
+                        }
                         "Input.dispatchKeyEvent" | "Input.dispatchMouseEvent" => {
                             assert!(!approval_detected, "browser input after approval detection");
                             if matches!(mode, MockMode::SwitchChatToTask)
@@ -387,6 +416,8 @@ async fn spawn_mock_chrome(
                                 if matches!(
                                     mode,
                                     MockMode::NormalMcp
+                                        | MockMode::ContinueTaskPlan
+                                        | MockMode::EditorHydrating
                                         | MockMode::DelayedSendConfirmation
                                         | MockMode::LostSendButClaimed
                                         | MockMode::NormalTaskHydrogen
@@ -432,6 +463,14 @@ async fn spawn_mock_chrome(
                                 );
                             }
                             if expr.contains("btn.click()") {
+                                if matches!(mode, MockMode::GeneratingAtClick) {
+                                    let response = json!({
+                                        "id": id,
+                                        "result": {"result": {"value": "generating"}},
+                                    });
+                                    let _ = ws.send(Message::text(response.to_string())).await;
+                                    continue;
+                                }
                                 send_clicked = true;
                                 send_count += 1;
                                 if matches!(
@@ -486,6 +525,9 @@ async fn spawn_mock_chrome(
                                     approval_detected = true;
                                 }
                             }
+                            if expr.contains("loginRedirect") {
+                                editor_probes += 1;
+                            }
                             let reply =
                                 match &mode {
                                     MockMode::ApprovalCard if approval_detected => {
@@ -517,8 +559,9 @@ async fn spawn_mock_chrome(
                                 let (ui_mode, web_model) = match &mode {
                                     MockMode::SwitchChatToTask => (
                                         json!(if switched_to_task { "task" } else { "chat" }),
-                                        json!("Hydrogen"),
+                                        json!("氦"),
                                     ),
+                                    MockMode::LocalizedModelMenu => (json!("task"), json!("氦")),
                                     MockMode::NormalTaskHydrogen => {
                                         (json!("task"), json!("Hydrogen"))
                                     }
@@ -540,6 +583,9 @@ async fn spawn_mock_chrome(
                                         (json!("task"), json!(cur))
                                     }
                                     MockMode::WrongModeChatNeon => (json!("chat"), json!("Neon")),
+                                    MockMode::PreviousGenerating
+                                    | MockMode::ContinueModeUnknown => (Value::Null, json!("Neon")),
+                                    MockMode::ContinueTaskPlan => (Value::Null, json!("氦")),
                                     MockMode::TaskWithoutModelPicker => {
                                         (json!("task"), Value::Null)
                                     }
@@ -548,6 +594,9 @@ async fn spawn_mock_chrome(
                                 };
                                 let page_url = if login_redirect {
                                     "https://accounts.google.com/ServiceLogin"
+                                } else if *navigated_to_app.lock().unwrap() && !send_clicked {
+                                    // Tab-reuse navigated the previous tab back to /app.
+                                    "https://gemini.google.com/app"
                                 } else if matches!(mode, MockMode::SwitchedConversation)
                                     || (matches!(mode, MockMode::DriftAfterSend)
                                         && post_send_probes > 1)
@@ -581,7 +630,7 @@ async fn spawn_mock_chrome(
                                     "logged_in": !login_redirect,
                                     "login_redirect": login_redirect,
                                     "captcha_or_rate_limit": false,
-                                    "input_ready": !login_redirect,
+                                    "input_ready": !login_redirect && (!matches!(mode, MockMode::EditorHydrating) || editor_probes > 1),
                                     "input_empty": !matches!(mode, MockMode::ExistingDraft) && (!prompt_sent || send_clicked),
                                     "user_message_count": if !matches!(mode, MockMode::LostSendConfirmation) && (!matches!(mode, MockMode::DelayedSendConfirmation) || post_send_probes >= 8) { send_count } else { 0 },
                                     "send_enabled": !matches!(mode, MockMode::PreviousGenerating),
@@ -598,6 +647,10 @@ async fn spawn_mock_chrome(
                                     assert!(expr.contains("document.documentElement.lang"));
                                     probe["page_lang"] = json!(lang);
                                 }
+                                if matches!(mode, MockMode::ContinueTaskPlan) {
+                                    assert!(expr.contains("hasVisibleTaskPlan(document, isVis)"));
+                                    probe["task_plan_visible"] = json!(true);
+                                }
                                 if matches!(mode, MockMode::RateLimited) {
                                     probe["rate_limited"] = json!(true);
                                     probe["retry_after_sec"] = json!(120);
@@ -611,8 +664,13 @@ async fn spawn_mock_chrome(
                             {
                                 match &mode {
                                     MockMode::FallbackModelPro => json!(["Neon", "Pro", "Flash"]),
+                                    MockMode::LocalizedModelMenu => json!([
+                                        {"label": "程式碼和複雜工作 Carbon", "disabled": true, "requires_upgrade": true},
+                                        {"label": "更深入的分析 Neon", "disabled": false},
+                                        {"label": "日常幫助 氦", "disabled": false}
+                                    ]),
                                     MockMode::FallbackModelCarbonDisabledNeon => json!([
-                                        {"label": "Code & complex work 4 Carbon", "disabled": true},
+                                        {"label": "Code & complex work 4 Carbon", "disabled": true, "requires_upgrade": true},
                                         {"label": "Neon", "disabled": false},
                                         {"label": "Hydrogen", "disabled": false}
                                     ]),
@@ -1147,6 +1205,35 @@ async fn delegate_preflight_failures_return_exit_code_one() {
 }
 
 #[tokio::test]
+async fn task_models_reports_the_selected_model_and_menu_without_dispatching() {
+    let gateway = GatewayGuard::spawn(true).await;
+    let (port, inserted) = spawn_mock_chrome(
+        gateway.port,
+        gateway.key.clone(),
+        MockMode::LocalizedModelMenu,
+    )
+    .await;
+    let result = run_cli(vec![
+        "task".into(),
+        "models".into(),
+        "--cdp-port".into(),
+        port.to_string(),
+        "--tab-url".into(),
+        "https://gemini.google.com/app/session123".into(),
+    ])
+    .await;
+    let listing = cli_json(&result, 0);
+    assert_eq!(listing["current_model"], "氦");
+    assert_eq!(listing["menu_status"], "listed");
+    assert_eq!(listing["models"][0]["requires_upgrade"], true);
+    assert_eq!(listing["models"][0]["disabled"], true);
+    assert_eq!(listing["models"][1]["label"], "更深入的分析 Neon");
+    assert_eq!(listing["models"][2]["label"], "日常幫助 氦");
+    assert!(inserted.lock().unwrap().is_empty());
+    assert!(gateway.active_task_id().await.is_none());
+}
+
+#[tokio::test]
 async fn delegate_new_chat_continue_markdown_and_selectors_work() {
     let gw = GatewayGuard::spawn(true).await;
     let (cdp_port, inserted) =
@@ -1240,6 +1327,15 @@ async fn delegate_new_chat_continue_markdown_and_selectors_work() {
         String::from_utf8_lossy(&out2.stderr)
     );
     assert!(String::from_utf8_lossy(&out2.stdout).contains("## GemLatch Delegate Report"));
+    let status = String::from_utf8_lossy(&out2.stderr);
+    assert!(
+        status.contains("Previous task status: Completed"),
+        "{status}"
+    );
+    assert!(
+        status.contains("Continuation sent in the original conversation"),
+        "{status}"
+    );
     assert!(!inserted.lock().unwrap().iter().any(|s| s == "@"));
 }
 
@@ -1349,8 +1445,19 @@ async fn login_approval_and_timeout_exit_cleanly_without_leaking_active_task() {
     ])
     .await;
     assert_eq!(out3.status.code(), Some(5));
+    let status = String::from_utf8_lossy(&out3.stderr);
+    assert!(
+        status.contains("Task status: TimedOut. Continuation is blocked"),
+        "{status}"
+    );
     let report: Value = serde_json::from_slice(&out3.stdout).unwrap();
-    assert_recovered_report(&report, &report_path, TIMEOUT_PARTIAL);
+    let full = assert_recovered_report(&report, &report_path, TIMEOUT_PARTIAL);
+    assert!(
+        full["action_required"]
+            .as_str()
+            .is_some_and(|action| action.contains("still shows a stop control")),
+        "{full}"
+    );
     assert!(
         gw.active_task_id().await.is_none(),
         "timeout must finalize task"
@@ -1434,6 +1541,8 @@ async fn delegate_never_types_in_a_switched_conversation_or_over_an_existing_dra
             requests.lock().unwrap().is_empty(),
             "the protected tab must receive no input"
         );
+        let error: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(error["send_phase"], "not_sent");
     }
 }
 
@@ -1455,8 +1564,11 @@ async fn delegate_does_not_dispatch_while_a_previous_reply_generates() {
                 &port.to_string(),
                 "--tab-url",
                 "https://gemini.google.com/app/session123",
+                "--ui-mode",
+                "task",
             ])
             .env("GEMLATCH_READY_TIMEOUT_SEC", "1")
+            .env("GEMLATCH_BROWSER_DRIVER", "cdp")
             .output()
             .unwrap()
     })
@@ -1472,6 +1584,124 @@ async fn delegate_does_not_dispatch_while_a_previous_reply_generates() {
         requests.lock().unwrap().is_empty(),
         "no input or send must be issued during old generation"
     );
+    let error: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(error["send_phase"], "not_sent");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("generating=true"));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("/app/session123"));
+}
+
+#[tokio::test]
+async fn delegate_continue_requires_task_mode_evidence_even_with_neon() {
+    let gateway = GatewayGuard::spawn(true).await;
+    let (port, requests) = spawn_mock_chrome(
+        gateway.port,
+        gateway.key.clone(),
+        MockMode::ContinueModeUnknown,
+    )
+    .await;
+    let out = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "Continue exact chat".into(),
+        "--port".into(),
+        gateway.port.to_string(),
+        "--cdp-port".into(),
+        port.to_string(),
+        "--tab-url".into(),
+        "https://gemini.google.com/app/session123".into(),
+        "--task-reasoning".into(),
+        "deep".into(),
+    ])
+    .await;
+    assert_eq!(
+        out.status.code(),
+        Some(13),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let error: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(error["send_phase"], "not_sent");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no matching saved mode"));
+    assert!(requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn delegate_continues_existing_task_from_its_plan_control_without_a_mode_switch() {
+    let gateway = GatewayGuard::spawn(true).await;
+    let (port, requests) = spawn_mock_chrome(
+        gateway.port,
+        gateway.key.clone(),
+        MockMode::ContinueTaskPlan,
+    )
+    .await;
+    let result = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "Continue the existing task".into(),
+        "--port".into(),
+        gateway.port.to_string(),
+        "--cdp-port".into(),
+        port.to_string(),
+        "--tab-url".into(),
+        "https://gemini.google.com/app/session123".into(),
+        "--task-reasoning".into(),
+        "everyday".into(),
+        "--timeout-sec".into(),
+        "10".into(),
+    ])
+    .await;
+    let report = cli_json(&result, 0);
+    assert_eq!(report["ui_mode"], "task");
+    assert_eq!(report["web_model"], "氦");
+    assert_eq!(
+        report["chat_url"],
+        "https://gemini.google.com/app/session123"
+    );
+    assert_eq!(requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn delegate_reobserves_the_same_chat_and_checks_generation_at_the_click() {
+    let gateway = GatewayGuard::spawn(true).await;
+    for (mode, exit_code) in [
+        (MockMode::EditorHydrating, 0),
+        (MockMode::GeneratingAtClick, 12),
+    ] {
+        let (port, requests) = spawn_mock_chrome(gateway.port, gateway.key.clone(), mode).await;
+        let out = run_cli(vec![
+            "delegate".into(),
+            "--prompt".into(),
+            "Continue exact chat".into(),
+            "--port".into(),
+            gateway.port.to_string(),
+            "--cdp-port".into(),
+            port.to_string(),
+            "--tab-url".into(),
+            "https://gemini.google.com/app/session123".into(),
+        ])
+        .await;
+        assert_eq!(
+            out.status.code(),
+            Some(exit_code),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if exit_code == 0 {
+            assert_eq!(
+                report["chat_url"],
+                "https://gemini.google.com/app/session123"
+            );
+        } else {
+            assert_eq!(report["send_phase"], "not_sent");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("may still be generating"));
+            assert_eq!(
+                requests.lock().unwrap().len(),
+                1,
+                "only the prepared text was inserted"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -2219,8 +2449,8 @@ async fn delegate_enforces_task_mode_and_hydrogen_model_fail_closed() {
         "gemlatch".into(),
         "--ui-mode".into(),
         "task".into(),
-        "--web-model".into(),
-        "Hydrogen".into(),
+        "--task-reasoning".into(),
+        "everyday".into(),
         "--timeout-sec".into(),
         "15".into(),
     ])
@@ -2233,6 +2463,7 @@ async fn delegate_enforces_task_mode_and_hydrogen_model_fail_closed() {
     );
     let sent: Value = serde_json::from_slice(&switched.stdout).expect("valid switched report");
     assert_eq!(sent["ui_mode"], "task");
+    assert_eq!(sent["web_model"], "氦");
     let actions = switched_input.lock().unwrap();
     let click = actions
         .iter()
@@ -2869,7 +3100,10 @@ async fn doctor_subcommand_reports_all_states_and_formats() {
 #[tokio::test]
 async fn doctor_reports_gemini_language_without_failing_on_non_english_ui() {
     let gw = GatewayGuard::spawn(true).await;
-    for (lang, expected) in [("en-US", "pass"), ("zh-CN", "warn")] {
+    // English and Chinese are fully supported (localized DOM selectors), so
+    // doctor reports pass for both. A third language is unsupported and only
+    // warns (never fails), which is what this test verifies.
+    for (lang, expected) in [("en-US", "pass"), ("zh-CN", "pass"), ("ja-JP", "warn")] {
         let (cdp_port, _) =
             spawn_mock_chrome(gw.port, gw.key.clone(), MockMode::DoctorLanguage(lang)).await;
         let args = vec![

@@ -146,3 +146,26 @@ assert.equal(replyNodes.length, 2);
 assert.equal(replyHelpers.readReplyText(replyNodes.at(-1)), complete);
 assert.equal(replyHelpers.collectReplyNodes({ querySelectorAll: () => [true, null, 'not a node'] }, ['message-content']).length, 0);
 console.log(`${fixtures.length} approval-card fixtures and full-reply fingerprint passed`);
+
+const generationSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'gemini_generation.js'), 'utf8');
+const hasResponseStopControl = vm.runInNewContext(generationSource + '\nhasResponseStopControl');
+const stopSelectors = [
+    'button[aria-label*="Stop"]',
+    'button[aria-label*="停止"]',
+    'button[data-test-id="stop-button"]',
+    'button.stop-button',
+];
+const generationFixtures = [
+    [true, node('button', { 'aria-label': 'Stop response' })],
+    [true, node('button', { 'aria-label': 'Stop response', disabled: '' })],
+    [true, node('button', { 'aria-label': '停止生成', 'aria-disabled': 'true' })],
+    [true, node('button', { 'data-test-id': 'stop-button' })],
+    [false, node('button', { 'aria-label': 'Stop response', class: 'invisible' })],
+    [false, node('div', { hidden: '' }, '', node('button', { 'aria-label': 'Stop response' }))],
+    [false, node('nav', {}, '', node('button', { 'aria-label': 'Stop notifications' }))],
+    [false, node('user-query', {}, '', node('button', { 'aria-label': 'Stop audio', disabled: '' }))],
+];
+for (const [expected, control] of generationFixtures) {
+    assert.equal(hasResponseStopControl(wrap(control), stopSelectors, visible), expected);
+}
+console.log(`${generationFixtures.length} response-generation fixtures passed`);

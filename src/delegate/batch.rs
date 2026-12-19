@@ -1979,6 +1979,7 @@ fn build_item_delegate_options(
             .or(plan.defaults.fail_on_review_blocker)
             .unwrap_or(false),
         persist_session: true,
+        cleanup_after_sec: 0,
         batch_id: Some(plan.batch_id.clone()),
         batch_index: Some(task.index),
         allowed_write_globs,

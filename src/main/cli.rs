@@ -131,6 +131,61 @@ pub(super) enum Commands {
     Doctor(DoctorArgs),
     /// Install a GemLatch delegation rule for Antigravity, Claude Code, Cursor, or Codex.
     InstallRule(InstallRuleArgs),
+    /// Safely manage Gemini Web chat conversations.
+    Chat {
+        #[command(subcommand)]
+        action: ChatAction,
+    },
+    #[command(hide = true)]
+    CleanupChat(CleanupChatArgs),
+}
+
+#[derive(Args)]
+pub(super) struct CleanupChatArgs {
+    #[arg(long)]
+    pub(super) chat_id: String,
+    #[arg(long, default_value_t = 0)]
+    pub(super) delay_sec: u64,
+    #[arg(long, default_value_t = 9222)]
+    pub(super) cdp_port: u16,
+    #[arg(long, default_value_t = 3006)]
+    pub(super) port: u16,
+    #[arg(long)]
+    pub(super) reset_tab_id: Option<String>,
+    #[arg(long)]
+    pub(super) session_file: Option<PathBuf>,
+    #[arg(long)]
+    pub(super) session_mtime_secs: Option<u64>,
+    #[arg(long)]
+    pub(super) log_file: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+pub(super) enum ChatAction {
+    /// Delete one Gemini conversation by exact chat id or URL (never by title).
+    Delete(ChatDeleteArgs),
+}
+
+#[derive(Args)]
+pub(super) struct ChatDeleteArgs {
+    /// Exact Gemini conversation id from https://gemini.google.com/app/<id>.
+    #[arg(long, conflicts_with = "url")]
+    pub(super) chat_id: Option<String>,
+    /// Gemini conversation URL (https://gemini.google.com/app/<id>).
+    #[arg(long, conflicts_with = "chat_id")]
+    pub(super) url: Option<String>,
+    /// Local Chrome DevTools Protocol (CDP) port.
+    #[arg(long, default_value_t = 9222)]
+    pub(super) cdp_port: u16,
+    /// Local gemlatch gateway port (used for the active-task guard).
+    #[arg(long, default_value_t = 3006)]
+    pub(super) port: u16,
+    /// Skip the active-task guard (busy/generating/draft checks still apply).
+    #[arg(long)]
+    pub(super) force: bool,
+    /// After deletion, if this CDP tab id was showing the chat, navigate it back to a blank new chat.
+    #[arg(long)]
+    pub(super) reset_tab_id: Option<String>,
 }
 
 #[derive(Args)]
@@ -297,10 +352,10 @@ pub(super) struct DelegateArgs {
     /// Required Gemini Web UI mode (e.g. "task" or "chat"; or GEMLATCH_UI_MODE env). Fails closed if unmet.
     #[arg(long)]
     pub(super) ui_mode: Option<String>,
-    /// Required Gemini Web model name(s), comma-separated or repeatable (e.g. "Hydrogen,Pro"; or GEMLATCH_WEB_MODEL env). Fails closed if none match.
+    /// Required Gemini Web model name(s), comma-separated or repeatable (e.g. "Helium,Pro"; or GEMLATCH_WEB_MODEL env). Fails closed if none match.
     #[arg(long = "web-model")]
     pub(super) web_models: Vec<String>,
-    /// Reasoning level for Gemini Web Task mode (auto, everyday=Hydrogen, deep=Neon).
+    /// Reasoning level for Gemini Web Task mode (auto, everyday=Helium, deep=Neon).
     #[arg(long = "task-reasoning", value_enum, conflicts_with = "web_models")]
     pub(super) task_reasoning: Option<TaskReasoning>,
     /// Start a fresh Gemini Web chat (default).
@@ -318,6 +373,10 @@ pub(super) struct DelegateArgs {
     /// Overall delegation timeout in seconds.
     #[arg(long, default_value_t = 600)]
     pub(super) timeout_sec: u64,
+    /// After a completed task, safely delete this chat after the given delay (seconds).
+    /// Only the exact conversation id recorded by this run is eligible; 0 disables.
+    #[arg(long, default_value_t = 0)]
+    pub(super) cleanup_after_sec: u64,
     /// Retained for compatibility. An Allow/Deny card always triggers an immediate exit.
     #[arg(long, default_value_t = 180)]
     pub(super) approval_timeout_sec: u64,
@@ -391,7 +450,7 @@ pub(super) struct DelegateBatchArgs {
     /// Default candidate Gemini Web model(s), comma-separated or repeatable (or GEMLATCH_WEB_MODEL env).
     #[arg(long = "web-model")]
     pub(super) web_models: Vec<String>,
-    /// Default reasoning level for Gemini Web Task mode (auto, everyday=Hydrogen, deep=Neon).
+    /// Default reasoning level for Gemini Web Task mode (auto, everyday=Helium, deep=Neon).
     #[arg(long = "task-reasoning", value_enum, conflicts_with = "web_models")]
     pub(super) task_reasoning: Option<TaskReasoning>,
     /// Stop queue on general task failure (blocking errors always abort).
@@ -417,6 +476,15 @@ pub(super) enum TaskAction {
     ProbeCdp {
         #[arg(long, default_value_t = 9222)]
         cdp_port: u16,
+        #[arg(long)]
+        selectors: Option<PathBuf>,
+    },
+    /// List the selected model and the model menu options on an open Gemini tab.
+    Models {
+        #[arg(long, default_value_t = 9222)]
+        cdp_port: u16,
+        #[arg(long)]
+        tab_url: Option<String>,
         #[arg(long)]
         selectors: Option<PathBuf>,
     },

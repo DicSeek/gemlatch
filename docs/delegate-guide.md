@@ -121,7 +121,7 @@ gemlatch task batch-status --summary --port 3006
 gemlatch task batch-status [<batch-id>] --port 3006
 gemlatch task batch-cancel <batch-id> [--abort-inflight] --port 3006
 
-# 9. Task 模式会自动按任务复杂度选择 Hydrogen 或 Neon；也可手动指定档位
+# 9. Task 模式会自动按任务复杂度选择 Helium 或 Neon；也可手动指定档位
 gemlatch delegate --task-file .gemlatch/task.md --ui-mode task --new-chat --format json
 gemlatch delegate --task-file .gemlatch/task.md --task-reasoning deep --new-chat --format json
 ```
@@ -169,17 +169,24 @@ Summary: all active checks passed (port=3006, cdp_port=9222, skip_cdp=false).
   - `--web-model`：支持逗号分隔或重复传参的候选模型列表（如 `"Pro,Thinking"`），按优先级依次匹配；按非字母数字分词，选择菜单项时优先精确匹配，再回退子集包含匹配。
 - **执行链路**：`ensure_ui_mode`（`--continue` 续接时若 DOM 切换栏不可见，可回退校验 `delegate-session.json` 中已保存的 `ui_mode`） → `ensure_web_model` → 发送前 `probe_page` 二次复核。
 - **手动会话接管（`--tab-url <URL>`）**：当 Gemini Web 更新 `@` 提及菜单导致自动新开对话失败时，可在浏览器中手动打开目标会话并激活 `@<AppName>`，再传入 `--continue --tab-url "https://gemini.google.com/app/<id>"` 直接接管该标签页：
-  - 仅接受严格的 `gemini.google.com` 源（origin）URL，且仅附着到当前 CDP 中**已经打开**的标签页；
+  - 仅接受严格的 `gemini.google.com` 源（origin）URL，且仅附着到当前浏览器驱动中**已经打开并匹配**的标签页（CDP 标签页或 ego TaskSpace 暴露的页面）；
   - 接管成功后会将目标 URL 持久化到 `delegate-session.json`，后续 `--continue` 可直接续接；
   - 若显式传入 `--ui-mode` 或 `--web-model`，仍保持 fail-closed 门禁校验（不满足则返回退出码 `13`）。
+  - 派发前会在原标签上重新探测。看到可能仍在生成的停止控件时，即使编辑区已经可见且为空，也会等待。若收到 `send_phase: "not_sent"`，先在原标签确认回复已结束、授权已处理、编辑区为空且模式符合要求，再重试。续接期间 GemLatch 不会自动点击停止或刷新标签。若发送状态未知，先检查原会话是否已经收到消息。
+
+续接时，GemLatch 会显示同一会话上一次可查到的任务结果。旧会话没有保存任务关联时，状态会显示为未知。任务超时的报告会提示原会话看起来可重试、仍有阻塞，或暂时无法核实。重试前仍会核对原会话及所要求的模式。
+
+运行 `gemlatch task models` 可以查看已打开 Gemini 标签页的当前模型和菜单选项。存在多个 Gemini 标签页时，用 `--tab-url` 指定会话。输出 JSON 的 `current_model` 是当前选中的模型，`models` 里的 `disabled` 和 `requires_upgrade` 分别表示页面禁用和升级入口。页面忙碌或模型菜单不可读时，`menu_status` 会说明情况。查询不切换模型或派发任务。
+
+续接已有 Task 会话时，即使页面已隐藏 Chat / Task 切换按钮，GemLatch 也能从会话右上角可见的任务计划控件确认 Task 模式。控件缺失且没有其他模式证据时，要求 Task 模式的派发会停在发送前。
 
 ### 2.2 Task 模式推理强度
 
-- Task 模式下未指定 `--web-model` 且未配置 `GEMLATCH_WEB_MODEL` 时，GemLatch 会根据任务文本自动选择档位；`--task-reasoning auto` 可显式启用自动判断。复杂实现、架构/性能/安全审查、根因分析和多步骤任务倾向选 `Deeper analysis / Neon`；简短问答和简单任务默认选 `Everyday help / Hydrogen`。判断在本地完成，不会额外调用模型。
-- `--task-reasoning everyday` 手动选择 `Everyday help / Hydrogen`；`--task-reasoning deep` 手动选择 `Deeper analysis / Neon`。
+- Task 模式下未指定 `--web-model` 且未配置 `GEMLATCH_WEB_MODEL` 时，GemLatch 会根据任务文本自动选择档位；`--task-reasoning auto` 可显式启用自动判断。复杂实现、架构/性能/安全审查、根因分析和多步骤任务倾向选 `Deeper analysis / Neon`；简短问答和简单任务默认选 `Everyday help / Helium`。判断在本地完成，不会额外调用模型。
+- `--task-reasoning everyday` 手动选择 `Everyday help / Helium`；`--task-reasoning deep` 手动选择 `Deeper analysis / Neon`。
 - 设置该参数会自动要求并验证 Task 模式，派发前也会重新读取页面确认模型；菜单或页面状态不匹配时拒绝发送。该参数与 `--web-model` 互斥。
 - 批处理可在 manifest 的 `defaults.task_reasoning` 或单个任务的 `task_reasoning` 中填写 `auto` / `everyday` / `deep`。自动判断是基于任务文本的本地启发式规则，任务复杂度判断可能不完全符合预期，可用 `everyday` / `deep` 手动覆盖。
-- 档位映射依赖 Gemini Web 当前菜单命名：`Everyday help` 对应 `Hydrogen`，`Deeper analysis` 对应 `Neon`；界面变更后需更新映射。
+- 档位映射依赖 Gemini Web 当前菜单命名：`Everyday help` 对应 `Helium`，`Deeper analysis` 对应 `Neon`；界面变更后需更新映射。
 
 若 Gemini 更新后无法发现模式控件，委派会继续 fail-closed 并返回退出码 `13`。可用 `gemlatch task probe-cdp --cdp-port 9222` 检查 `ui_mode`，或通过 `selectors.toml` 的 `mode_button` 配置经页面验证的选择器：
 
@@ -257,7 +264,7 @@ gemlatch delegate --task-file .gemlatch/task.md --mention gemlatch --ui-mode tas
   - 用 --resume 恢复时可以降低并发数。降到 1 仍沿用原工作树隔离策略和固定的 base_head。每个批次同时只允许一个调度进程，已取消的批次不能续跑。
   - 若登录或审批在发送前中断，人工处理后可恢复网关确认已结束且未发送的任务。保留了工作树的任务需单独处理。新版会校验保存清单的哈希，旧版检查点在续跑时自动升级。
   - **`send_state_unknown` 防重放保护**：若某任务在发送阶段中断导致发送状态不确定，网关会将其标记为 `send_state_unknown` 并禁止自动重放，避免重复提交副作用。
-- **平台并发风险声明**：`--max-parallel`（默认 `1`，总上限 `8`）与 `--concurrent` 仅为 GemLatch 本地的工程并发上限（建议只读 Hydrogen 用 `4–6`、隔离写任务用 `2–4`、Neon 用 `2–3`）；**Google 并不保证或允许任何特定的多标签页并发数**，平台限流与风控阈值会动态变化。任何限流（`15`）、CAPTCHA、登录提示或 Allow/Deny 确认卡片（`4`）都会立即暂停新批次派发，交由人工处理。
+- **平台并发风险声明**：`--max-parallel`（默认 `1`，总上限 `8`）与 `--concurrent` 仅为 GemLatch 本地的工程并发上限（建议只读 Helium 用 `4–6`、隔离写任务用 `2–4`、Neon 用 `2–3`）；**Google 并不保证或允许任何特定的多标签页并发数**，平台限流与风控阈值会动态变化。任何限流（`15`）、CAPTCHA、登录提示或 Allow/Deny 确认卡片（`4`）都会立即暂停新批次派发，交由人工处理。
 
 ### 2.7 Web Lead 模式与双主控共存（`v0.8.0`，默认关闭）
 
@@ -372,7 +379,7 @@ attachment_preview = ['uploader-file-preview', '[data-test-id*="file-preview"]',
 
 ### 模型无法验证（#43）
 
-v0.7.2 优先使用模型选择器的可访问标签，并保留嵌套文本的词边界，因此 Neon High 不再误读成 NeonHigh。若新版界面只提供 Chat / Task 按钮和 Describe a task 输入框，却没有当前模型标签或可选模型，Task 被选中不能证明请求的 Neon / Hydrogen 已启用。此时发送前以退出码 13 停止，并明确提示无法验证；请切换到提供模型选择器的界面，或通过 --selectors 配置实际可见的模型控件。不能仅靠修改文本匹配或忽略门禁确认实际模型。
+v0.7.2 优先使用模型选择器的可访问标签，并保留嵌套文本的词边界，因此 Neon High 不再误读成 NeonHigh。若新版界面只提供 Chat / Task 按钮和 Describe a task 输入框，却没有当前模型标签或可选模型，Task 被选中不能证明请求的 Neon / Helium 已启用。此时发送前以退出码 13 停止，并明确提示无法验证；请切换到提供模型选择器的界面，或通过 --selectors 配置实际可见的模型控件。不能仅靠修改文本匹配或忽略门禁确认实际模型。
 
 ### Google 拦截 SSH 或敏感信息工具调用（#31）
 

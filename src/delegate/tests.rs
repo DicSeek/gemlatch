@@ -159,6 +159,7 @@ async fn select_or_open_leased_tab_attaches_to_matching_tab_url_or_errors_cleanl
         port,
         &targets,
         None,
+        None,
         true,
         Some("https://gemini.google.com/app/abc123"),
         &selectors,
@@ -178,6 +179,7 @@ async fn select_or_open_leased_tab_attaches_to_matching_tab_url_or_errors_cleanl
         port,
         &targets,
         None,
+        None,
         true,
         Some("https://gemini.google.com/app/missing999"),
         &selectors,
@@ -190,7 +192,14 @@ async fn select_or_open_leased_tab_attaches_to_matching_tab_url_or_errors_cleanl
     else {
         panic!("expected missing --tab-url error");
     };
-    assert!(err.contains("missing999"), "{err}");
+    assert!(
+        err.contains("no open Gemini tab matched --tab-url"),
+        "{err}"
+    );
+    assert!(
+        !err.contains("missing999"),
+        "leaked the requested URL: {err}"
+    );
     assert!(
         !err.contains("secret_other_tab"),
         "leaked unrelated tab URL: {err}"

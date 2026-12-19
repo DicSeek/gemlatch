@@ -79,7 +79,8 @@ Windows 一键 PowerShell 脚本（`start.ps1` / `stop.ps1` / `rotate-key.ps1`�
 
 此模式额外提供 `get_pending_task`、`report_task_done` 和本机回环 Chrome CDP，让 Claude Code、Cursor 或 Antigravity 单命令派单。`gemlatch delegate --attach <FILE>` 可将本机图片、PDF 或文档直接发送到 Gemini 网页端。工具调用走官方 MCP，主代理等待期消耗 `0` Token，完工默认收到最多 3 KiB 的 JSON 报告。凭证由已登录的浏览器处理。检测到登录拦截、CAPTCHA 或 Allow/Deny 确认卡片时立即返回 `needs_human`（退出码 `4`）。`--approval-timeout-sec` 仅作兼容保留。运行 `gemlatch doctor` 可检查网关、委派模式、Chrome CDP 与 Gemini 网页端就绪情况。详见 [docs/delegate-guide.md](docs/delegate-guide.md)。
 
-- **Task 模式推理强度选择（`--task-reasoning auto|everyday|deep`）**：自动或按任务显式选择 `Everyday help`（`Hydrogen`）与 `Deeper analysis`（`Neon`），发送前强制验证 Task 模式与目标模型（不符即以退出码 `13` 拒发）。
+- **Task 模式推理强度选择（`--task-reasoning auto|everyday|deep`）**：自动或按任务显式选择 `Everyday help`（`Helium`）与 `Deeper analysis`（`Neon`），发送前强制验证 Task 模式与目标模型（不符即以退出码 `13` 拒发）。
+- **查看模型菜单**：`gemlatch task models [--tab-url <URL>]` 列出当前模型和菜单选项，并标记禁用或需升级的选项。查询不会切换模型或发送消息。
 - **验收重试**按任务和 `acceptance_attempt`（默认 `1`）去重。修复后，将回执中的 `next_acceptance_attempt` 作为新一轮 `acceptance_attempt` 提交。只读模板 `recon` 和 `review` 使用文字验收条件。
 - **工作树隔离**通过 `--isolate` 从 `HEAD` 或 `--base-ref` 在仓库外创建干净的 `git worktree`。用 `--export-patch-only` 导出补丁，或用 `--share-cargo-target` 复用原有的 Cargo 构建目录。任务提交改动后，报告包含 `isolation_branch`、`commit_sha` 和 `git cherry-pick` 命令。失败任务的补丁保存在 `.runtime/<port>/reports/`。
 - **后台执行**通过 `--detach` 启用，返回任务 ID 和后台 worker PID。`gemlatch wait <task_id>` 通过回环接口读取报告，主代理等待期消耗 `0` Token。崩溃后，网关会回收孤立租约。
@@ -114,7 +115,7 @@ gemlatch task batch-cancel <batch-id> --abort-inflight
 
 > [!IMPORTANT]
 > - **升级启用蜂群模式前请刷新一次 Custom App**：由于所有 MCP 工具 schema 新增了可选 `task_id` 参数，老用户在使用 `--concurrent` 或 `--max-parallel > 1` 前，请先在 Gemini Web **Developer Mode 中刷新并重新保存一次 Custom App**。
-> - **平台并发与限流风险提示**：`1..=8`（默认 `1`）仅是 GemLatch 的本地工程并发上限（建议只读 Hydrogen 用 `4–6` 路、隔离写任务用 `2–4` 路、Neon 深度任务用 `2–3` 路）；Google 并不保证或允许任何特定的多标签页并发数，平台配额与风控限制会动态变化。一旦遇到限流（`15`）、人机校验（CAPTCHA）、登录提示或 Allow/Deny 确认卡片（`4`），调度会立即暂停新派发并交由人工处理。
+> - **平台并发与限流风险提示**：`1..=8`（默认 `1`）仅是 GemLatch 的本地工程并发上限（建议只读 Helium 用 `4–6` 路、隔离写任务用 `2–4` 路、Neon 深度任务用 `2–3` 路）；Google 并不保证或允许任何特定的多标签页并发数，平台配额与风控限制会动态变化。一旦遇到限流（`15`）、人机校验（CAPTCHA）、登录提示或 Allow/Deny 确认卡片（`4`），调度会立即暂停新派发并交由人工处理。
 
 ### Web Lead 模式（`v0.8.0` — 双主控共存，默认关闭）
 

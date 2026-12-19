@@ -183,7 +183,7 @@ pub enum TaskReasoning {
 impl TaskReasoning {
     pub fn web_model(self) -> &'static str {
         match self {
-            Self::Auto | Self::Everyday => "Hydrogen",
+            Self::Auto | Self::Everyday => "Helium",
             Self::Deep => "Neon",
         }
     }
@@ -310,6 +310,8 @@ pub struct DelegateOptions {
     pub review_timeout_sec: u64,
     pub fail_on_review_blocker: bool,
     pub persist_session: bool,
+    #[serde(default)]
+    pub cleanup_after_sec: u64,
     pub batch_id: Option<String>,
     pub batch_index: Option<usize>,
     pub allowed_write_globs: Vec<String>,
@@ -450,6 +452,92 @@ pub async fn run_probe_cdp(cdp_port: u16, selectors_path: Option<&Path>) -> i32 
         Err(err) => {
             eprintln!("gemlatch task probe-cdp: {err}");
             1
+        }
+    }
+}
+
+pub async fn run_task_models(
+    cdp_port: u16,
+    tab_url: Option<&str>,
+    selectors_path: Option<&Path>,
+) -> i32 {
+    let result = async {
+        let tab_url = tab_url.map(str::trim);
+        if tab_url.is_some_and(|url| !session::is_gemini_host_url(url)) {
+            return Err("--tab-url must identify a Gemini conversation".to_owned());
+        }
+        let selectors =
+            DomSelectors::load_optional(selectors_path).map_err(|err| err.to_string())?;
+        let _guard = cdp_lease::CdpUiDispatchGuard::acquire(cdp_port, Duration::from_secs(3))
+            .await
+            .map_err(|_| {
+                "GemLatch is busy using the browser. Try again when it is idle.".to_owned()
+            })?;
+        let targets = list_targets(cdp_port, Duration::from_secs(3))
+            .await
+            .map_err(|err| err.to_string())?;
+        let mut matches = targets.iter().filter(|target| {
+            target.target_type == "page"
+                && target.web_socket_debugger_url.is_some()
+                && session::is_gemini_host_url(&target.url)
+                && tab_url.is_none_or(|url| gemini_tab_urls_match(&target.url, url))
+        });
+        let tab = matches.next().ok_or("No matching open Gemini tab.")?;
+        if matches.next().is_some() {
+            return Err("Multiple Gemini tabs match. Use a specific --tab-url.".into());
+        }
+        let cdp = CdpClient::connect(
+            tab.web_socket_debugger_url
+                .as_deref()
+                .expect("connected page target"),
+            Duration::from_secs(4),
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+        let before = probe_page(&cdp, &selectors)
+            .await
+            .map_err(|err| err.to_string())?;
+        if !gemini_tab_urls_match(&before.url, &tab.url) {
+            return Err("The Gemini conversation changed during inspection.".into());
+        }
+        let (options, status) = if before.login_redirect
+            || before.captcha_required
+            || before.approval_card_visible
+            || before.generating
+            || !before.input_ready
+        {
+            (Vec::new(), "page_blocked")
+        } else {
+            let options =
+                crate::gemini_dom::inspect_bound_model_options(&cdp, &selectors, &before.url)
+                    .await
+                    .map_err(|err| err.to_string())?;
+            let after = probe_page(&cdp, &selectors)
+                .await
+                .map_err(|err| err.to_string())?;
+            if after.url != before.url || after.web_model != before.web_model {
+                return Err(
+                    "The Gemini conversation or selected model changed during inspection.".into(),
+                );
+            }
+            let status = if options.is_empty() {
+                "menu_unavailable"
+            } else {
+                "listed"
+            };
+            (options, status)
+        };
+        Ok(json!({ "current_model": before.web_model, "menu_status": status, "models": options }))
+    }
+    .await;
+    match result {
+        Ok(result) => {
+            println!("{result:#}");
+            EXIT_COMPLETED
+        }
+        Err(err) => {
+            eprintln!("gemlatch task models: {err}");
+            EXIT_CDP_UNAVAILABLE
         }
     }
 }
@@ -673,6 +761,9 @@ pub fn emit_error_json(err: &DelegateError) -> String {
 
 pub async fn run_delegate(opts: DelegateOptions) -> i32 {
     let format = opts.format;
+    let cleanup_after_sec = opts.cleanup_after_sec;
+    let cleanup_port = opts.port;
+    let cleanup_cdp_port = opts.cdp_port;
     let minimum = if opts.detach { 112 } else { 40 };
     if opts.max_stdout_bytes < minimum {
         eprintln!("--max-stdout-bytes must be at least {minimum} including the newline");
@@ -686,6 +777,28 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
     };
     match result {
         Ok(Some(report)) => {
+            if cleanup_after_sec > 0
+                && report.status == crate::task_bus::TaskStatus::Completed
+                && let Some(chat_url) = report.chat_url.as_deref()
+                && let Some(chat_id) = crate::chat_cleanup::parse_chat_id_from_url(chat_url)
+            {
+                let (session_file, log_file) =
+                    crate::chat_cleanup::workspace_cleanup_paths(report.report_path.as_deref());
+                let session_mtime_secs = session_file
+                    .as_deref()
+                    .and_then(crate::chat_cleanup::file_mtime_secs);
+                let schedule = crate::chat_cleanup::CleanupSchedule {
+                    chat_id: &chat_id,
+                    target_id: report.target_id.as_deref(),
+                    delay_sec: cleanup_after_sec,
+                    cdp_port: cleanup_cdp_port,
+                    port: cleanup_port,
+                    session_file: session_file.as_deref(),
+                    session_mtime_secs,
+                    log_file: log_file.as_deref(),
+                };
+                let _ = crate::chat_cleanup::schedule_cleanup(&schedule);
+            }
             emit_report(&report, format, max_stdout_bytes);
             report.exit_code
         }
