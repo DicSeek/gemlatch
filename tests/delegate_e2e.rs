@@ -659,7 +659,13 @@ async fn spawn_mock_chrome(
                                     "approval_card_visible": approval_detected,
                                     "reply_count": reply_count,
                                     "last_user_task_id": if let MockMode::ReceiptFromOriginalMessage { task_id } = &mode {
-                                        Some(task_id.clone())
+                                        let pattern = expr.lines().find_map(|line| {
+                                            let (_, expression) = line.split_once("lastUserText.match(/")?;
+                                            expression.split_once("/i)").map(|(pattern, _)| pattern)
+                                        }).expect("page probe must extract IDs from actual message text");
+                                        let matcher = regex::Regex::new(&format!("(?i){pattern}")).unwrap();
+                                        matcher.captures(&format!("Please call get_pending_task with task_id=\"{task_id}\""))
+                                            .map(|captures| captures[1].to_owned())
                                     } else if (matches!(mode, MockMode::TimeoutGenerating) && ws_id > 1)
                                         || (send_clicked
                                         && !matches!(mode, MockMode::LostSendConfirmation)
@@ -1555,7 +1561,7 @@ async fn recover_receipt_finds_the_original_message_without_sending() {
     let created: Value = gemlatch::local_http::post_json(
         gateway.port,
         "/local/tasks",
-        &json!({"prompt": "reconcile the existing conversation"}),
+        &json!({"prompt": "reconcile the existing conversation", "managed": {}}),
         timeout,
     )
     .await
