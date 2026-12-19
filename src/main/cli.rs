@@ -510,6 +510,18 @@ pub(super) enum TaskAction {
         #[arg(long)]
         instruction: String,
     },
+    /// Write a side-by-side comparison or overlay of two screenshots as PNG.
+    CompareImages {
+        #[arg(long)]
+        reference: PathBuf,
+        #[arg(long)]
+        actual: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        /// Actual image opacity as a percentage. Omit to place images side by side.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+        overlay: Option<u8>,
+    },
     /// Cancel an active task.
     Cancel {
         #[arg(long, default_value_t = 3006)]
@@ -526,6 +538,45 @@ pub(super) enum TaskAction {
         /// Show counts by status without prompts or individual task reports.
         #[arg(long)]
         summary: bool,
+    },
+    /// Submit a batch manifest to the persistent local gateway queue.
+    BatchSubmit {
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        #[arg(long, default_value_t = 9222)]
+        cdp_port: u16,
+        #[arg(long)]
+        batch_file: PathBuf,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
+        priority: i32,
+    },
+    /// Pause a queued gateway-managed batch.
+    BatchPause {
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        batch_id: String,
+    },
+    /// Put a manually paused batch back in the queue.
+    BatchResume {
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        batch_id: String,
+    },
+    /// Set the priority of a waiting batch. Higher values run earlier.
+    BatchPriority {
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        batch_id: String,
+        #[arg(long, allow_hyphen_values = true)]
+        priority: i32,
+    },
+    /// Stream task activity as newline-delimited JSON until completion.
+    Watch {
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        task_id: String,
     },
     /// Cancel active tasks belonging to a batch and mark its checkpoint cancelled.
     BatchCancel {

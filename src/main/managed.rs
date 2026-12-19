@@ -1321,6 +1321,8 @@ struct BatchQuery {
 struct BatchSubmitRequest {
     manifest: Value,
     #[serde(default)]
+    priority: i32,
+    #[serde(default)]
     max_parallel: Option<usize>,
     #[serde(default)]
     base_ref: Option<String>,
@@ -1338,6 +1340,14 @@ struct BatchSubmitRequest {
     caller_task_id: Option<String>,
     #[serde(default)]
     depth: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum BatchQueueControl {
+    Pause,
+    Resume,
+    Priority { priority: i32 },
 }
 
 #[derive(Deserialize)]
@@ -1532,41 +1542,96 @@ async fn launch_batch_scheduler(
     let monitor_runtime = runtime.clone();
     let monitor_batch_id = batch_id.to_owned();
     let scheduler_launches = state.batch_scheduler_launches.clone();
-    let gateway_port = state.port;
     tokio::spawn(async move {
-        let mut child = child;
-        let mut last_resume = None;
-        loop {
-            monitor_batch_scheduler(
-                child,
-                monitor_runtime.clone(),
-                monitor_batch_id.clone(),
-                log_path.clone(),
-            )
-            .await;
-            match resume_after_cooldown(
-                &monitor_runtime,
-                &monitor_batch_id,
-                gateway_port,
-                cdp_port,
-                &log_path,
-                last_resume,
-            )
-            .await
-            {
-                Some((next, deadline)) => {
-                    child = next;
-                    last_resume = Some(deadline);
-                }
-                None => break,
-            }
-        }
+        monitor_batch_scheduler(child, monitor_runtime, monitor_batch_id.clone(), log_path).await;
         scheduler_launches
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&monitor_batch_id);
     });
     Ok(())
+}
+
+pub(super) async fn run_managed_batch_queue(
+    state: LocalAppState,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    let Ok(runtime) = state.manager.runtime() else {
+        return;
+    };
+    let mut interval = tokio::time::interval(Duration::from_secs(2));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = interval.tick() => {}
+        }
+        let _update = runtime.batch_update.lock().await;
+        let Ok(mut checkpoints) = runtime.batch_queue_checkpoints() else {
+            continue;
+        };
+        checkpoints.sort_by(|left, right| {
+            right
+                .queue_priority
+                .cmp(&left.queue_priority)
+                .then(left.created_at.cmp(&right.created_at))
+                .then(left.batch_id.cmp(&right.batch_id))
+        });
+        let active = state
+            .batch_scheduler_launches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let mut occupied = Vec::new();
+        for batch in &checkpoints {
+            let live = batch
+                .scheduler_pid
+                .is_some_and(|pid| worker_may_be_alive(pid, batch.scheduler_identity.as_deref()));
+            if live || active.contains(&batch.batch_id) {
+                occupied.push(batch.workspace_root.clone());
+            }
+        }
+        for mut batch in checkpoints {
+            let Some(cdp_port) = batch.managed_cdp_port else {
+                continue;
+            };
+            if active.contains(&batch.batch_id)
+                || batch.scheduler_pid.is_some_and(|pid| {
+                    worker_may_be_alive(pid, batch.scheduler_identity.as_deref())
+                })
+            {
+                continue;
+            }
+            let ready = matches!(batch.status.as_str(), "queued" | "running")
+                || automatic_cooldown_deadline(&batch)
+                    .is_some_and(|deadline| deadline <= unix_now());
+            if !ready
+                || occupied.iter().any(|root: &Option<std::path::PathBuf>| {
+                    match (root.as_deref(), batch.workspace_root.as_deref()) {
+                        (Some(left), Some(right)) => {
+                            left.starts_with(right) || right.starts_with(left)
+                        }
+                        _ => true,
+                    }
+                })
+            {
+                continue;
+            }
+            if let Some(deadline) = automatic_cooldown_deadline(&batch) {
+                batch.cooldown_resume_attempted_for = Some(deadline);
+                batch.revision = batch.revision.saturating_add(1);
+                if runtime.set_batch_checkpoint(&batch).is_err() {
+                    continue;
+                }
+            }
+            if launch_batch_scheduler(&state, runtime.clone(), &batch.batch_id, cdp_port)
+                .await
+                .is_ok()
+            {
+                occupied.push(batch.workspace_root);
+            }
+        }
+    }
 }
 
 fn automatic_cooldown_deadline(checkpoint: &BatchCheckpoint) -> Option<u64> {
@@ -1584,37 +1649,7 @@ fn automatic_cooldown_deadline(checkpoint: &BatchCheckpoint) -> Option<u64> {
         })
         .then_some(checkpoint.cooldown_until_unix)
         .flatten()
-}
-
-async fn resume_after_cooldown(
-    runtime: &RuntimeState,
-    batch_id: &str,
-    gateway_port: u16,
-    cdp_port: u16,
-    log_path: &Path,
-    last_resume: Option<u64>,
-) -> Option<(std::process::Child, u64)> {
-    let checkpoint = runtime.batch_progress(batch_id).ok()??;
-    let deadline = automatic_cooldown_deadline(&checkpoint)?;
-    if last_resume.is_some_and(|attempted| deadline <= attempted) {
-        return None;
-    }
-    let delay = deadline.saturating_sub(gemlatch::runtime_state::unix_now());
-    tokio::time::sleep(Duration::from_secs(delay.max(1))).await;
-    let _update = runtime.batch_update.lock().await;
-    let current = runtime.batch_progress(batch_id).ok()??;
-    if current.revision != checkpoint.revision
-        || automatic_cooldown_deadline(&current) != Some(deadline)
-    {
-        return None;
-    }
-    match spawn_batch_scheduler(batch_id, gateway_port, cdp_port, log_path) {
-        Ok(child) => Some((child, deadline)),
-        Err(error) => {
-            eprintln!("could not resume batch {batch_id} after model cooldown: {error}");
-            None
-        }
-    }
+        .filter(|deadline| checkpoint.cooldown_resume_attempted_for != Some(*deadline))
 }
 
 #[cfg(test)]
@@ -1632,6 +1667,10 @@ fn cooldown_only_automatically_retries_an_unsent_rate_limit() {
         ..Default::default()
     };
     assert_eq!(automatic_cooldown_deadline(&checkpoint), Some(100));
+    checkpoint.cooldown_resume_attempted_for = Some(100);
+    assert_eq!(automatic_cooldown_deadline(&checkpoint), None);
+    checkpoint.cooldown_until_unix = Some(200);
+    assert_eq!(automatic_cooldown_deadline(&checkpoint), Some(200));
     checkpoint.items[0].send_phase = "send_state_unknown".into();
     assert_eq!(automatic_cooldown_deadline(&checkpoint), None);
 }
@@ -2084,14 +2123,18 @@ pub(super) fn routes() -> Router<LocalAppState> {
                         manifest.batch_id = Some(format!("batch_idem_{}", &key_hash[..24]));
                     }
                     let idempotency = if let Some(key_hash) = idempotency_key_hash {
-                            let request_hash = serde_json::to_vec(&json!({
+                            let mut fingerprint = json!({
                                 "manifest": &manifest,
                                 "max_parallel": request.max_parallel,
                                 "base_ref": &request.base_ref,
                                 "stop_on_error": request.stop_on_error,
                                 "cdp_port": request.cdp_port,
                                 "workspace_root": strip_verbatim_prefix(&top_level_root),
-                            })).map(|bytes| {
+                            });
+                            if request.priority != 0 {
+                                fingerprint["priority"] = json!(request.priority);
+                            }
+                            let request_hash = serde_json::to_vec(&fingerprint).map(|bytes| {
                                 use sha2::{Digest, Sha256};
                                 Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect::<String>()
                             })
@@ -2150,23 +2193,6 @@ pub(super) fn routes() -> Router<LocalAppState> {
                                 .batch_checkpoint_path(&record.batch_id)
                                 .map_err(internal)?;
                             let token = RuntimeState::batch_state_token(&checkpoint);
-                            let needs_scheduler =
-                                checkpoint.status == "queued"
-                                    && checkpoint.scheduler_pid.is_none()
-                                    && !state
-                                        .batch_scheduler_launches
-                                        .lock()
-                                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                        .contains(&record.batch_id);
-                            if needs_scheduler {
-                                launch_batch_scheduler(
-                                    &state,
-                                    runtime.clone(),
-                                    &record.batch_id,
-                                    request.cdp_port.unwrap_or(9222),
-                                )
-                                .await?;
-                            }
                             drop(update);
                             return Ok(Json(json!({
                                 "batch_id": checkpoint.batch_id,
@@ -2183,6 +2209,8 @@ pub(super) fn routes() -> Router<LocalAppState> {
                     }
                     let mut checkpoint = prepared.checkpoint;
                     checkpoint.origin = request.origin;
+                    checkpoint.queue_priority = request.priority;
+                    checkpoint.managed_cdp_port = Some(request.cdp_port.unwrap_or(9222));
                     if let Some(manifest) = checkpoint.manifest_json.as_mut() {
                         state.manager.current_tools().redactor().redact_value(manifest);
                     }
@@ -2214,23 +2242,6 @@ pub(super) fn routes() -> Router<LocalAppState> {
                                 .batch_checkpoint_path(&existing.batch_id)
                                 .map_err(internal)?;
                             let token = RuntimeState::batch_state_token(&existing);
-                            let needs_scheduler =
-                                existing.status == "queued"
-                                    && existing.scheduler_pid.is_none()
-                                    && !state
-                                        .batch_scheduler_launches
-                                        .lock()
-                                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                        .contains(&existing.batch_id);
-                            if needs_scheduler {
-                                launch_batch_scheduler(
-                                    &state,
-                                    runtime.clone(),
-                                    &existing.batch_id,
-                                    request.cdp_port.unwrap_or(9222),
-                                )
-                                .await?;
-                            }
                             drop(update);
                             return Ok(Json(json!({
                                 "batch_id": existing.batch_id,
@@ -2260,8 +2271,6 @@ pub(super) fn routes() -> Router<LocalAppState> {
                         }).map_err(internal)?;
                     }
                     let batch_id = checkpoint.batch_id.clone();
-                    let cdp_port = request.cdp_port.unwrap_or(9222);
-                    launch_batch_scheduler(&state, runtime.clone(), &batch_id, cdp_port).await?;
                     drop(update);
                     let token = RuntimeState::batch_state_token(&checkpoint);
                     Ok::<_, HttpError>(Json(json!({
@@ -2278,6 +2287,46 @@ pub(super) fn routes() -> Router<LocalAppState> {
                 },
             )
             .layer(DefaultBodyLimit::max(gemlatch::budgets::HTTP_BODY_BYTES)),
+        )
+        .route(
+            "/local/batches/{batch_id}/control",
+            post(|State(state): State<LocalAppState>,
+                  AxumPath(batch_id): AxumPath<String>,
+                  Json(action): Json<BatchQueueControl>| async move {
+                validate_batch_id(&batch_id)
+                    .map_err(|err| error(StatusCode::BAD_REQUEST, "invalid_batch_id", err))?;
+                let runtime = state.manager.runtime()?;
+                let _update = runtime.batch_update.lock().await;
+                let mut batch = runtime.batch_progress(&batch_id).map_err(internal)?
+                    .ok_or_else(|| error(StatusCode::NOT_FOUND, "batch_not_found", "batch not found"))?;
+                if batch.managed_cdp_port.is_none() {
+                    return Err(workspace_conflict("only gateway-managed batches support queue controls"));
+                }
+                let active = state.batch_scheduler_launches.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()).contains(&batch_id)
+                    || batch.scheduler_pid.is_some_and(|pid| worker_may_be_alive(
+                        pid, batch.scheduler_identity.as_deref()
+                    ));
+                if active || !matches!(batch.status.as_str(), "queued" | "paused") {
+                    return Err(workspace_conflict("queue controls apply while a batch is waiting"));
+                }
+                match action {
+                    BatchQueueControl::Pause if batch.status == "queued" => {
+                        batch.status = "paused".into();
+                        batch.paused_reason = Some("user_paused".into());
+                    }
+                    BatchQueueControl::Resume if batch.paused_reason.as_deref() == Some("user_paused") => {
+                        batch.status = "queued".into();
+                        batch.paused_reason = None;
+                    }
+                    BatchQueueControl::Priority { priority } => batch.queue_priority = priority,
+                    _ => return Err(workspace_conflict("the batch cannot make that queue transition")),
+                }
+                batch.updated_at = gemlatch::clock::Utc::now().to_rfc3339();
+                batch.revision = batch.revision.saturating_add(1);
+                runtime.set_batch_checkpoint(&batch).map_err(internal)?;
+                Ok(Json(BatchSummary::from(batch)))
+            }),
         )
         .route(
             "/local/batches/{batch_id}/wait",
@@ -2474,6 +2523,7 @@ pub(super) fn routes() -> Router<LocalAppState> {
                         }
                     }
                     let supplied_manifest = checkpoint.manifest_json.is_some();
+                    checkpoint.managed_cdp_port = None;
                     if let Some(existing) = runtime.batch_progress(&batch_id).map_err(internal)? {
                         let resuming = checkpoint.scheduler_id != existing.scheduler_id;
                         if checkpoint.items.len() != existing.items.len() || checkpoint.revision != existing.revision || (resuming && (
@@ -2491,6 +2541,9 @@ pub(super) fn routes() -> Router<LocalAppState> {
                             checkpoint.manifest_json = existing.manifest_json;
                         }
                         checkpoint.origin = existing.origin;
+                        checkpoint.managed_cdp_port = existing.managed_cdp_port;
+                        checkpoint.queue_priority = existing.queue_priority;
+                        checkpoint.cooldown_resume_attempted_for = existing.cooldown_resume_attempted_for;
                         if existing.status == "cancelled" {
                             checkpoint.status = "cancelled".into();
                             checkpoint.paused_reason = None;

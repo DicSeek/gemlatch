@@ -215,6 +215,12 @@ pub struct BatchCheckpoint {
     pub max_parallel: usize,
     pub base_head: Option<String>,
     pub workspace_root: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_cdp_port: Option<u16>,
+    #[serde(default)]
+    pub queue_priority: i32,
+    #[serde(default)]
+    pub cooldown_resume_attempted_for: Option<u64>,
     pub scheduler_pid: Option<u32>,
     pub scheduler_identity: Option<String>,
     pub scheduler_id: Option<String>,
@@ -267,6 +273,8 @@ pub struct BatchSummary {
     updated_at: String,
     paused_reason: Option<String>,
     cooldown_until_unix: Option<u64>,
+    queue_priority: i32,
+    managed: bool,
     total: usize,
     by_status: BTreeMap<String, usize>,
     report_path: Option<String>,
@@ -288,6 +296,8 @@ impl From<BatchCheckpoint> for BatchSummary {
             updated_at: cp.updated_at,
             paused_reason: cp.paused_reason,
             cooldown_until_unix: cp.cooldown_until_unix,
+            queue_priority: cp.queue_priority,
+            managed: cp.managed_cdp_port.is_some(),
             total: cp.items.len(),
             by_status,
             report_path: cp.report_path,
@@ -899,6 +909,19 @@ impl RuntimeState {
             }
         }
         Ok(summaries)
+    }
+
+    pub fn batch_queue_checkpoints(&self) -> io::Result<Vec<BatchCheckpoint>> {
+        let summaries = self.list_batch_summaries()?;
+        let mut checkpoints = Vec::new();
+        for summary in summaries {
+            if matches!(summary.status.as_str(), "queued" | "running" | "paused")
+                && let Ok(Some(checkpoint)) = self.batch_progress(&summary.batch_id)
+            {
+                checkpoints.push(checkpoint);
+            }
+        }
+        Ok(checkpoints)
     }
 
     fn cached_batch_summary(

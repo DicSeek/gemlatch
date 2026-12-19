@@ -157,7 +157,7 @@ pub async fn run_delegate_worker(id: &str) -> i32 {
     }
 }
 
-fn transient(error: &LocalHttpError) -> bool {
+pub(super) fn transient(error: &LocalHttpError) -> bool {
     matches!(
         error,
         LocalHttpError::Io(_)

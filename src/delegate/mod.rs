@@ -570,6 +570,116 @@ pub async fn run_batch_status(port: u16, batch_id: Option<&str>, summary: bool) 
     }
 }
 
+pub async fn run_batch_submit(
+    port: u16,
+    cdp_port: u16,
+    batch_file: &std::path::Path,
+    idempotency_key: Option<&str>,
+    priority: i32,
+) -> i32 {
+    let manifest = match crate::budgets::read_file(batch_file, crate::budgets::TASK_INPUT_BYTES)
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).map_err(std::io::Error::from))
+    {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            eprintln!("gemlatch task batch-submit: {error}");
+            return 1;
+        }
+    };
+    let body = json!({
+        "manifest": manifest,
+        "idempotency_key": idempotency_key,
+        "priority": priority,
+        "cdp_port": cdp_port,
+    });
+    match post_json::<Value>(
+        port,
+        "/local/batches:submit",
+        &body,
+        Duration::from_secs(30),
+    )
+    .await
+    {
+        Ok(receipt) => {
+            println!("{receipt}");
+            0
+        }
+        Err(error) => {
+            eprintln!("gemlatch task batch-submit: {error}");
+            1
+        }
+    }
+}
+
+pub async fn run_batch_control(
+    port: u16,
+    batch_id: &str,
+    action: &str,
+    priority: Option<i32>,
+) -> i32 {
+    if let Err(error) = crate::runtime_state::validate_batch_id(batch_id) {
+        eprintln!("gemlatch task batch-{action}: {error}");
+        return 1;
+    }
+    let mut body = json!({"action": action});
+    if let Some(priority) = priority {
+        body["priority"] = json!(priority);
+    }
+    let path = format!("/local/batches/{batch_id}/control");
+    match post_json::<Value>(port, &path, &body, Duration::from_secs(5)).await {
+        Ok(receipt) => {
+            println!("{receipt}");
+            0
+        }
+        Err(error) => {
+            eprintln!("gemlatch task batch-{action}: {error}");
+            1
+        }
+    }
+}
+
+pub async fn run_task_watch(port: u16, task_id: &str) -> i32 {
+    use std::io::Write;
+    if let Err(error) = crate::runtime_state::validate_task_id(task_id) {
+        eprintln!("gemlatch task watch: {error}");
+        return 1;
+    }
+    let mut after_seq = 0;
+    let mut previous = Value::Null;
+    loop {
+        let path = format!("/local/tasks/{task_id}/wait?after_seq={after_seq}&timeout_ms=2000");
+        let snapshot = match get_json::<Value>(port, &path, Duration::from_secs(5)).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                eprintln!("gemlatch task watch: {error}");
+                return 1;
+            }
+        };
+        let task = &snapshot["task"];
+        after_seq = snapshot["seq"].as_u64().unwrap_or(after_seq);
+        let event = json!({
+            "task_id": task_id,
+            "seq": after_seq,
+            "status": task["status"],
+            "activity": snapshot["activity"],
+            "dispatch_phase": task["dispatch_phase"],
+            "browser": task["browser_observation"],
+            "worker_claimed": snapshot["worker_claimed"],
+            "acceptance_passed": snapshot["acceptance_passed"],
+            "delegate_report": snapshot["delegate_report"],
+        });
+        if event != previous {
+            if writeln!(std::io::stdout().lock(), "{event}").is_err() {
+                return 1;
+            }
+            previous = event;
+        }
+        if snapshot["activity"] == "terminal" {
+            return 0;
+        }
+    }
+}
+
 pub async fn run_batch_cancel(port: u16, batch_id: &str, abort_inflight: bool) -> i32 {
     if let Err(err) = crate::runtime_state::validate_batch_id(batch_id) {
         eprintln!("gemlatch task batch-cancel: {err}");

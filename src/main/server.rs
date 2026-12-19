@@ -366,6 +366,12 @@ pub(super) fn app_with_max_mcp_body(
         port,
         batch_scheduler_launches: Arc::new(Mutex::new(HashSet::new())),
     };
+    if port != 0 {
+        tokio::spawn(super::managed::run_managed_batch_queue(
+            local_state.clone(),
+            shutdown.clone(),
+        ));
+    }
     let server_for_lead = server.clone();
     let server_for_service = server.clone();
     let service = StreamableHttpService::new(
@@ -533,18 +539,6 @@ pub(super) fn app_with_max_mcp_body(
             post(move || {
                 let guard = guard.clone();
                 async move { Json(json!({"cancelled": guard.cancel_all()})) }
-            }),
-        )
-        .route(
-            "/local/dashboard",
-            get(|| async {
-                (
-                    [
-                        ("cache-control", "no-store"),
-                        ("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src blob:; frame-ancestors 'none'; base-uri 'none'"),
-                    ],
-                    axum::response::Html(include_str!("dashboard.html")),
-                )
             }),
         )
         .route(

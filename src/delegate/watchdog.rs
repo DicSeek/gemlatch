@@ -2002,6 +2002,7 @@ async fn watchdog_loop(
     let mut last_browser_observation = None;
     let mut last_envelope: Option<TaskEnvelope> = None;
     let mut round_deadline = deadline.execution;
+    let mut gateway_outage_since = None;
 
     loop {
         let iter_started = Instant::now();
@@ -2140,8 +2141,31 @@ async fn watchdog_loop(
             let _ = patch_batch_item(page.opts, None, None, None, Some("sent"), None, None).await;
         }
 
-        let task =
-            wait_res.map_err(|err| classify_http_error(&err, "Gateway observation failed"))?;
+        let task = match wait_res {
+            Ok(task) => {
+                gateway_outage_since = None;
+                task
+            }
+            Err(error) => {
+                // The detached worker keeps its browser lease across a short
+                // gateway restart. Resume polling with the original sequence.
+                let since = gateway_outage_since.get_or_insert_with(Instant::now);
+                if page.opts.managed.is_some()
+                    && super::worker::transient(&error)
+                    && since.elapsed() < Duration::from_secs(20)
+                {
+                    sleep_remainder(iter_started, Duration::from_millis(500)).await;
+                    continue;
+                }
+                return Err(classify_http_error(&error, "Gateway observation failed")
+                    .with_send_phase(
+                        page.web_meta
+                            .send_phase
+                            .as_deref()
+                            .unwrap_or("send_state_unknown"),
+                    ));
+            }
+        };
         let env = task.value;
         last_seq = env.seq;
         if env.task.status.is_terminal() {

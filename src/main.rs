@@ -28,6 +28,8 @@ mod server;
 #[cfg(test)]
 #[path = "main/tests.rs"]
 mod tests;
+#[path = "main/visual.rs"]
+mod visual;
 
 use auth::*;
 use cli::*;
@@ -675,6 +677,21 @@ async fn run_main() {
                     task_id,
                     instruction,
                 } => gemlatch::delegate::run_task_append(port, &task_id, &instruction).await,
+                TaskAction::CompareImages {
+                    reference,
+                    actual,
+                    output,
+                    overlay,
+                } => match visual::compare(&reference, &actual, &output, overlay) {
+                    Ok(receipt) => {
+                        println!("{receipt}");
+                        0
+                    }
+                    Err(error) => {
+                        eprintln!("gemlatch task compare-images: {error}");
+                        1
+                    }
+                },
                 TaskAction::Cancel {
                     port,
                     task_id,
@@ -685,6 +702,44 @@ async fn run_main() {
                     batch_id,
                     summary,
                 } => run_batch_status(port, batch_id.as_deref(), summary).await,
+                TaskAction::BatchSubmit {
+                    port,
+                    cdp_port,
+                    batch_file,
+                    idempotency_key,
+                    priority,
+                } => {
+                    gemlatch::delegate::run_batch_submit(
+                        port,
+                        cdp_port,
+                        &batch_file,
+                        idempotency_key.as_deref(),
+                        priority,
+                    )
+                    .await
+                }
+                TaskAction::BatchPause { port, batch_id } => {
+                    gemlatch::delegate::run_batch_control(port, &batch_id, "pause", None).await
+                }
+                TaskAction::BatchResume { port, batch_id } => {
+                    gemlatch::delegate::run_batch_control(port, &batch_id, "resume", None).await
+                }
+                TaskAction::BatchPriority {
+                    port,
+                    batch_id,
+                    priority,
+                } => {
+                    gemlatch::delegate::run_batch_control(
+                        port,
+                        &batch_id,
+                        "priority",
+                        Some(priority),
+                    )
+                    .await
+                }
+                TaskAction::Watch { port, task_id } => {
+                    gemlatch::delegate::run_task_watch(port, &task_id).await
+                }
                 TaskAction::BatchCancel {
                     port,
                     batch_id,

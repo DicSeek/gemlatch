@@ -1428,17 +1428,9 @@ async fn login_approval_and_timeout_exit_cleanly_without_leaking_active_task() {
 }
 
 #[tokio::test]
-async fn dashboard_serves_and_task_append_is_visible_in_gateway_status() {
+async fn task_append_is_visible_in_gateway_status() {
     let gateway = GatewayGuard::spawn(true).await;
     let timeout = Duration::from_secs(3);
-    let dashboard =
-        gemlatch::local_http::request_raw(gateway.port, "GET", "/local/dashboard", None, timeout)
-            .await
-            .unwrap();
-    assert_eq!(dashboard.status, 200);
-    assert!(dashboard.body.contains("GemLatch 任务"));
-    assert!(dashboard.body.contains("id=\"overlay\""));
-
     let created: Value = gemlatch::local_http::post_json(
         gateway.port,
         "/local/tasks",
@@ -1490,6 +1482,22 @@ async fn dashboard_serves_and_task_append_is_visible_in_gateway_status() {
     )
     .await
     .unwrap();
+    let watch = run_cli(vec![
+        "task".into(),
+        "watch".into(),
+        id.into(),
+        "--port".into(),
+        gateway.port.to_string(),
+    ])
+    .await;
+    assert!(
+        watch.status.success(),
+        "{}",
+        String::from_utf8_lossy(&watch.stderr)
+    );
+    let event: Value = serde_json::from_slice(&watch.stdout).unwrap();
+    assert_eq!(event["task_id"], id);
+    assert_eq!(event["status"], "cancelled");
     assert!(events.body.contains("event: task"));
     assert!(events.body.contains("\"status\":\"cancelled\""));
 }

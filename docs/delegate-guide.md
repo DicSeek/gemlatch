@@ -420,6 +420,11 @@ gemlatch wait <task_id> --timeout 600 --format json
 
 批次清单可用 `tasks[].ego_space` 分配独立空间，并用 `tasks[].workspace` 指定项目目录。`tasks[].priority` 接受整数，数值越高的就绪任务越先派发。未填写时为零，同优先级沿用既有排序。网关启动的批次若因额度暂停，且检查点确认任务尚未发送，网关运行期间会在记录的冷却时间到期后尝试恢复。取消批次或手动改变批次状态后，旧的恢复计划失效。发送状态未知的项目沿用检查点保护，避免重复派发。
 
-本机打开 `http://127.0.0.1:3006/local/dashboard` 可查看当前和最近的任务、批次、页面回执、领取与验收状态，也可以选择两张本地图做并排或叠图对照。对照图片保留在浏览器内。Orca 可以读取 `GET /local/tasks/{id}`，通过现有长轮询等待状态变化，或订阅 `GET /local/tasks/{id}/events` 接收任务事件。响应中的 `task.dispatch_phase`、`worker_claimed` 和 `acceptance_passed` 分别表示发送阶段、领取和验收。
+Agent 可运行 `gemlatch task status <task-id>` 查看任务详情，或运行 `gemlatch task watch <task-id>` 持续接收逐行 JSON。字段 `dispatch_phase`、`worker_claimed` 和 `acceptance_passed` 分别表示页面回执、领取和验收。任务报告中的 `chat_url` 和 `report_path` 可用于恢复会话和查看产物。
+
+用 `gemlatch task batch-submit --batch-file tasks.json --idempotency-key project-run --priority 10` 提交批次。运行 `gemlatch task batch-status --summary` 查看批次与优先级。网关负责按优先级和入队时间调度等待的批次，同一工作目录一次运行一个批次。用 `gemlatch task batch-pause <batch-id>` 暂停等待中的批次，用 `gemlatch task batch-resume <batch-id>` 重新入队，用 `gemlatch task batch-priority <batch-id> --priority 10` 调整优先级。
 
 运行中的任务可以用 `gemlatch task append <task-id> --instruction "新增要求"` 追加要求。任务状态列出每条要求的排队与交付时间。Gemini 下次读取同一个任务 ID 时会一并收到追加内容。有待交付要求时，写任务的完成报告会先提示 Gemini 读取这些要求。验收执行期间追加会返回冲突，避免已有验收结果覆盖后来添加的要求。
+
+
+视觉验收可由 Agent 把参考图和截图保存在任务工作目录。用 `gemlatch task compare-images --reference reference.png --actual actual.png --output comparison.png` 生成并排图，或加 `--overlay 50` 生成叠图。命令输出逐像素变化数与产物路径。Agent 可以用原任务的 `task append` 指定这些路径，交给启用了 `read_image` 的 Gemini 对照，也可以在新任务中用 `delegate --attach` 随提示附图。
