@@ -1,0 +1,12 @@
+[ci]
+required_workflows = ["ci.yml"]
+
+[[checks.exceptions]]
+check = "git.no_large_or_secret_files"
+path = "src/redact.rs"
+reason = "Synthetic private key fixtures exercise the redactor's handling of PEM blocks."
+
+[[checks.exceptions]]
+check = "git.no_large_or_secret_files"
+path = "tests/enhancements.rs"
+reason = "A synthetic private key fixture exercises redaction in integration tests."
