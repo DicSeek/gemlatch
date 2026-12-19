@@ -502,6 +502,14 @@ pub(super) enum TaskAction {
         port: u16,
         task_id: Option<String>,
     },
+    /// Queue an instruction for the original task. Delivery occurs when the worker next fetches it.
+    Append {
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        task_id: String,
+        #[arg(long)]
+        instruction: String,
+    },
     /// Cancel an active task.
     Cancel {
         #[arg(long, default_value_t = 3006)]

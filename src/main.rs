@@ -394,8 +394,33 @@ async fn run(cli: Cli) -> AppResult<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn main() {
+    // Delegation and cross-review can exceed Windows' default entry stack.
+    match std::thread::Builder::new()
+        .name("gemlatch".into())
+        .stack_size(4 * 1024 * 1024)
+        .spawn(run_main)
+    {
+        Ok(thread) => {
+            if thread.join().is_err() {
+                std::process::exit(1);
+            }
+        }
+        Err(error) => {
+            eprintln!("could not start GemLatch: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn main() {
+    run_main();
+}
+
 #[tokio::main]
-async fn main() {
+async fn run_main() {
     let cli = Cli::parse();
     match cli.command {
         Some(Commands::Wait {
@@ -645,6 +670,11 @@ async fn main() {
                 TaskAction::Status { port, task_id } => {
                     run_task_status(port, task_id.as_deref()).await
                 }
+                TaskAction::Append {
+                    port,
+                    task_id,
+                    instruction,
+                } => gemlatch::delegate::run_task_append(port, &task_id, &instruction).await,
                 TaskAction::Cancel {
                     port,
                     task_id,

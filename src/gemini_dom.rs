@@ -1560,6 +1560,58 @@ pub(crate) fn has_model_limit_marker(text: &str) -> bool {
     .any(|marker| lower.contains(marker))
 }
 
+pub(crate) fn model_limit_retry_after_sec(label: &str, now: &jiff::ZonedDateTime) -> Option<u64> {
+    static RESET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\blimit resets\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(\d{1,2}),\s*(\d{1,2}):(\d{2})\s*(AM|PM)\b")
+            .expect("fixed Gemini reset label pattern")
+    });
+    let captures = RESET.captures(label)?;
+    let month = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ]
+    .iter()
+    .position(|month| captures[1].eq_ignore_ascii_case(month))? as i8
+        + 1;
+    let day: i8 = captures[2].parse().ok()?;
+    let hour: i8 = captures[3].parse().ok()?;
+    let minute: i8 = captures[4].parse().ok()?;
+    if !(1..=12).contains(&hour) {
+        return None;
+    }
+    let hour = (hour % 12)
+        + if captures[5].eq_ignore_ascii_case("pm") {
+            12
+        } else {
+            0
+        };
+    let year = if now.month() == 12 && month == 1 {
+        now.year().checked_add(1)?
+    } else {
+        now.year()
+    };
+    let reset = jiff::civil::DateTime::new(year, month, day, hour, minute, 0, 0)
+        .ok()?
+        .to_zoned_datetime(now.time_zone().clone())
+        .ok()?;
+    let seconds = reset.timestamp().as_second() - now.timestamp().as_second();
+    (1..=86_400).contains(&seconds).then_some(seconds as u64)
+}
+
+#[cfg(test)]
+#[test]
+fn exact_quota_reset_label_gives_local_cooldown() {
+    let now: jiff::ZonedDateTime = "2026-12-19T14:18:00+08:00[Asia/Singapore]".parse().unwrap();
+    assert_eq!(
+        model_limit_retry_after_sec("Deeper analysis Limit resets Dec 19, 4:18 PM", &now),
+        Some(7200)
+    );
+    assert_eq!(
+        model_limit_retry_after_sec("Limit resets Dec 18, 4:18 PM", &now),
+        None
+    );
+    assert_eq!(model_limit_retry_after_sec("Limit reached", &now), None);
+}
+
 pub fn clean_limit_label(label: &str) -> String {
     label.split_whitespace().collect::<Vec<_>>().join(" ")
 }

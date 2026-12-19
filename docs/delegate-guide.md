@@ -413,3 +413,13 @@ gemlatch wait <task_id> --timeout 600 --format json
 `--detach` 输出任务 ID 和后台 worker PID。`wait` 仅读取回环长轮询和已持久化的报告，可反复运行。`wait` 超时会返回退出码 `5`，后台任务仍可继续。登录、CAPTCHA 和审批卡返回 `4`。模型限流返回 `15` 与 `retry_after_sec`，下次派单会跳过冷却中的 `--web-model` 候选项。
 
 任务本身完成后，若隔离产物的保全或交付失败，`delivery_incomplete` 会使退出码变为 `1`。按报告中的 `retained_worktree` 和 `preservation_error` 处理。`worker_error` 记录执行器异常，`report_copy_error` 记录额外副本失败。`wait` 会等待副本结果最多 15 秒。较早的托管任务归档到任务库旁的 `tasks.archive/`，仍可按原任务 ID 查询。普通任务的历史按最近 20 条终态记录轮换。
+
+## 多会话与运行状态
+
+为每个项目设置不同的 `GEMLATCH_EGO_SPACE`，在同一工作树上续接时使用同一个空间名称。已绑定的会话按工作树和空间保存。旧会话可以用 `--tab-url` 显式绑定一次，之后用 `--continue`。GemLatch 枚举空间内的标签页，按 Gemini 会话 URL 选择目标。浏览器交还后，原有标签页会保留。
+
+批次清单可用 `tasks[].ego_space` 分配独立空间，并用 `tasks[].workspace` 指定项目目录。`tasks[].priority` 接受整数，数值越高的就绪任务越先派发。未填写时为零，同优先级沿用既有排序。网关启动的批次若因额度暂停，且检查点确认任务尚未发送，网关运行期间会在记录的冷却时间到期后尝试恢复。取消批次或手动改变批次状态后，旧的恢复计划失效。发送状态未知的项目沿用检查点保护，避免重复派发。
+
+本机打开 `http://127.0.0.1:3006/local/dashboard` 可查看当前和最近的任务、批次、页面回执、领取与验收状态，也可以选择两张本地图做并排或叠图对照。对照图片保留在浏览器内。Orca 可以读取 `GET /local/tasks/{id}`，通过现有长轮询等待状态变化，或订阅 `GET /local/tasks/{id}/events` 接收任务事件。响应中的 `task.dispatch_phase`、`worker_claimed` 和 `acceptance_passed` 分别表示发送阶段、领取和验收。
+
+运行中的任务可以用 `gemlatch task append <task-id> --instruction "新增要求"` 追加要求。任务状态列出每条要求的排队与交付时间。Gemini 下次读取同一个任务 ID 时会一并收到追加内容。有待交付要求时，写任务的完成报告会先提示 Gemini 读取这些要求。验收执行期间追加会返回冲突，避免已有验收结果覆盖后来添加的要求。

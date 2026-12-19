@@ -78,33 +78,54 @@ pub async fn list_targets(cdp_port: u16, timeout: Duration) -> Result<Vec<CdpTar
     }
 }
 
-/// The ego driver exposes exactly one page: the agent-owned task-space tab.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EgoTab {
+    target_id: String,
+    title: String,
+    url: String,
+}
+
+impl EgoTab {
+    fn into_target(self, space: &str) -> CdpTarget {
+        let address = format!("ego://{space}/{}", self.target_id);
+        CdpTarget {
+            id: address.clone(),
+            target_type: "page".to_owned(),
+            title: self.title,
+            url: self.url,
+            web_socket_debugger_url: Some(address),
+        }
+    }
+}
+
 async fn ego_list_targets() -> Result<Vec<CdpTarget>, String> {
     let space = crate::ego_bridge::ego_space_name();
-    let url = crate::ego_bridge::current_page_url(&space).await?;
-    Ok(vec![CdpTarget {
-        id: crate::ego_bridge::EGO_TARGET_ID.to_owned(),
-        target_type: "page".to_owned(),
-        title: format!("GemLatch ego task space '{space}'"),
-        url,
-        web_socket_debugger_url: Some(format!("ego://{space}/p1")),
-    }])
+    let tabs =
+        crate::ego_bridge::run_state_in_space(&space, "list", json!({}), Duration::from_secs(20))
+            .await?;
+    let tabs: Vec<EgoTab> = serde_json::from_value(tabs).map_err(|err| err.to_string())?;
+    Ok(tabs
+        .into_iter()
+        .map(|tab| tab.into_target(&space))
+        .collect())
 }
 
 pub async fn open_tab(cdp_port: u16, url: &str, timeout: Duration) -> Result<CdpTarget, CdpError> {
     match crate::ego_bridge::resolve_driver(cdp_port).await {
         crate::ego_bridge::ResolvedDriver::Ego => {
             let space = crate::ego_bridge::ego_space_name();
-            crate::ego_bridge::navigate_page(&space, url)
-                .await
-                .map_err(CdpError::Ego)?;
-            Ok(CdpTarget {
-                id: crate::ego_bridge::EGO_TARGET_ID.to_owned(),
-                target_type: "page".to_owned(),
-                title: format!("GemLatch ego task space '{space}'"),
-                url: url.to_owned(),
-                web_socket_debugger_url: Some(format!("ego://{space}/p1")),
-            })
+            let tab = crate::ego_bridge::run_state_in_space(
+                &space,
+                "open",
+                json!({ "url": url }),
+                Duration::from_secs(45),
+            )
+            .await
+            .map_err(CdpError::Ego)?;
+            let tab: EgoTab =
+                serde_json::from_value(tab).map_err(|err| CdpError::Ego(err.to_string()))?;
+            Ok(tab.into_target(&space))
         }
         crate::ego_bridge::ResolvedDriver::Cdp => {
             let path = format!("/json/new?{url}");
@@ -263,21 +284,35 @@ enum Inner {
 /// [`crate::ego_bridge`]) so downstream DOM logic is transport-agnostic.
 struct EgoClient {
     space: String,
+    target_id: String,
     pressed: std::sync::Mutex<Option<(f64, f64)>>,
     last_selector: std::sync::Mutex<Option<String>>,
     events_tx: std::sync::OnceLock<broadcast::Sender<CdpEvent>>,
 }
 
+impl EgoClient {
+    async fn run_state(
+        &self,
+        state: &str,
+        mut args: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        args["targetId"] = json!(self.target_id);
+        crate::ego_bridge::run_state_in_space(&self.space, state, args, timeout).await
+    }
+}
+
 impl CdpClient {
     pub async fn connect(ws_url: &str, connect_timeout: Duration) -> Result<Self, CdpError> {
         if let Some(rest) = ws_url.strip_prefix("ego://") {
-            let space = rest.split('/').next().unwrap_or_default().trim();
-            if space.is_empty() {
-                return Err(CdpError::Ego(format!("invalid ego target URL: {ws_url}")));
-            }
+            let (space, target_id) = rest
+                .rsplit_once('/')
+                .filter(|(space, target_id)| !space.is_empty() && !target_id.is_empty())
+                .ok_or_else(|| CdpError::Ego(format!("invalid ego target URL: {ws_url}")))?;
             return Ok(Self {
                 inner: Inner::Ego(EgoClient {
                     space: space.to_owned(),
+                    target_id: target_id.to_owned(),
                     pressed: std::sync::Mutex::new(None),
                     last_selector: std::sync::Mutex::new(None),
                     events_tx: std::sync::OnceLock::new(),
@@ -832,17 +867,17 @@ async fn ego_call(
                     .get("expression")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let resp = crate::ego_bridge::run_state_in_space(
-                    &ego.space,
-                    "eval",
-                    json!({
-                        "expr": expr,
-                        "timeoutMs": timeout.as_millis() as u64,
-                    }),
-                    timeout + Duration::from_secs(20),
-                )
-                .await
-                .map_err(CdpError::Ego)?;
+                let resp = ego
+                    .run_state(
+                        "eval",
+                        json!({
+                            "expr": expr,
+                            "timeoutMs": timeout.as_millis() as u64,
+                        }),
+                        timeout + Duration::from_secs(20),
+                    )
+                    .await
+                    .map_err(CdpError::Ego)?;
                 if let Some(exception) = resp.get("exception") {
                     return Ok(json!({ "exceptionDetails": { "text": exception } }));
                 }
@@ -855,14 +890,9 @@ async fn ego_call(
                     .get("url")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                crate::ego_bridge::run_state_in_space(
-                    &ego.space,
-                    "goto",
-                    json!({ "url": url }),
-                    Duration::from_secs(45),
-                )
-                .await
-                .map_err(CdpError::Ego)?;
+                ego.run_state("goto", json!({ "url": url }), Duration::from_secs(45))
+                    .await
+                    .map_err(CdpError::Ego)?;
                 Ok(json!({ "frameId": "ego", "loaderId": "ego" }))
             }
             "Page.bringToFront" | "Page.enable" | "DOM.enable" | "Runtime.enable" => {
@@ -873,8 +903,7 @@ async fn ego_call(
                     .get("text")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                crate::ego_bridge::run_state_in_space(
-                    &ego.space,
+                ego.run_state(
                     "insertText",
                     json!({ "text": text }),
                     timeout + Duration::from_secs(20),
@@ -902,8 +931,7 @@ async fn ego_call(
                         _ => None,
                     };
                     if let Some(k) = combo {
-                        crate::ego_bridge::run_state_in_space(
-                            &ego.space,
+                        ego.run_state(
                             "press",
                             json!({ "key": k }),
                             timeout + Duration::from_secs(20),
@@ -933,8 +961,7 @@ async fn ego_call(
                             .unwrap_or_else(|e| e.into_inner())
                             .take()
                             .unwrap_or((x, y));
-                        crate::ego_bridge::run_state_in_space(
-                            &ego.space,
+                        ego.run_state(
                             "click",
                             json!({ "x": target.0, "y": target.1 }),
                             timeout + Duration::from_secs(20),
@@ -958,21 +985,21 @@ async fn ego_call(
                     .get("selector")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let resp = crate::ego_bridge::run_state_in_space(
-                    &ego.space,
-                    "eval",
-                    json!({
-                        "expr": format!(
-                            "!!document.querySelector({})",
-                            serde_json::to_string(selector)
-                                .unwrap_or_else(|_| "''".to_owned())
-                        ),
-                        "timeoutMs": timeout.as_millis() as u64,
-                    }),
-                    timeout + Duration::from_secs(20),
-                )
-                .await
-                .map_err(CdpError::Ego)?;
+                let resp = ego
+                    .run_state(
+                        "eval",
+                        json!({
+                            "expr": format!(
+                                "!!document.querySelector({})",
+                                serde_json::to_string(selector)
+                                    .unwrap_or_else(|_| "''".to_owned())
+                            ),
+                            "timeoutMs": timeout.as_millis() as u64,
+                        }),
+                        timeout + Duration::from_secs(20),
+                    )
+                    .await
+                    .map_err(CdpError::Ego)?;
                 let exists = resp.get("value").and_then(Value::as_bool).unwrap_or(false);
                 if exists {
                     *ego.last_selector.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -1006,8 +1033,7 @@ async fn ego_call(
                     None
                 };
                 if let Some(selector) = selector {
-                    crate::ego_bridge::run_state_in_space(
-                        &ego.space,
+                    ego.run_state(
                         "setInputFiles",
                         json!({ "selector": selector, "files": files }),
                         Duration::from_secs(40),

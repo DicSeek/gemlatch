@@ -536,6 +536,18 @@ pub(super) fn app_with_max_mcp_body(
             }),
         )
         .route(
+            "/local/dashboard",
+            get(|| async {
+                (
+                    [
+                        ("cache-control", "no-store"),
+                        ("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src blob:; frame-ancestors 'none'; base-uri 'none'"),
+                    ],
+                    axum::response::Html(include_str!("dashboard.html")),
+                )
+            }),
+        )
+        .route(
             "/local/tasks",
             post(|State(state): State<LocalAppState>, Json(req): Json<SubmitTaskRequest>| async move {
                 state.manager.submit_task(req).await.map(Json)
@@ -580,6 +592,76 @@ pub(super) fn app_with_max_mcp_body(
                     Ok(snapshot) => state.manager.task_response(bus.public_snapshot(snapshot), srv.ledger_summary()).map(Json),
                     Err(error) => Err((task_bus_status(&error), Json(json!({ "error": error.to_string() })))),
                 }
+            }),
+        )
+        .route(
+            "/local/tasks/{id}/events",
+            get(|State(state): State<LocalAppState>, AxumPath(id): AxumPath<String>| async move {
+                use axum::response::sse::{Event, KeepAlive, Sse};
+                let Some(bus) = state.server.task_bus() else {
+                    return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "delegate mode is disabled; restart with --enable-delegate" }))));
+                };
+                bus.get_task(&id).map_err(|error| (task_bus_status(&error), Json(json!({ "error": error.to_string() }))))?;
+                let stream = futures_util::stream::unfold(
+                    (bus, id, 0, Value::Null, false),
+                    |(bus, id, mut seq, previous, terminal)| async move {
+                        if terminal {
+                            return None;
+                        }
+                        loop {
+                            let snapshot = bus.wait_for_change(&id, seq, Duration::from_secs(2)).await.ok()?;
+                            seq = snapshot.seq;
+                            let terminal = snapshot.task.status.is_terminal();
+                            let event = json!({
+                                "task_id": id, "seq": seq, "status": snapshot.task.status,
+                                "activity": snapshot.activity(), "dispatch_phase": snapshot.task.dispatch_phase,
+                                "browser": snapshot.task.browser_observation,
+                                "worker_claimed": snapshot.task.claimed_at.is_some(),
+                                "acceptance_passed": snapshot.task.report.as_ref().and_then(|report| report.acceptance_passed),
+                            });
+                            if event != previous || terminal {
+                                let message = Event::default().event("task").data(event.to_string());
+                                return Some((Ok::<_, std::convert::Infallible>(message), (bus, id, seq, event, terminal)));
+                            }
+                        }
+                    },
+                );
+                Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+            }),
+        )
+        .route(
+            "/local/tasks/{id}/instructions",
+            post(|State(state): State<LocalAppState>, AxumPath(id): AxumPath<String>, Json(instruction): Json<String>| async move {
+                let Some(bus) = state.server.task_bus() else {
+                    return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "delegate mode is disabled; restart with --enable-delegate" }))));
+                };
+                let tools = state.manager.task_tools.read().expect("task_tools lock")
+                    .get(&id).cloned().unwrap_or_else(|| state.manager.current_tools());
+                bus.append_instruction(&id, &instruction, |task| tools.task_payload(task, false).map(drop))
+                    .map(Json)
+                    .map_err(|error| (task_bus_status(&error), Json(json!({ "error": error.to_string() }))))
+            }),
+        )
+        .route(
+            "/local/tasks/{id}/browser",
+            post(|State(state): State<LocalAppState>, AxumPath(id): AxumPath<String>, Json(observation): Json<gemlatch::task_bus::BrowserObservation>| async move {
+                let Some(bus) = state.server.task_bus() else {
+                    return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "delegate mode is disabled; restart with --enable-delegate" }))));
+                };
+                bus.record_browser_observation(&id, observation)
+                    .map(|()| Json(json!({"updated": true})))
+                    .map_err(|error| (task_bus_status(&error), Json(json!({ "error": error.to_string() }))))
+            }),
+        )
+        .route(
+            "/local/tasks/{id}/dispatch",
+            post(|State(state): State<LocalAppState>, AxumPath(id): AxumPath<String>, Json(phase): Json<gemlatch::task_bus::DispatchPhase>| async move {
+                let Some(bus) = state.server.task_bus() else {
+                    return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "delegate mode is disabled; restart with --enable-delegate" }))));
+                };
+                bus.record_dispatch_phase(&id, phase)
+                    .map(|()| Json(json!({"updated": true})))
+                    .map_err(|error| (task_bus_status(&error), Json(json!({ "error": error.to_string() }))))
             }),
         )
         .route(

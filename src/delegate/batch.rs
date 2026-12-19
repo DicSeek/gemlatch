@@ -297,6 +297,10 @@ pub struct BatchTaskItem {
     pub auto_context: Option<bool>,
     #[serde(default)]
     pub estimated_duration_ms: Option<u64>,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub ego_space: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1266,6 +1270,13 @@ pub(super) fn validate_and_plan_manifest(
         item.auto_context = Some(auto_context);
 
         let mut inlined_item = item.clone();
+        if let Some(space) = &item.ego_space {
+            let space = space.trim();
+            if space.is_empty() || space.len() > 120 || space.chars().any(char::is_control) {
+                return Err(format!("task {label} has an invalid ego_space"));
+            }
+            inlined_item.ego_space = Some(space.to_owned());
+        }
         inlined_item.id = Some(label.clone());
         inlined_item.prompt = Some(prompt.clone());
         inlined_item.task_file = None;
@@ -2047,10 +2058,13 @@ async fn reconcile_resume_checkpoint(
                         use crate::task_bus::TaskStatus;
                         let blocked_before_send = cp_item.send_phase == "not_sent"
                             && matches!(cp_item.status.as_str(), "needs_human" | "rate_limited")
-                            && matches!(
+                            && (matches!(
                                 env.task.status,
                                 TaskStatus::NeedsHuman | TaskStatus::RateLimited
-                            )
+                            ) || (env.task.status == TaskStatus::Cancelled
+                                && env.task.claimed_at.is_none()
+                                && env.task.dispatch_phase
+                                    == Some(crate::task_bus::DispatchPhase::NotSent)))
                             && env.delegate_report.as_ref().is_none_or(|report| {
                                 report.send_phase.as_deref() == Some("not_sent")
                                     && report
@@ -2131,7 +2145,7 @@ async fn reconcile_resume_checkpoint(
 
         let safe_to_requeue = matches!(
             cp_item.status.as_str(),
-            "queued" | "skipped" | "paused" | "preparing"
+            "queued" | "skipped" | "paused" | "preparing" | "rate_limited"
         ) && cp_item.send_phase == "not_sent"
             && cp_item.task_id.is_none();
         if safe_to_requeue {
@@ -2763,6 +2777,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                     candidates.push(idx);
                 }
                 order_ready_candidates(&mut candidates, &estimates, &dependents);
+                candidates.sort_by_key(|&idx| std::cmp::Reverse(plan.tasks[idx].item.priority));
                 let mut ready = Vec::with_capacity(slots);
                 for idx in candidates {
                     if ready.len() == slots {
@@ -2837,22 +2852,31 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                     item_opts.dispatch_paused = Some(dispatch_paused.clone());
                     let is_managed = item_opts.managed.is_some();
                     let queue_wait_ms = started.elapsed().as_millis() as u64;
-                    join_set.spawn(async move {
-                        let item_started = Instant::now();
-                        let outcome = if is_managed {
-                            Box::pin(run_managed_foreground(item_opts)).await
-                        } else {
-                            Box::pin(execute_delegate_internal(item_opts)).await
-                        };
-                        WorkerJoinOutput {
-                            idx,
-                            outcome,
-                            elapsed_ms: item_started.elapsed().as_millis() as u64,
-                            queue_wait_ms,
-                            prompt_truncated_bytes,
-                            model_source,
-                        }
-                    });
+                    let ego_space = task
+                        .item
+                        .ego_space
+                        .as_deref()
+                        .map(str::trim)
+                        .map(str::to_owned);
+                    join_set.spawn(crate::ego_bridge::TASK_EGO_SPACE.scope(
+                        ego_space,
+                        async move {
+                            let item_started = Instant::now();
+                            let outcome = if is_managed {
+                                Box::pin(run_managed_foreground(item_opts)).await
+                            } else {
+                                Box::pin(execute_delegate_internal(item_opts)).await
+                            };
+                            WorkerJoinOutput {
+                                idx,
+                                outcome,
+                                elapsed_ms: item_started.elapsed().as_millis() as u64,
+                                queue_wait_ms,
+                                prompt_truncated_bytes,
+                                model_source,
+                            }
+                        },
+                    ));
                 }
             }
 

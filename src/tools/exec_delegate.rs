@@ -102,6 +102,11 @@ impl AgentTools {
             "base_head": task.base_head,
             "protocol_reminder": protocol_parts.join("\n")
         });
+        if !task.instructions.is_empty() {
+            payload["appended_instructions"] = serde_json::json!(task.instructions.iter().map(|instruction| {
+                serde_json::json!({"index": instruction.index, "text": self.redactor().redact(TextKind::Source, &instruction.text)})
+            }).collect::<Vec<_>>());
+        }
         if let Some(nonce) = &task.nonce {
             payload["nonce"] = serde_json::Value::String(nonce.clone());
         }
@@ -428,6 +433,20 @@ impl AgentTools {
             .as_ref()
             .ok_or_else(|| problem("delegate task bus is not enabled"))?;
         let task = bus.get_task(&args.task_id)?.task;
+        if args.status == ReportStatus::Completed
+            && !task.status.is_terminal()
+            && task
+                .instructions
+                .iter()
+                .any(|instruction| instruction.delivered_at.is_none())
+        {
+            return Ok(serde_json::json!({
+                "recorded": false,
+                "task_id": task.task_id,
+                "reason": "appended_instructions_pending",
+                "next_action": "Call get_pending_task with the same task_id, implement its appended instructions, then report completion again."
+            }).to_string());
+        }
         let mut redacted = 0;
         let mut sanitized = serde_json::json!({
             "summary": args.summary,

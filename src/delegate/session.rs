@@ -157,10 +157,14 @@ pub(super) fn classify_dom_error(err: DomError) -> DelegateError {
             .find(|label| crate::gemini_dom::has_model_limit_marker(label))
     {
         let clean = crate::gemini_dom::clean_limit_label(label);
-        return DelegateError::new(
+        let mut error = DelegateError::new(
             DelegateErrorKind::RateLimited,
             format!("{err} (quota limit: {clean})"),
-        );
+        )
+        .with_send_phase("not_sent");
+        error.retry_after_sec =
+            crate::gemini_dom::model_limit_retry_after_sec(&clean, &jiff::ZonedDateTime::now());
+        return error;
     }
     let kind = match &err {
         DomError::UiModeMismatch { .. }
@@ -379,10 +383,16 @@ pub(super) async fn select_or_open_leased_tab(
         .collect();
     if let Some(requested_url) = tab_url {
         let mut matched_any = false;
-        for found in pages
+        let matches: Vec<_> = pages
             .iter()
             .filter(|t| gemini_tab_urls_match(&t.url, requested_url))
-        {
+            .collect();
+        if matches.len() > 1 && matches.iter().any(|t| t.id.starts_with("ego://")) {
+            return Err(
+                "multiple ego tabs match --tab-url; keep one tab for that conversation".into(),
+            );
+        }
+        for found in matches {
             matched_any = true;
             match CdpTargetLease::try_acquire(cdp_port, &found.id, task_id, batch_id, ttl_sec) {
                 Ok(Some(lease)) => return Ok(((*found).clone(), true, false, lease)),
@@ -409,6 +419,12 @@ pub(super) async fn select_or_open_leased_tab(
                 .collect();
             // A target id is only a preference among tabs with the correct conversation.
             matches.sort_by_key(|tab| tab.id != sess.target_id);
+            if matches.len() > 1 && matches.iter().any(|tab| tab.id.starts_with("ego://")) {
+                if matches[0].id != sess.target_id {
+                    return Err("multiple ego tabs match the previous conversation and the saved target is absent".into());
+                }
+                matches.truncate(1);
+            }
             for found in matches {
                 matched_any = true;
                 match CdpTargetLease::try_acquire(cdp_port, &found.id, task_id, batch_id, ttl_sec) {
@@ -471,8 +487,9 @@ pub(super) async fn select_or_open_leased_tab(
     // when it is idle and has no draft typed by the user.
     if let Some(sess) = reuse_session
         && let Some(found) = pages.iter().find(|t| {
-            t.id == sess.target_id
-                || (!sess.chat_url.is_empty() && gemini_tab_urls_match(&t.url, &sess.chat_url))
+            !t.id.starts_with("ego://")
+                && (t.id == sess.target_id
+                    || (!sess.chat_url.is_empty() && gemini_tab_urls_match(&t.url, &sess.chat_url)))
         })
         && let Ok(Some(lease)) =
             CdpTargetLease::try_acquire(cdp_port, &found.id, task_id, batch_id, ttl_sec)
@@ -609,9 +626,20 @@ async fn confirm_remote(
     ))
 }
 
+pub(super) fn named_ego_session() -> bool {
+    crate::ego_bridge::driver_mode() != "cdp"
+        && crate::ego_bridge::ego_space_name() != crate::ego_bridge::DEFAULT_EGO_SPACE
+}
+
 fn session_path(root: &Path) -> Option<PathBuf> {
     let trash = root.join(".mcp-trash");
-    let file = root.join(SESSION_REL_PATH);
+    let file = if named_ego_session() {
+        let space = crate::ego_bridge::ego_space_name();
+        let digest = super::cdp_lease::sha256_hex(&space);
+        trash.join(format!("delegate-session-{digest}.json"))
+    } else {
+        root.join(SESSION_REL_PATH)
+    };
     for p in [&trash, &file] {
         if fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
             return None;
@@ -674,5 +702,8 @@ pub(super) fn save_session_for_task(
         .map_err(|e| e.to_string())?;
     temp.as_file().sync_all().map_err(|e| e.to_string())?;
     temp.persist(&path).map_err(|e| e.error.to_string())?;
+    if named_ego_session() {
+        save_session(root, session)?;
+    }
     Ok(())
 }

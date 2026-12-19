@@ -35,18 +35,15 @@ function takeoverCode(e) {
   return null;
 }
 
-// A page(label) handle does not prove the label still exists. A handback can
-// leave a single page under another label, which is safe to reuse.
-function workingLabel(tabs) {
-  if (tabs.some(({ label }) => label === "p1")) return "p1";
-  if (tabs.length === 0) return null;
-  if (tabs.length === 1 && tabs[0].label) return tabs[0].label;
-  throw new Error("cannot identify the GemLatch working page; leave just the intended tab in the task space and retry");
+function describeTabs(tabs) {
+  return tabs.filter((tab) => tab.label && tab.targetId)
+    .map(({targetId, title, url}) => ({targetId, title: title || "", url: url || ""}));
 }
 
-async function resolvePage(task) {
-  const label = workingLabel(await task.tabs());
-  return label ? task.page(label) : task.newPage();
+async function resolvePage(task, targetId) {
+  const matches = (await task.tabs()).filter((tab) => tab.targetId === targetId && tab.label);
+  if (matches.length !== 1) throw new Error("the selected ego target is no longer available");
+  return task.page(matches[0].label);
 }
 
 async function findTask() {
@@ -152,7 +149,7 @@ async function executeState(page, state, args) {
 // findTask/resolvePage: it must never claim the space back or create a new one.
 // Only releases while the agent still owns the space; a user takeover or an
 // already-released space is reported, never disturbed.
-async function runFinish(args) {
+async function runFinish() {
   const spaces = await listTaskSpaces();
   const entry = spaces.find((s) => s.name === SPACE);
   if (!entry) return { released: false, reason: "space_absent" };
@@ -163,15 +160,9 @@ async function runFinish(args) {
   if (ownership === "user") {
     return { released: false, reason: "already_released" };
   }
-  let keep = Array.isArray(args.keep)
-    ? args.keep.filter((label) => typeof label === "string")
-    : [];
   try {
     const task = await useTaskSpace(SPACE);
-    if (keep.length === 1 && keep[0] === "p1") {
-      const label = workingLabel(await task.tabs());
-      keep = label ? [label] : [];
-    }
+    const keep = (await task.tabs()).map(({label}) => label).filter(Boolean);
     await task.finish({ keep });
     return { released: true, keep };
   } catch (e) {
@@ -186,13 +177,28 @@ async function runFinish(args) {
 async function main() {
   const state = String(cfg.state || "");
   if (state === "finish") {
-    writeFileSync(OUT, JSON.stringify({ ok: true, value: await runFinish(cfg.args || {}) }));
+    writeFileSync(OUT, JSON.stringify({ ok: true, value: await runFinish() }));
     process.exit(0);
   }
-  const page = await resolvePage(await findTask());
+  const args = cfg.args || {};
   let value;
   try {
-    value = await executeState(page, state, cfg.args || {});
+    const task = await findTask();
+    if (state === "ping") {
+      value = "pong";
+    } else if (state === "list") {
+      value = describeTabs(await task.tabs());
+    } else if (state === "open") {
+      const before = new Set((await task.tabs()).map(({targetId}) => targetId));
+      const page = await task.newPage();
+      await executeState(page, "goto", args);
+      const created = describeTabs(await task.tabs()).filter(({targetId}) => !before.has(targetId));
+      if (created.length !== 1) throw new Error("cannot identify the new ego target");
+      value = created[0];
+    } else {
+      const page = await resolvePage(task, args.targetId);
+      value = await executeState(page, state, args);
+    }
   } catch (e) {
     // User takeover blocks browser-modifying ops mid-state; surface a stable
     // code so the Rust side can fail fast with a clear reason.

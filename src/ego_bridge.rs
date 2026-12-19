@@ -34,13 +34,15 @@ const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(30);
 static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const DEFAULT_EGO_SPACE: &str = "GemLatch";
-/// The ego task-space page label all CDP traffic is routed through.
-pub const EGO_PAGE_LABEL: &str = "p1";
-/// Synthetic CDP target id used for the ego task-space page. Stable so the
-/// cross-process lease system and delegate session reuse keep working.
-pub const EGO_TARGET_ID: &str = "ego-task-p1";
+
+tokio::task_local! {
+    pub(crate) static TASK_EGO_SPACE: Option<String>;
+}
 
 pub fn ego_space_name() -> String {
+    if let Ok(Some(space)) = TASK_EGO_SPACE.try_with(Clone::clone) {
+        return space;
+    }
     std::env::var("GEMLATCH_EGO_SPACE")
         .ok()
         .map(|s| s.trim().to_owned())
@@ -58,6 +60,9 @@ fn parse_driver_mode(raw: Option<&str>) -> &'static str {
 
 /// `GEMLATCH_BROWSER_DRIVER`: `auto` (default), `cdp`, or `ego`.
 pub fn driver_mode() -> String {
+    if TASK_EGO_SPACE.try_with(Option::is_some).unwrap_or(false) {
+        return "ego".into();
+    }
     parse_driver_mode(std::env::var("GEMLATCH_BROWSER_DRIVER").ok().as_deref()).to_owned()
 }
 
@@ -402,36 +407,30 @@ pub async fn run_state_in_space(
 /// Hand the ego task space back to the user after delegate work ends
 /// (`task.finish`). Keeps the working page alive for reuse and inspection.
 pub async fn release_space() -> Result<Value, String> {
-    run_state(
-        "finish",
-        json!({ "keep": [EGO_PAGE_LABEL] }),
-        Duration::from_secs(60),
-    )
-    .await
-}
-
-/// Fetch the current page URL of the ego task-space page.
-pub async fn current_page_url(space: &str) -> Result<String, String> {
-    let value = run_state_in_space(space, "url", json!({}), Duration::from_secs(20)).await?;
-    Ok(value.as_str().unwrap_or_default().to_owned())
-}
-
-/// Navigate the ego task-space page to a URL (used by the ego driver's
-/// `open_tab` implementation).
-pub async fn navigate_page(space: &str, url: &str) -> Result<(), String> {
-    run_state_in_space(
-        space,
-        "goto",
-        json!({ "url": url }),
-        Duration::from_secs(40),
-    )
-    .await
-    .map(|_| ())
+    run_state("finish", json!({}), Duration::from_secs(60)).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn concurrent_batch_futures_keep_their_own_ego_spaces() {
+        let first = TASK_EGO_SPACE.scope(Some("Android".into()), async {
+            tokio::task::yield_now().await;
+            assert_eq!(driver_mode(), "ego");
+            ego_space_name()
+        });
+        let second = TASK_EGO_SPACE.scope(Some("AI search".into()), async {
+            tokio::task::yield_now().await;
+            assert_eq!(driver_mode(), "ego");
+            ego_space_name()
+        });
+        assert_eq!(
+            tokio::join!(first, second),
+            ("Android".into(), "AI search".into())
+        );
+    }
 
     #[test]
     fn file_url_encodes_spaces_and_keeps_drive_colon() {

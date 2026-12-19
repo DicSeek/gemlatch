@@ -15,7 +15,9 @@ use crate::gemini_dom::{
 use crate::local_http::{LocalHttpError, get_json, post_json};
 use crate::redact::{Redactor, TextKind};
 use crate::sandbox::{ReadRootSpec, strip_verbatim_prefix};
-use crate::task_bus::{McpHeartbeat, ReportStatus, TaskStatus, TaskTemplate, result_delimiters};
+use crate::task_bus::{
+    BrowserObservation, McpHeartbeat, ReportStatus, TaskStatus, TaskTemplate, result_delimiters,
+};
 use tokio_util::sync::CancellationToken;
 
 use super::attach::{AttachmentPolicy, WorkspaceInfoResponse, resolve_attachments};
@@ -33,7 +35,8 @@ use super::session::{
     WebSessionMeta, cancel_remote, classify_dom_error, classify_http_error, finalize_remote,
     gemini_tab_urls_match, is_fresh_gemini_app_url, is_gemini_host_url,
     is_specific_gemini_chat_url, load_session, load_session_for_task,
-    maybe_update_session_chat_url, save_session, save_session_for_task, select_or_open_leased_tab,
+    maybe_update_session_chat_url, named_ego_session, save_session, save_session_for_task,
+    select_or_open_leased_tab,
 };
 use super::{
     DelegateError, DelegateErrorKind, DelegateOptions, EXIT_NEEDS_HUMAN, EXIT_REVIEW_REJECTED,
@@ -307,12 +310,21 @@ impl DelegatePage<'_> {
         )
         .await
         {
-            self.observe_chat_url(
+            let pending = self.web_meta.send_phase.as_deref() == Some("send_state_unknown");
+            let bound = self.observe_chat_url(
                 &probe.url,
                 probe.last_user_task_id.as_deref(),
                 session,
                 last_saved_url,
             );
+            if pending && bound {
+                let _ = record_dispatch_phase(
+                    self.opts.port,
+                    self.task_id,
+                    crate::task_bus::DispatchPhase::Sent,
+                )
+                .await;
+            }
         }
     }
 }
@@ -337,7 +349,10 @@ impl PreparedDelegate {
             if self.opts.allow_concurrent {
                 self.workspace_root
                     .as_deref()
-                    .and_then(|root| load_session_for_task(root, &self.submitted.task_id))
+                    .and_then(|root| {
+                        load_session_for_task(root, &self.submitted.task_id)
+                            .or_else(|| named_ego_session().then(|| load_session(root)).flatten())
+                    })
                     .map(|session| session.chat_url)
                     .unwrap_or_else(|| super::GEMINI_APP_URL.into())
             } else {
@@ -374,6 +389,19 @@ fn paused_before_send() -> DelegateError {
         "batch paused before dispatch",
     )
     .with_send_phase("not_sent")
+}
+
+async fn record_dispatch_phase(
+    port: u16,
+    task_id: &str,
+    phase: crate::task_bus::DispatchPhase,
+) -> Result<(), DelegateError> {
+    let path = format!("/local/tasks/{task_id}/dispatch");
+    match post_json::<Value>(port, &path, &json!(phase), Duration::from_secs(8)).await {
+        Ok(_) => Ok(()),
+        Err(LocalHttpError::HttpStatus { status: 404, body }) if body.trim().is_empty() => Ok(()),
+        Err(err) => Err(classify_http_error(&err, "persisting task dispatch phase")),
+    }
 }
 
 async fn patch_batch_item(
@@ -631,7 +659,9 @@ pub(super) async fn prepare_delegate(
             .as_ref()
             .map_err(|err| classify_http_error(err, "failed to fetch workspace policy"))?;
         let policy = AttachmentPolicy {
-            workspace_root: PathBuf::from(&ws_info.root),
+            workspace_root: workspace_root
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(&ws_info.root)),
             read_roots: ws_info
                 .read_roots
                 .iter()
@@ -662,14 +692,31 @@ pub(super) async fn prepare_delegate(
     )
     .await
     {
-        return Err(DelegateError::new(
+        let mut error = DelegateError::new(
             DelegateErrorKind::RateLimited,
             format!(
                 "Gemini Web model {} quota limit detected: {}; no new chat was started",
                 opts.web_model_candidates.join(", "),
                 limit_label
             ),
-        ));
+        )
+        .with_send_phase("not_sent");
+        error.retry_after_sec = crate::gemini_dom::model_limit_retry_after_sec(
+            &limit_label,
+            &jiff::ZonedDateTime::now(),
+        );
+        if let (Some(retry), [model]) =
+            (error.retry_after_sec, opts.web_model_candidates.as_slice())
+        {
+            let _ = post_json::<Value>(
+                opts.port,
+                "/local/models/cooldowns",
+                &json!({"model": model, "retry_after_sec": retry}),
+                Duration::from_secs(2),
+            )
+            .await;
+        }
+        return Err(error);
     }
 
     let mode = if opts.continue_chat {
@@ -918,9 +965,10 @@ pub(super) async fn execute_prepared(
 
     let session = if opts.continue_chat {
         let loaded = match task_scoped {
-            Some(tid) => workspace_root
-                .as_deref()
-                .and_then(|root| load_session_for_task(root, tid)),
+            Some(tid) => workspace_root.as_deref().and_then(|root| {
+                load_session_for_task(root, tid)
+                    .or_else(|| named_ego_session().then(|| load_session(root)).flatten())
+            }),
             None => workspace_root.as_deref().and_then(load_session),
         };
         match opts.tab_url.as_deref() {
@@ -1196,6 +1244,14 @@ pub(super) async fn execute_prepared(
             ));
         }
         Some(Err(StartError::Delegate(mut err))) => {
+            if page.web_meta.send_phase.is_none() || err.send_phase.as_deref() == Some("not_sent") {
+                let _ = record_dispatch_phase(
+                    opts.port,
+                    &task_id,
+                    crate::task_bus::DispatchPhase::NotSent,
+                )
+                .await;
+            }
             if super::batch::is_blocking_batch_exit(err.kind.exit_code())
                 && let Some(pause) = &opts.dispatch_paused
             {
@@ -1315,6 +1371,13 @@ impl DelegatePage<'_> {
             validated_attachments,
             ..
         } = self;
+        record_dispatch_phase(
+            opts.port,
+            task_id,
+            crate::task_bus::DispatchPhase::Preparing,
+        )
+        .await
+        .map_err(|error| StartError::Delegate(error.with_send_phase("not_sent")))?;
         let required_chat = opts.tab_url.as_deref().or_else(|| {
             opts.continue_chat
                 .then(|| session.map(|saved| saved.chat_url.as_str()))
@@ -1630,6 +1693,9 @@ impl DelegatePage<'_> {
         {
             return Err(StartError::Delegate(paused_before_send()));
         }
+        record_dispatch_phase(opts.port, task_id, crate::task_bus::DispatchPhase::Sending)
+            .await
+            .map_err(|error| StartError::Delegate(error.with_send_phase("not_sent")))?;
         web_meta.send_phase = Some("sending".into());
         let delivered = submit_prepared_prompt(cdp, selectors, &prepared).await;
         if let Ok(url) = &delivered {
@@ -1639,6 +1705,12 @@ impl DelegatePage<'_> {
         if let Err(err) = delivered {
             if matches!(err, DomError::DispatchBlocked(_)) {
                 web_meta.send_phase = Some("not_sent".into());
+                let _ = record_dispatch_phase(
+                    opts.port,
+                    task_id,
+                    crate::task_bus::DispatchPhase::NotSent,
+                )
+                .await;
                 let _ =
                     patch_batch_item(opts, None, None, None, Some("not_sent"), None, None).await;
                 return Err(StartError::Delegate(
@@ -1646,6 +1718,12 @@ impl DelegatePage<'_> {
                 ));
             }
             web_meta.send_phase = Some("send_state_unknown".into());
+            let _ = record_dispatch_phase(
+                opts.port,
+                task_id,
+                crate::task_bus::DispatchPhase::SendStateUnknown,
+            )
+            .await;
             let _ = patch_batch_item(
                 opts,
                 None,
@@ -1665,6 +1743,8 @@ impl DelegatePage<'_> {
             return Ok(baseline);
         }
         web_meta.send_phase = Some("sent".into());
+        let _ =
+            record_dispatch_phase(opts.port, task_id, crate::task_bus::DispatchPhase::Sent).await;
         let _ = patch_batch_item(opts, None, None, None, Some("sent"), None, None).await;
         Ok(baseline)
     }
@@ -1895,6 +1975,12 @@ impl AcceptanceDeadline {
     }
 }
 
+fn keep_observing_after_browser_error(error: &DomError) -> bool {
+    matches!(error, DomError::Cdp(error) if error.is_connection_fault()
+        || matches!(error, crate::cdp::CdpError::Ego(detail)
+            if crate::ego_bridge::is_user_in_control_error(detail)))
+}
+
 async fn watchdog_loop(
     mut page: DelegatePage<'_>,
     mut baseline: ReplyBaseline,
@@ -1912,6 +1998,8 @@ async fn watchdog_loop(
     let mut stability = ReplyStability::default();
     let mut saved_partial_reply: Option<String> = None;
     let mut nudge_deadline: Option<Instant> = None;
+    let mut instruction_follow_up_attempted = false;
+    let mut last_browser_observation = None;
     let mut last_envelope: Option<TaskEnvelope> = None;
     let mut round_deadline = deadline.execution;
 
@@ -2043,6 +2131,12 @@ async fn watchdog_loop(
         });
 
         if receipt_pending && bound_probe {
+            let _ = record_dispatch_phase(
+                page.opts.port,
+                page.task_id,
+                crate::task_bus::DispatchPhase::Sent,
+            )
+            .await;
             let _ = patch_batch_item(page.opts, None, None, None, Some("sent"), None, None).await;
         }
 
@@ -2074,6 +2168,37 @@ async fn watchdog_loop(
                 build_final_report(&page.report_context(Some(&env)), status, reply, None).await,
             );
         }
+        let browser_observation = match &probe_res {
+            Ok(probe) if bound_probe => Some(BrowserObservation {
+                generating: probe.value.generating,
+                user_in_control: false,
+                model: probe.value.web_model.clone(),
+            }),
+            Err(DomError::Cdp(crate::cdp::CdpError::Ego(detail)))
+                if crate::ego_bridge::is_user_in_control_error(detail) =>
+            {
+                Some(BrowserObservation {
+                    generating: false,
+                    user_in_control: true,
+                    model: page.web_meta.web_model.clone(),
+                })
+            }
+            _ => None,
+        };
+        if let Some(observation) = browser_observation
+            && last_browser_observation.as_ref() != Some(&observation)
+        {
+            let path = format!("/local/tasks/{}/browser", page.task_id);
+            let _ = post_json::<Value>(
+                page.opts.port,
+                &path,
+                &json!(observation),
+                Duration::from_millis(800),
+            )
+            .await;
+            last_browser_observation = Some(observation);
+        }
+
         let now = Instant::now();
         let effective_deadline = deadline.observe(
             now,
@@ -2095,7 +2220,7 @@ async fn watchdog_loop(
 
         let probe = match probe_res {
             Ok(probe) => probe,
-            Err(_) if receipt_pending => {
+            Err(err) if receipt_pending || keep_observing_after_browser_error(&err) => {
                 sleep_remainder(iter_started, Duration::from_millis(500)).await;
                 continue;
             }
@@ -2123,6 +2248,15 @@ async fn watchdog_loop(
         // long `--continue` chat can hold `reply_count == baseline_replies` after a new reply
         // replaced the oldest one. Treat a changed last-reply fingerprint or length as a new
         // reply as well.
+        let instructions_pending = envelope.is_some_and(|env| {
+            env.task
+                .instructions
+                .iter()
+                .any(|item| item.delivered_at.is_none())
+        });
+        if !instructions_pending {
+            instruction_follow_up_attempted = false;
+        }
         let has_new_reply = (probe.reply_count > baseline_replies
             || (probe.reply_count > 0
                 && (probe.last_reply_fingerprint != baseline_fingerprint
@@ -2146,6 +2280,38 @@ async fn watchdog_loop(
             continue;
         }
 
+        if instructions_pending {
+            if !instruction_follow_up_attempted
+                && let Some(guard) = page.acquire_follow_up_guard().await
+            {
+                instruction_follow_up_attempted = true;
+                let nudge = format!(
+                    "There are new requirements for task_id=\"{}\". Call get_pending_task for this exact ID, handle the appended instructions and then complete the same task.",
+                    page.task_id
+                );
+                let outcome =
+                    send_follow_up(&page.cdp, page.selectors, &nudge, &page.current_url).await;
+                guard.release_after_send(page.opts.launch_stagger_ms).await;
+                if let Err(DomError::ApprovalRequired {
+                    url,
+                    last_reply_preview,
+                }) = outcome
+                    && page.observe_chat_url(&url, None, session, last_saved_url)
+                {
+                    return Ok(page
+                        .finish_human(envelope, HumanBlock::ApprovalCard, &last_reply_preview)
+                        .await);
+                }
+                baseline = ReplyBaseline::from(&probe);
+                baseline_replies = baseline.replies;
+                baseline_fingerprint = baseline.fingerprint;
+                baseline_last_len = baseline.last_len;
+                stability.reset_idle();
+            }
+            sleep_remainder(iter_started, Duration::from_millis(500)).await;
+            continue;
+        }
+
         if read_only {
             let Some(nonce) = nonce else {
                 sleep_remainder(
@@ -2166,6 +2332,10 @@ async fn watchdog_loop(
             .await
             {
                 Ok(Ok(observation)) => observation,
+                Ok(Err(err)) if keep_observing_after_browser_error(&err) => {
+                    sleep_remainder(iter_started, Duration::from_millis(500)).await;
+                    continue;
+                }
                 Ok(Err(err)) => return Err(page.cdp_monitor_error(err).await),
                 Err(_) => continue,
             };

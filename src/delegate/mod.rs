@@ -473,6 +473,31 @@ pub async fn run_task_status(port: u16, task_id: Option<&str>) -> i32 {
     }
 }
 
+pub async fn run_task_append(port: u16, task_id: &str, instruction: &str) -> i32 {
+    if let Err(error) = crate::runtime_state::validate_task_id(task_id) {
+        eprintln!("gemlatch task append: {error}");
+        return 1;
+    }
+    let path = format!("/local/tasks/{task_id}/instructions");
+    match post_json::<Value>(
+        port,
+        &path,
+        &serde_json::json!(instruction),
+        Duration::from_secs(5),
+    )
+    .await
+    {
+        Ok(receipt) => {
+            println!("{receipt}");
+            0
+        }
+        Err(error) => {
+            eprintln!("gemlatch task append: {error}");
+            1
+        }
+    }
+}
+
 pub async fn run_task_cancel(port: u16, task_id: &str, abort_inflight: bool) -> i32 {
     let path = format!("/local/tasks/{task_id}/cancel");
     match post_json::<Value>(

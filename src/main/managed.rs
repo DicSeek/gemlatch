@@ -766,7 +766,10 @@ impl WorkspaceManager {
         };
         Ok(json!({
             "task": snapshot.task, "mcp_heartbeat": snapshot.mcp_heartbeat,
-            "seq": snapshot.seq, "ledger_summary": ledger_summary, "delegate_report": report
+            "seq": snapshot.seq, "ledger_summary": ledger_summary, "delegate_report": report,
+            "activity": snapshot.activity(),
+            "worker_claimed": snapshot.task.claimed_at.is_some(),
+            "acceptance_passed": snapshot.task.report.as_ref().and_then(|report| report.acceptance_passed)
         }))
     }
 
@@ -1529,15 +1532,108 @@ async fn launch_batch_scheduler(
     let monitor_runtime = runtime.clone();
     let monitor_batch_id = batch_id.to_owned();
     let scheduler_launches = state.batch_scheduler_launches.clone();
-    let monitor_key = monitor_batch_id.clone();
+    let gateway_port = state.port;
     tokio::spawn(async move {
-        monitor_batch_scheduler(child, monitor_runtime, monitor_batch_id, log_path).await;
+        let mut child = child;
+        let mut last_resume = None;
+        loop {
+            monitor_batch_scheduler(
+                child,
+                monitor_runtime.clone(),
+                monitor_batch_id.clone(),
+                log_path.clone(),
+            )
+            .await;
+            match resume_after_cooldown(
+                &monitor_runtime,
+                &monitor_batch_id,
+                gateway_port,
+                cdp_port,
+                &log_path,
+                last_resume,
+            )
+            .await
+            {
+                Some((next, deadline)) => {
+                    child = next;
+                    last_resume = Some(deadline);
+                }
+                None => break,
+            }
+        }
         scheduler_launches
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&monitor_key);
+            .remove(&monitor_batch_id);
     });
     Ok(())
+}
+
+fn automatic_cooldown_deadline(checkpoint: &BatchCheckpoint) -> Option<u64> {
+    if checkpoint.status != "paused" || checkpoint.paused_reason.as_deref() != Some("rate_limited")
+    {
+        return None;
+    }
+    checkpoint
+        .items
+        .iter()
+        .any(|item| {
+            item.status == "rate_limited"
+                && item.send_phase == "not_sent"
+                && item.retained_worktree.is_none()
+        })
+        .then_some(checkpoint.cooldown_until_unix)
+        .flatten()
+}
+
+async fn resume_after_cooldown(
+    runtime: &RuntimeState,
+    batch_id: &str,
+    gateway_port: u16,
+    cdp_port: u16,
+    log_path: &Path,
+    last_resume: Option<u64>,
+) -> Option<(std::process::Child, u64)> {
+    let checkpoint = runtime.batch_progress(batch_id).ok()??;
+    let deadline = automatic_cooldown_deadline(&checkpoint)?;
+    if last_resume.is_some_and(|attempted| deadline <= attempted) {
+        return None;
+    }
+    let delay = deadline.saturating_sub(gemlatch::runtime_state::unix_now());
+    tokio::time::sleep(Duration::from_secs(delay.max(1))).await;
+    let _update = runtime.batch_update.lock().await;
+    let current = runtime.batch_progress(batch_id).ok()??;
+    if current.revision != checkpoint.revision
+        || automatic_cooldown_deadline(&current) != Some(deadline)
+    {
+        return None;
+    }
+    match spawn_batch_scheduler(batch_id, gateway_port, cdp_port, log_path) {
+        Ok(child) => Some((child, deadline)),
+        Err(error) => {
+            eprintln!("could not resume batch {batch_id} after model cooldown: {error}");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cooldown_only_automatically_retries_an_unsent_rate_limit() {
+    let mut checkpoint = BatchCheckpoint {
+        status: "paused".into(),
+        paused_reason: Some("rate_limited".into()),
+        cooldown_until_unix: Some(100),
+        items: vec![gemlatch::runtime_state::BatchCheckpointItem {
+            status: "rate_limited".into(),
+            send_phase: "not_sent".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert_eq!(automatic_cooldown_deadline(&checkpoint), Some(100));
+    checkpoint.items[0].send_phase = "send_state_unknown".into();
+    assert_eq!(automatic_cooldown_deadline(&checkpoint), None);
 }
 
 fn valid_batch_token(token: &str) -> bool {
