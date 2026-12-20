@@ -1535,7 +1535,9 @@ async fn a_bound_approval_waits_and_finishes_on_the_original_task() {
             let task: Value = get_json(port, &format!("/local/tasks/{id}"), Duration::from_secs(2))
                 .await
                 .unwrap();
-            if task["activity"] == "approval_waiting" {
+            if task["activity"] == "approval_waiting"
+                && task["task"]["browser_observation"]["approval"]["card"]["tool"].is_string()
+            {
                 assert_eq!(
                     task["task"]["browser_observation"]["approval"]["card"]["tool"],
                     "shell_exec"
@@ -1808,7 +1810,11 @@ async fn deferred_build_resumes_original_acceptance_only_once() {
     let until = Instant::now() + Duration::from_secs(12);
     loop {
         let task: Value = get_json(gateway.port, &path, timeout).await.unwrap();
-        if task["task"]["recovered_chat_url"].is_string() {
+        if task["task"]["recovered_chat_url"].is_string()
+            && task["task"]["browser_observation"]["generating"] == false
+            && task["task"]["browser_observation"]["user_in_control"] == false
+            && task["mcp_heartbeat"]["in_flight_calls"] == 0
+        {
             assert_eq!(task["task"]["task_id"], id);
             assert_eq!(task["task"]["acceptance_attempts"], 0);
             break;
