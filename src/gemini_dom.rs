@@ -1112,10 +1112,6 @@ fn canonical_model_name(text: &str) -> Option<&'static str> {
     {
         return Some("Neon");
     }
-    if lower.contains("日常帮助") || lower.contains("日常幫助") || lower.contains("everyday help")
-    {
-        return Some("Helium");
-    }
     if lower.contains("代码和复杂工作")
         || lower.contains("code & complex work")
         || lower.contains("carbon")
@@ -1260,7 +1256,6 @@ async fn locate_model_option_point(
                 if (tokens.some(token => ['hydrogen', '氢', '氫'].includes(token))) return 'hydrogen';
                 if (tokens.some(token => ['helium', '氦'].includes(token))) return 'helium';
                 if (t.includes('更深入的分析') || t.includes('更深入分析') || t.includes('深入分析') || t.includes('deeper analysis') || t.includes('neon')) return 'neon';
-                if (t.includes('日常帮助') || t.includes('日常幫助') || t.includes('everyday help')) return 'helium';
                 if (t.includes('代码和复杂工作') || t.includes('code & complex work') || t.includes('carbon')) return 'carbon';
                 const first = t.split(/\r?\n/).map(s => s.trim()).find(Boolean) || '';
                 if (first === '自动' || first === 'auto' || t.includes('根据需求调整回答') || t.includes('adapts to your needs')) return 'auto';
@@ -2370,13 +2365,14 @@ mod tests {
             Some("Neon")
         );
         assert_eq!(canonical_model_name("Deeper analysis 4 Neon"), Some("Neon"));
-        assert_eq!(canonical_model_name("日常帮助"), Some("Helium"));
+        assert_eq!(canonical_model_name("日常帮助"), None);
         assert_eq!(canonical_model_name("自动"), Some("Auto"));
         assert_eq!(canonical_model_name("代码和复杂工作"), Some("Carbon"));
         assert!(web_model_matches(Some("更深入的分析"), "Neon"));
         assert!(!web_model_matches(Some("更深入的分析"), "Hydrogen"));
         assert!(web_model_matches(Some("自动"), "Auto"));
         assert!(!web_model_matches(Some("日常帮助"), "Neon"));
+        assert!(!web_model_matches(Some("日常帮助"), "Helium"));
         assert!(web_model_matches(Some("日常帮助 氦"), "Helium"));
         assert!(web_model_matches(Some("日常幫助 氦"), "Helium"));
         assert!(web_model_matches(Some("Everyday help Helium"), "氦"));
