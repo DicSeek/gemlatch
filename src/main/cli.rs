@@ -193,6 +193,9 @@ pub(super) struct ChatDeleteArgs {
 /// One-shot detached worker that hands the ego task space back to the user.
 #[derive(Args)]
 pub(super) struct EgoReleaseArgs {
+    /// Reconcile only this task's slot without closing or handing back any browser page.
+    #[arg(long, value_name = "TASK_ID")]
+    pub(super) slot: Option<String>,
     #[arg(long, default_value_t = 0)]
     pub(super) delay_sec: u64,
     /// Local Chrome DevTools Protocol (CDP) port; used only for driver probing.

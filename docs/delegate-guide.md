@@ -99,6 +99,8 @@ gemlatch delegate --task-file .gemlatch/task.md --continue --tab-url "https://ge
 # 4. 查看当前任务状态与 MCP 心跳 / 取消卡死任务
 gemlatch task status --port 3006
 gemlatch task cancel --port 3006 <task_id> --abort-inflight
+# 仅复核指定任务的已关闭页面槽位，不操作任何标签。
+gemlatch ego-release --port 3006 --slot <task_id>
 
 # 5. 查看或热切网关工作区（仅本机回环可用，且要求无活跃任务/飞行中写入）
 gemlatch workspace get --port 3006

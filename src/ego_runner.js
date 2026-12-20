@@ -299,7 +299,9 @@ async function main() {
         const tabs = await task.tabs();
         gone = args.targetId ? !tabs.some(tab => tab.targetId === args.targetId)
           : !tabs.some(tab => tab.openedBy === "agent" && !isOwnedBlank(tab));
-        if (gone && tabs.some(isOwnedBlank)) {
+        if (args.inspectOnly) {
+          gone = Boolean(args.targetId) && gone && !tabs.some(isOwnedBlank);
+        } else if (gone && tabs.some(isOwnedBlank)) {
           if (tabs.some(tab => tab.openedBy === "agent" && !isOwnedBlank(tab))) {
             gone = false;
           } else {

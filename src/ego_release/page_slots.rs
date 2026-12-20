@@ -154,8 +154,24 @@ fn slot_task_terminal(task: &Value) -> bool {
 }
 
 pub(crate) async fn review(port: u16) {
+    review_matching(port, None).await;
+}
+
+/// Reconcile one reservation using read-only browser inspection.
+pub async fn reconcile_slot(port: u16, task_id: &str) -> io::Result<bool> {
+    validate_task_id(task_id)?;
+    review_matching(port, Some(task_id)).await;
+    Ok(!directory(port)
+        .join(format!("{task_id}.json"))
+        .try_exists()?)
+}
+
+async fn review_matching(port: u16, only_task: Option<&str>) {
     let Ok(slots) = slots(port) else { return };
     for (path, slot) in slots {
+        if only_task.is_some_and(|task_id| task_id != slot.task_id) {
+            continue;
+        }
         let response = get_json::<Value>(
             port,
             &format!("/local/tasks/{}", slot.task_id),
@@ -172,16 +188,24 @@ pub(crate) async fn review(port: u16) {
         if !done {
             continue;
         }
-        let Ok(Some(_lock)) = try_space_lock(&slot.space, true) else {
-            continue;
+        let lock = if only_task.is_some() {
+            None
+        } else {
+            match try_space_lock(&slot.space, true) {
+                Ok(lock) => lock,
+                Err(_) => continue,
+            }
         };
+        if lock.is_none() && slot.target.is_none() {
+            continue;
+        }
         if !still_reserved(&path, &slot) {
             continue;
         }
         let probe = run_state_in_space(
             &slot.space,
             "inspectSlot",
-            json!({"targetId": slot.target}),
+            json!({"targetId": slot.target, "inspectOnly": lock.is_none()}),
             Duration::from_secs(10),
         )
         .await;

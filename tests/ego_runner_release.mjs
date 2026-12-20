@@ -221,3 +221,16 @@ test("slot review never discards a retained target, but releases an empty owned 
   assert.deepEqual(result.response.value, { gone: true });
   assert.deepEqual(result.calls, [[]]);
 });
+
+test("busy spaces can release a missing exact target without touching sibling pages", () => {
+  const active = { targetId: "p2", label: "p2", openedBy: "agent", url: chat };
+  const blank = { targetId: "p3", label: "p3", openedBy: "agent", url: "about:blank" };
+  const observe = (tabs, targetId = "p1") => run({
+    state: "inspectSlot", tabs, extraArgs: { targetId, inspectOnly: true },
+  });
+  assert.deepEqual(observe([active]).response.value, { gone: true });
+  assert.deepEqual(observe([active]).calls, []);
+  assert.deepEqual(observe([active], "p2").response.value, { gone: false });
+  assert.deepEqual(observe([active, blank]).response.value, { gone: false });
+  assert.deepEqual(observe([active, blank]).calls, []);
+});

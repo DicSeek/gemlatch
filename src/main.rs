@@ -672,6 +672,15 @@ async fn run_main() {
             std::process::exit(code);
         }
         Some(Commands::EgoRelease(args)) => {
+            if let Some(task_id) = args.slot {
+                let released =
+                    gemlatch::ego_release::page_slots::reconcile_slot(args.port, &task_id).await?;
+                println!(
+                    "{}",
+                    serde_json::json!({"task_id":task_id,"slot_absent":released})
+                );
+                return Ok(());
+            }
             std::process::exit(
                 gemlatch::ego_release::run_release_worker(
                     args.delay_sec,
