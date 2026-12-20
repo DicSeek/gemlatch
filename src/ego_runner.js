@@ -164,7 +164,11 @@ async function runFinish() {
   }
   try {
     const task = await useTaskSpace(SPACE);
-    const keep = (await task.tabs()).map(({label}) => label).filter(Boolean);
+    const tabs = await task.tabs();
+    if (tabs.some(tab => tab.openedBy === "agent" && !isOwnedBlank(tab))) {
+      return { released: false, reason: "agent_task_page_retained" };
+    }
+    const keep = tabs.filter(tab => !isOwnedBlank(tab)).map(({label}) => label).filter(Boolean);
     await task.finish({ keep });
     return { released: true, keep };
   } catch (e) {
@@ -219,7 +223,7 @@ async function closeFinished(args) {
 }
 
 function isOwnedBlank(tab) {
-  return tab?.label && tab.targetId && tab.openedBy === "agent" &&
+  return tab?.targetId && tab.openedBy === "agent" &&
     (tab.url === "about:blank" || tab.url === "chrome://newtab/");
 }
 
@@ -285,6 +289,21 @@ async function main() {
       writeFileSync(OUT, JSON.stringify({ ok: true, value: result.value }));
       return;
     }
+    if (state === "inspectSlot") {
+      const owner = (await listTaskSpaces()).find(space => space.name === SPACE);
+      let gone = !owner;
+      if (owner?.ownership === "agent") {
+        const task = await useTaskSpace(SPACE);
+        const tabs = await task.tabs();
+        gone = args.targetId ? !tabs.some(tab => tab.targetId === args.targetId)
+          : !tabs.some(tab => tab.openedBy === "agent" && !isOwnedBlank(tab));
+        if (gone && tabs.every(isOwnedBlank)) {
+          await task.finish({ keep: [] });
+        }
+      }
+      writeFileSync(OUT, JSON.stringify({ ok: true, value: { gone } }));
+      return;
+    }
     if (state === "closeFinished") {
       writeFileSync(OUT, JSON.stringify({ ok: true, value: await closeFinished(args) }));
       return;
@@ -297,13 +316,13 @@ async function main() {
       writeFileSync(OUT, JSON.stringify({ ok: true, value: [] }));
       return;
     }
-    const { task, created: createdSpace } = await findTask(state === "open");
+    const { task } = await findTask(state === "open");
     if (state === "list") {
       value = describeTabs(await task.tabs());
     } else if (state === "open") {
       const tabs = await task.tabs();
       const before = new Set(tabs.map(({targetId}) => targetId));
-      const starter = createdSpace && tabs.length === 1 && isOwnedBlank(tabs[0]) ? tabs[0] : null;
+      const starter = tabs.length === 1 && tabs[0].label && isOwnedBlank(tabs[0]) ? tabs[0] : null;
       const page = starter ? task.page(starter.label) : await task.newPage();
       const added = (await task.tabs()).filter(tab => starter ? tab.targetId === starter.targetId : !before.has(tab.targetId));
       if (added.length !== 1) throw new Error("cannot identify the new ego target");

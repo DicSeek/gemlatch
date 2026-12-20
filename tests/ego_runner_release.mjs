@@ -81,16 +81,16 @@ function run({ state = "finish", labels = ["p1"], ownership = "agent", failure =
   }
 }
 
-test("hands back the working page", () => {
+test("retains ownership of an unresolved task page", () => {
   assert.deepEqual(run(), {
     status: 0,
-    response: { ok: true, value: { released: true, keep: ["p1"] } },
-    calls: [["p1"]],
+    response: { ok: true, value: { released: false, reason: "agent_task_page_retained" } },
+    calls: [],
   });
 });
 
 test("reports a failed keep without issuing a destructive finish", () => {
-  assert.deepEqual(run({ failure: "page label unavailable" }), {
+  assert.deepEqual(run({ failure: "page label unavailable", tabs: [{ label: "p1", openedBy: "unknown", url: chat }] }), {
     status: 2,
     response: { ok: false, error: "page label unavailable" },
     calls: [["p1"]],
@@ -98,7 +98,7 @@ test("reports a failed keep without issuing a destructive finish", () => {
 });
 
 test("reports takeover during handback without issuing another finish", () => {
-  assert.deepEqual(run({ failure: "USER_IN_CONTROL" }), {
+  assert.deepEqual(run({ failure: "USER_IN_CONTROL", tabs: [{ label: "p1", openedBy: "unknown", url: chat }] }), {
     status: 0,
     response: { ok: true, value: { released: false, reason: "user_in_control" } },
     calls: [["p1"]],
@@ -113,14 +113,17 @@ test("leaves a user-controlled space untouched", () => {
   });
 });
 
-test("ping observes without making a page and finish keeps relabeled tabs", () => {
+test("ping makes no page and finish closes only agent-owned blanks", () => {
   const labels = ["p2"];
   assert.deepEqual(run({ state: "ping", labels }), {
     status: 0,
     response: { ok: true, value: "pong" },
     calls: [],
   });
-  assert.deepEqual(run({ labels }), {
+  assert.deepEqual(run({ tabs: [
+    { label: "p2", targetId: "p2", openedBy: "unknown", url: chat },
+    { targetId: "p3", openedBy: "agent", url: "about:blank" },
+  ] }), {
     status: 0,
     response: { ok: true, value: { released: true, keep: ["p2"] } },
     calls: [["p2"]],
@@ -160,6 +163,7 @@ test("new space reuses its starter blank and cleans it if navigation fails", () 
   const result = run({ state: "open", tabs, absent: true });
   assert.deepEqual(result.calls, [{ page: "p1" }, { goto: "p1" }]);
   assert.equal(result.response.value.url, chat);
+  assert.deepEqual(run({ state: "open", tabs }).calls, [{ page: "p1" }, { goto: "p1" }]);
   const failure = run({ state: "open", tabs, absent: true, navigationFailure: true });
   assert.deepEqual(failure.calls, [{ page: "p1" }, { goto: "p1" }, { close: "p1" }]);
   assert.match(failure.response.error, /navigation failed/);
@@ -190,4 +194,14 @@ test("late reply inspection never closes and changed reply is preserved", () => 
   assert.deepEqual(changed.calls, [{ page: "p1" }]);
   const matched = run({ state: "closeFinished", probe, extraArgs: { expectedReply: "preserved" } });
   assert.equal(matched.response.value.closed, true);
+});
+
+
+test("slot review never discards a retained target, but releases an empty owned space", () => {
+  assert.deepEqual(run({ state: "inspectSlot" }).response.value, { gone: false });
+  assert.deepEqual(run({ state: "inspectSlot", ownership: "agentDelegatedToUser" }).calls, []);
+  const blank = { targetId: "p3", openedBy: "agent", url: "about:blank" };
+  const result = run({ state: "inspectSlot", tabs: [blank] });
+  assert.deepEqual(result.response.value, { gone: true });
+  assert.deepEqual(result.calls, [[]]);
 });

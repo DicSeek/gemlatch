@@ -12,7 +12,7 @@ use crate::redact::TextKind;
 use crate::runtime_state::{unix_now, write_atomic, write_json};
 use crate::task_bus::{McpHeartbeat, ReportStatus, TaskRecord, TaskStatus};
 
-use super::{coordination_root, gateway_has_no_active_tasks, log_page_cleanup, try_space_lock};
+use super::{coordination_root, log_page_cleanup, try_space_lock};
 
 const DEFAULT_REVIEW_SEC: u64 = 30 * 60;
 const MAX_WAIT_SEC: u64 = 24 * 60 * 60;
@@ -413,11 +413,13 @@ async fn review(port: u16, record: &PendingPage) -> Result<Value, String> {
     .await
 }
 
-fn retry(reason: &str) -> bool {
+pub(crate) fn retry(reason: &str) -> bool {
     matches!(
         reason,
         "generating"
             | "editor_not_idle"
+            | "close_not_confirmed"
+            | "page_not_settled_for_task"
             | "late_result_unconfirmed"
             | "calls_in_flight"
             | "reply_changed"
@@ -432,7 +434,7 @@ pub(super) async fn review_pending(port: u16, only_space: Option<&str>) -> io::R
     if let Some(space) = only_space {
         jobs.retain(|(_, item)| item.space == space);
     }
-    if jobs.is_empty() || gateway_has_no_active_tasks(port).await != Ok(true) {
+    if jobs.is_empty() {
         return Ok(());
     }
     if !crate::ego_bridge::ego_cli_installed() {
@@ -448,7 +450,7 @@ pub(super) async fn review_pending(port: u16, only_space: Option<&str>) -> io::R
         let Some(_space_lock) = try_space_lock(&record.space, true)? else {
             continue;
         };
-        if !path.is_file() || gateway_has_no_active_tasks(port).await != Ok(true) {
+        if !path.is_file() {
             continue;
         }
         let expired = unix_now().saturating_sub(record.created) >= MAX_WAIT_SEC;
@@ -466,9 +468,11 @@ pub(super) async fn review_pending(port: u16, only_space: Option<&str>) -> io::R
             write_json(&path, &record)?;
             continue;
         }
+        if outcome["closed"] == true || matches!(reason, "space_absent" | "target_absent") {
+            super::page_slots::release_closed(port, &record.task_id);
+        }
         fs::remove_file(&path)?;
         if !has_pending_space(port, &record.space)?
-            && gateway_has_no_active_tasks(port).await == Ok(true)
             && !matches!(
                 reason,
                 "space_not_agent_owned"
@@ -509,6 +513,7 @@ pub(super) fn spawn_review(port: u16) {
             if let Err(error) = review_pending(port, None).await {
                 eprintln!("ego page review failed: {error}");
             }
+            super::page_slots::review(port).await;
             tokio::time::sleep(Duration::from_secs(delay)).await;
         }
     });

@@ -239,10 +239,27 @@ pub(super) async fn cleanup_finished_ego_page(port: u16, report: &mut DelegateRe
             .as_ref()
             .is_ok_and(|value| value["reason"] == "generating");
         if !generating {
-            if result.is_err() {
-                defer("browser_unavailable");
-            } else {
-                log(result);
+            match result {
+                Err(_) => defer("browser_unavailable"),
+                Ok(value)
+                    if value["reason"]
+                        .as_str()
+                        .is_some_and(crate::ego_release::retry_page_cleanup) =>
+                {
+                    defer(value["reason"].as_str().unwrap_or("retry_error"));
+                }
+                ok => {
+                    if ok.as_ref().is_ok_and(|value| {
+                        value["closed"] == true
+                            || matches!(
+                                value["reason"].as_str(),
+                                Some("space_absent" | "target_absent")
+                            )
+                    }) {
+                        crate::ego_release::page_slots::release_closed(port, &report.task_id);
+                    }
+                    log(ok);
+                }
             }
             return;
         }
@@ -1240,6 +1257,47 @@ pub(super) async fn execute_prepared(
     } else {
         Duration::from_secs(30)
     };
+    let page_slot = if !opts.continue_chat
+        && opts.tab_url.is_none()
+        && crate::ego_bridge::ego_release_enabled()
+        && matches!(
+            crate::ego_bridge::resolve_driver(opts.cdp_port).await,
+            crate::ego_bridge::ResolvedDriver::Ego
+        ) {
+        match crate::ego_release::page_slots::reserve(
+            opts.port,
+            &task_id,
+            crate::ego_bridge::ego_space_name(),
+        )
+        .await
+        {
+            Ok(slot) => Some(slot),
+            Err(error) => {
+                handle_dispatch_error(&opts, &task_id, true).await;
+                return Err(
+                    DelegateError::new(DelegateErrorKind::WorkspaceConflict, error)
+                        .with_send_phase("not_sent"),
+                );
+            }
+        }
+    } else {
+        None
+    };
+    let reserved_space_guard = if page_slot.is_some() {
+        match crate::ego_release::protect_active_space(&crate::ego_bridge::ego_space_name()).await {
+            Ok(lock) => Some(lock),
+            Err(error) => {
+                handle_dispatch_error(&opts, &task_id, true).await;
+                return Err(DelegateError::new(
+                    DelegateErrorKind::WorkspaceConflict,
+                    error.to_string(),
+                )
+                .with_send_phase("not_sent"));
+            }
+        }
+    } else {
+        None
+    };
     let dispatch_wait_started = Instant::now();
     let (target, skip_mention, opened_new_tab, target_lease) = match select_or_open_leased_tab(
         opts.cdp_port,
@@ -1263,7 +1321,20 @@ pub(super) async fn execute_prepared(
                 .with_send_phase("not_sent"));
         }
     };
-    let ego_space_guard = if let Some((space, _)) = target
+    if page_slot.is_some() && !opened_new_tab {
+        crate::ego_release::page_slots::release_closed(opts.port, &task_id);
+    } else if let Some(reservation) = page_slot
+        && let Err(error) = reservation.bind(&target.id)
+    {
+        handle_dispatch_error(&opts, &task_id, true).await;
+        return Err(
+            DelegateError::new(DelegateErrorKind::WorkspaceConflict, error.to_string())
+                .with_send_phase("not_sent"),
+        );
+    }
+    let ego_space_guard = if reserved_space_guard.is_some() {
+        reserved_space_guard
+    } else if let Some((space, _)) = target
         .id
         .strip_prefix("ego://")
         .and_then(|address| address.rsplit_once('/'))

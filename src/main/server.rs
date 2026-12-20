@@ -469,6 +469,7 @@ pub(super) fn app_with_max_mcp_body(
                     "delegate": enable_delegate,
                     "web_lead": state.manager.enable_web_lead,
                     "max_global_workers": state.manager.max_global_workers,
+                    "ego_page_slots": gemlatch::ego_release::page_slots::count(port).ok(),
                     "read_image": allow_read_image,
                     "redaction": tools.redactor().is_enabled(),
                     "snapshot_recovery": tools.recovery_status(),

@@ -32,8 +32,10 @@ const RELEASE_ATTEMPTS: u32 = 120;
 const RELEASE_RETRY_DELAY_SEC: u64 = 60;
 
 mod page_queue;
+pub mod page_slots;
 pub use page_queue::register_patch;
-pub(crate) use page_queue::{PendingPage, defer_page};
+use page_queue::review_pending as review_pending_pages;
+pub(crate) use page_queue::{PendingPage, defer_page, retry as retry_page_cleanup};
 
 fn coordination_root() -> PathBuf {
     #[cfg(windows)]
@@ -255,6 +257,7 @@ pub async fn run_release_worker(
         return 0;
     }
     let space = crate::ego_bridge::ego_space_name();
+    page_slots::review(port).await;
     let Ok(Some(_queue_lock)) = try_space_lock(&format!("handback queue:{space}"), true) else {
         return 0;
     };
