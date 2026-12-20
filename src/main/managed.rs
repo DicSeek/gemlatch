@@ -1173,17 +1173,16 @@ impl WorkspaceManager {
         let bus = current
             .task_bus()
             .ok_or_else(|| internal("task bus is unavailable"))?;
+        if runtime
+            .lease_for(&lease.task_id)
+            .map_err(internal)?
+            .is_none()
+        {
+            return Ok(());
+        }
         if let Some(saved) = runtime.completed_report(&lease.task_id).map_err(internal)? {
-            if saved
-                .isolation
-                .as_ref()
-                .is_some_and(|i| i.retained_worktree.is_some())
-            {
-                let retried = self.finish(lease, saved).await?;
-                self.archive_expired_retained_lease(lease, &retried)?;
-                return Ok(());
-            }
-            return self.release(lease, runtime).await;
+            self.resume_delivery_cleanup(lease, saved).await?;
+            return Ok(());
         }
         let snapshot = match bus.get_task(&lease.task_id) {
             Ok(snapshot) => bus.public_snapshot(snapshot),
@@ -1230,22 +1229,59 @@ impl WorkspaceManager {
         Ok(())
     }
 
-    fn archive_expired_retained_lease(
+    async fn resume_delivery_cleanup(
         &self,
         lease: &Lease,
-        report: &DelegateReport,
-    ) -> HttpResult<()> {
-        if lease.expires_at > gemlatch::clock::Utc::now()
-            || report.task_id != lease.task_id
-            || !report.status.is_terminal()
-            || !lease.isolation.as_ref().is_some_and(|isolation| {
+        saved: DelegateReport,
+    ) -> HttpResult<DelegateReport> {
+        let runtime = self.runtime()?;
+        if lease.expires_at <= gemlatch::clock::Utc::now()
+            && worktree::verified_checkout_remnants(lease, runtime)
+                .await
+                .map_err(internal)?
+        {
+            self.archive_expired_checkout(
+                lease,
+                &saved,
+                "The expired lease was released after replaying the saved patch. Remaining checkout files, branch and delivery report were kept.",
+            )?;
+            return Ok(saved);
+        }
+        if saved
+            .isolation
+            .as_ref()
+            .is_some_and(|i| i.retained_worktree.is_some())
+        {
+            let retried = self.finish(lease, saved).await?;
+            if lease.isolation.as_ref().is_some_and(|isolation| {
                 isolation.worktree_path.is_dir()
-                    && report
+                    && retried
                         .isolation
                         .as_ref()
                         .and_then(|i| i.retained_worktree.as_ref())
                         == Some(&isolation.worktree_path)
-            })
+            }) {
+                self.archive_expired_checkout(
+                    lease,
+                    &retried,
+                    "The expired lease was released. The worktree, branch and delivery report were kept because artifact verification could not finish.",
+                )?;
+            }
+            return Ok(retried);
+        }
+        self.release(lease, runtime).await?;
+        Ok(saved)
+    }
+
+    fn archive_expired_checkout(
+        &self,
+        lease: &Lease,
+        report: &DelegateReport,
+        reason: &str,
+    ) -> HttpResult<()> {
+        if lease.expires_at > gemlatch::clock::Utc::now()
+            || report.task_id != lease.task_id
+            || !report.status.is_terminal()
         {
             return Ok(());
         }
@@ -1272,12 +1308,18 @@ impl WorkspaceManager {
         {
             return Ok(());
         }
+        if let Some(removed) = self
+            .task_tools
+            .write()
+            .expect("task_tools lock")
+            .remove(&lease.task_id)
+        {
+            removed.retire();
+        }
+        self.restore_current_if_leased(lease)?;
         runtime.retain_checkout(lease).map_err(internal)?;
         self.sync_workspace_locks().map_err(internal)?;
-        self.record_recovery_or_log(
-            runtime, Some(&lease.task_id), "checkout_retained",
-            "The expired lease was released. The worktree, branch and delivery report were kept because artifact verification could not finish.",
-        );
+        self.record_recovery_or_log(runtime, Some(&lease.task_id), "checkout_retained", reason);
         Ok(())
     }
 
@@ -2343,8 +2385,12 @@ pub(super) fn routes() -> Router<LocalAppState> {
                     let runtime = state.manager.runtime()?;
                     let lease = runtime
                         .lease_for(&id)
-                        .map_err(internal)?
-                        .ok_or_else(|| workspace_conflict("no retained lease for this task"))?;
+                        .map_err(internal)?;
+                    let Some(lease) = lease else {
+                        return runtime.completed_report(&id).map_err(internal)?
+                            .map(Json)
+                            .ok_or_else(|| workspace_conflict("no retained lease for this task"));
+                    };
                     let identity = runtime
                         .worker_health_for(&id)
                         .map_err(internal)?
@@ -2368,7 +2414,7 @@ pub(super) fn routes() -> Router<LocalAppState> {
                         ));
                     }
                     if let Some(saved) = runtime.completed_report(&id).map_err(internal)? {
-                        state.manager.finish(&lease, saved).await.map(Json)
+                        state.manager.resume_delivery_cleanup(&lease, saved).await.map(Json)
                     } else {
                         state.manager.recover(&lease).await?;
                         let report = runtime
@@ -2434,7 +2480,7 @@ pub(super) fn routes() -> Router<LocalAppState> {
                                 .as_ref()
                                 .is_some_and(|i| i.retained_worktree.is_some())
                         {
-                            state.manager.release(&lease, runtime).await?;
+                            return state.manager.resume_delivery_cleanup(&lease, saved).await.map(Json);
                         }
                         return Ok(Json(saved));
                     }
@@ -3888,6 +3934,109 @@ mod recovery_tests {
                 .unwrap()
                 .retained_worktree
                 .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_delivered_checkout_with_missing_git_metadata_retains_files() {
+        let (temp, mut manager, root) = git_fixture();
+        let submitted = manager
+            .submit_task(
+                serde_json::from_value(json!({
+                    "prompt":"write", "template":"build", "allow_concurrent":true,
+                    "managed":{"isolate":true}
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let id = submitted["task_id"].as_str().unwrap();
+        let runtime = manager.runtime().unwrap();
+        let mut lease = runtime.lease_for(id).unwrap().unwrap();
+        let kept_file = lease.active_root.join("preserve.txt");
+        std::fs::write(&kept_file, "delivered content").unwrap();
+        let isolation = worktree::collect(
+            &lease,
+            runtime,
+            true,
+            &gemlatch::redact::Redactor::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(isolation.retained_worktree.is_none());
+        let report = DelegateReport {
+            task_id: id.to_owned(),
+            status: TaskStatus::Completed,
+            isolation: Some(isolation),
+            ..Default::default()
+        };
+        let saved = runtime.set_completed_report(&report).unwrap();
+        manager
+            .current_tools()
+            .task_bus()
+            .unwrap()
+            .finalize_task(
+                id,
+                serde_json::from_value(json!({"status":"completed"})).unwrap(),
+            )
+            .unwrap();
+        std::fs::remove_file(lease.active_root.join(".git")).unwrap();
+        assert!(manager.recover(&lease).await.is_err());
+        assert!(runtime.lease_for(id).unwrap().is_some());
+
+        lease.expires_at = Utc::now() - TimeDelta::seconds(1);
+        runtime.set_lease_for(&lease).unwrap();
+        let patch = runtime
+            .reports()
+            .join("recovery")
+            .join(id)
+            .join("recovery.patch");
+        let preserved = std::fs::read(&patch).unwrap();
+        std::fs::write(&patch, "invalid patch").unwrap();
+        assert!(manager.recover(&lease).await.is_err());
+        assert!(runtime.lease_for(id).unwrap().is_some());
+        std::fs::write(&patch, preserved).unwrap();
+
+        manager.runtime = Some(Arc::new(RuntimeState::open(temp.path(), 3011).unwrap()));
+        manager.task_tools.write().unwrap().clear();
+        manager.replace_tools(
+            AgentTools::new_with_options(&root, &manager.allowlist_path, false, vec![])
+                .unwrap()
+                .with_delegate(true)
+                .unwrap(),
+        );
+        let runtime = manager.runtime().unwrap();
+        let reader = manager
+            .submit_task(
+                serde_json::from_value(json!({
+                    "prompt":"read", "template":"recon", "allow_concurrent":true, "managed":{}
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let reader = reader["task_id"].as_str().unwrap();
+        manager.recover(&lease).await.unwrap();
+        manager.recover(&lease).await.unwrap();
+        assert!(runtime.lease_for(id).unwrap().is_none());
+        assert!(runtime.lease_for(reader).unwrap().is_some());
+        assert!(
+            runtime
+                .reports()
+                .parent()
+                .unwrap()
+                .join("retained-checkouts")
+                .join(format!("{id}.json"))
+                .is_file()
+        );
+        assert_eq!(
+            std::fs::read_to_string(kept_file).unwrap(),
+            "delivered content"
+        );
+        assert_eq!(
+            serde_json::to_value(runtime.completed_report(id).unwrap().unwrap()).unwrap(),
+            serde_json::to_value(saved).unwrap()
         );
     }
 

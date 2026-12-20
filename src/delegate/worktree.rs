@@ -384,7 +384,7 @@ async fn collect_preserved(
     let recovery = private.join("recovery.patch");
     export_patch(isolation, runtime, &full_tree, FULL_SCOPE, &recovery).await?;
     let digest = patch_digest(&recovery)?;
-    let rebuilt = replay_patch(isolation, runtime, &recovery).await?;
+    let rebuilt = replay_patch(isolation, runtime, &isolation.worktree_path, &recovery).await?;
     if rebuilt != full_tree {
         return Err(io::Error::other(
             "recovery patch did not reconstruct the complete worktree tree",
@@ -474,7 +474,7 @@ async fn collect_preserved(
     let delivery_tree = if patch_digest(&delivery_path)? == preservation.patch_sha256 {
         rebuilt
     } else {
-        replay_patch(isolation, runtime, &delivery_path).await?
+        replay_patch(isolation, runtime, &isolation.worktree_path, &delivery_path).await?
     };
     result.delivery_tree = Some(delivery_tree.clone());
     let diagnostic_size = fs::metadata(&delivery_path)?.len();
@@ -703,12 +703,13 @@ fn patch_digest(path: &Path) -> io::Result<String> {
 async fn replay_patch(
     isolation: &Isolation,
     runtime: &RuntimeState,
+    root: &Path,
     patch: &Path,
 ) -> io::Result<String> {
     let temporary = tempfile::tempdir()?;
     let index = temporary.path().join("index");
     checked(
-        isolation_git(&isolation.worktree_path, runtime)
+        isolation_git(root, runtime)
             .env("GIT_INDEX_FILE", &index)
             .args(["read-tree", &isolation.base]),
         "initialize recovery verification",
@@ -717,7 +718,7 @@ async fn replay_patch(
     .await?;
     if fs::metadata(patch)?.len() != 0 {
         checked(
-            isolation_git(&isolation.worktree_path, runtime)
+            isolation_git(root, runtime)
                 .env("GIT_INDEX_FILE", &index)
                 .args(["apply", "--cached", "--binary", "--whitespace=nowarn", "--"])
                 .arg(strip_verbatim_prefix(patch)),
@@ -727,7 +728,7 @@ async fn replay_patch(
         .await?;
     }
     object_id(
-        isolation_git(&isolation.worktree_path, runtime)
+        isolation_git(root, runtime)
             .env("GIT_INDEX_FILE", &index)
             .arg("write-tree"),
         "verify recovered tree",
@@ -803,20 +804,13 @@ fn private_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-async fn verify_cleanup(lease: &Lease, runtime: &RuntimeState) -> io::Result<()> {
+fn verified_preservation(
+    lease: &Lease,
+    runtime: &RuntimeState,
+) -> io::Result<(Preservation, PathBuf)> {
     use std::io::Read;
     let isolation = lease.isolation.as_ref().expect("isolation checked");
-    let tree = current_tree(isolation, runtime).await?;
-    let base_tree = object_id(
-        isolation_git(&isolation.worktree_path, runtime)
-            .args(["rev-parse", &format!("{}^{{tree}}", isolation.base)]),
-        "read cleanup base",
-    )
-    .await?;
-    if tree == base_tree {
-        return Ok(());
-    }
-    let directory = private_directory(lease, runtime).await?;
+    let directory = runtime.reports().join("recovery").join(&lease.task_id);
     let manifest_path = directory.join("manifest.json");
     let patch_path = directory.join("recovery.patch");
     for path in [&manifest_path, &patch_path] {
@@ -837,15 +831,62 @@ async fn verify_cleanup(lease: &Lease, runtime: &RuntimeState) -> io::Result<()>
     if !manifest.cleanup_allowed
         || manifest.task_id != lease.task_id
         || manifest.base != isolation.base
-        || manifest.tree != tree
         || manifest.patch_sha256 != patch_digest(&patch_path)?
-        || replay_patch(isolation, runtime, &patch_path).await? != tree
     {
         return Err(io::Error::other(
             "recovery artifact no longer matches worktree; worktree retained",
         ));
     }
+    Ok((manifest, patch_path))
+}
+
+async fn verify_cleanup(lease: &Lease, runtime: &RuntimeState) -> io::Result<()> {
+    let isolation = lease.isolation.as_ref().expect("isolation checked");
+    let tree = current_tree(isolation, runtime).await?;
+    let base_tree = object_id(
+        isolation_git(&isolation.worktree_path, runtime)
+            .args(["rev-parse", &format!("{}^{{tree}}", isolation.base)]),
+        "read cleanup base",
+    )
+    .await?;
+    if tree == base_tree {
+        return Ok(());
+    }
+    let (manifest, patch) = verified_preservation(lease, runtime)?;
+    if manifest.tree != tree
+        || replay_patch(isolation, runtime, &isolation.worktree_path, &patch).await? != tree
+    {
+        return Err(io::Error::other(
+            "recovery tree no longer matches worktree; worktree retained",
+        ));
+    }
     Ok(())
+}
+
+fn missing_git_metadata(root: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(root.join(".git")) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+/// Recognize a partially removed checkout without trying to use its missing Git index.
+pub async fn verified_checkout_remnants(lease: &Lease, runtime: &RuntimeState) -> io::Result<bool> {
+    let Some(isolation) = &lease.isolation else {
+        return Ok(false);
+    };
+    if !isolation.worktree_path.is_dir() || !missing_git_metadata(&isolation.worktree_path)? {
+        return Ok(false);
+    }
+    verify_location(isolation)?;
+    let (manifest, patch) = verified_preservation(lease, runtime)?;
+    if replay_patch(isolation, runtime, &isolation.repo_root, &patch).await? != manifest.tree {
+        return Err(io::Error::other(
+            "preserved patch does not replay to its saved tree",
+        ));
+    }
+    Ok(true)
 }
 
 pub async fn remove(lease: &Lease, runtime: &RuntimeState) -> io::Result<()> {
@@ -859,6 +900,15 @@ pub async fn remove(lease: &Lease, runtime: &RuntimeState) -> io::Result<()> {
         let mut last = None;
         for delay in [0, 100, 300, 800] {
             tokio::time::sleep(Duration::from_millis(delay)).await;
+            if !isolation.worktree_path.try_exists()? {
+                last = None;
+                break;
+            }
+            if missing_git_metadata(&isolation.worktree_path)? {
+                return Err(io::Error::other(
+                    "checkout Git metadata is missing; remaining files retained",
+                ));
+            }
             verify_cleanup(lease, runtime).await?;
             match checked(
                 isolation_git(&isolation.repo_root, runtime)
