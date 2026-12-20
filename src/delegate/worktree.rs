@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -18,7 +19,7 @@ use crate::runtime_state::{
 };
 use crate::sandbox::strip_verbatim_prefix;
 
-const MAX_PATCH_BYTES: usize = 8 * 1024 * 1024;
+const MAX_DIAGNOSTIC_BYTES: usize = 8 * 1024 * 1024;
 
 pub async fn prepare(root: &Path, id: &str, request: &ManagedTaskRequest) -> io::Result<Lease> {
     crate::runtime_state::validate_task_id(id)?;
@@ -381,15 +382,14 @@ async fn collect_preserved(
     )
     .await?;
     let recovery = private.join("recovery.patch");
-    let patch = tree_diff(isolation, runtime, &full_tree, FULL_SCOPE, true).await?;
-    private_write(&recovery, patch.as_bytes())?;
+    export_patch(isolation, runtime, &full_tree, FULL_SCOPE, &recovery).await?;
+    let digest = patch_digest(&recovery)?;
     let rebuilt = replay_patch(isolation, runtime, &recovery).await?;
     if rebuilt != full_tree {
         return Err(io::Error::other(
             "recovery patch did not reconstruct the complete worktree tree",
         ));
     }
-    let digest = sha256_hex(patch.as_bytes());
     let mut preservation = Preservation {
         task_id: lease.task_id.clone(),
         base: isolation.base.clone(),
@@ -460,29 +460,31 @@ async fn collect_preserved(
         std::ffi::OsString::from(":(exclude,glob)**/.runtime/**"),
     ];
     let deliverable_tree = capture_tree(isolation, runtime, false).await?;
-    let delivery = tree_diff(isolation, runtime, &deliverable_tree, &scopes, true).await?;
     let delivery_path = private.join("delivery.patch");
-    private_write(&delivery_path, delivery.as_bytes())?;
+    export_patch(
+        isolation,
+        runtime,
+        &deliverable_tree,
+        &scopes,
+        &delivery_path,
+    )
+    .await?;
     // Identical bytes applied to the same base already rebuilt full_tree above.
     // Check the persisted delivery before reusing that verification.
-    let delivery_tree = if delivery == patch {
-        if crate::budgets::read_file(&delivery_path, MAX_PATCH_BYTES)? != patch.as_bytes() {
-            return Err(io::Error::other(
-                "saved delivery patch changed during verification",
-            ));
-        }
+    let delivery_tree = if patch_digest(&delivery_path)? == preservation.patch_sha256 {
         rebuilt
     } else {
         replay_patch(isolation, runtime, &delivery_path).await?
     };
     result.delivery_tree = Some(delivery_tree.clone());
+    let diagnostic_size = fs::metadata(&delivery_path)?.len();
     result.delivery_patch_path = Some(delivery_path);
     let stat = checked(
         isolation_git(&isolation.worktree_path, runtime).args([
             "diff",
             "--no-ext-diff",
             "--no-textconv",
-            "--stat",
+            "--stat=80,55,100",
             &isolation.base,
             &delivery_tree,
         ]),
@@ -491,20 +493,41 @@ async fn collect_preserved(
     )
     .await?;
     result.diff_stat = redactor.redact(crate::redact::TextKind::Source, &stat);
-    let diagnostic = tree_diff(isolation, runtime, &delivery_tree, FULL_SCOPE, false).await?;
-    let binary = diagnostic.contains("Binary files ");
-    let (diagnostic, hits) = redactor.redact_diff(&diagnostic);
-    let applicable = hits == 0 && !binary;
+    let mut diagnostic_cmd =
+        diff_command(isolation, runtime, &delivery_tree, FULL_SCOPE, false, None);
+    let diagnostic = if diagnostic_size > MAX_DIAGNOSTIC_BYTES as u64 {
+        None
+    } else {
+        checked(
+            &mut diagnostic_cmd,
+            "render delivery preview",
+            MAX_DIAGNOSTIC_BYTES,
+        )
+        .await
+        .ok()
+    };
     let path = runtime.reports().join(format!(
         "{}.{}",
         lease.task_id,
         if success { "patch" } else { "failed.patch" }
     ));
-    let diagnostic = if applicable {
-        diagnostic
+    let (diagnostic, applicable) = if let Some(diagnostic) = diagnostic {
+        let binary = diagnostic.contains("Binary files ");
+        let (diagnostic, hits) = redactor.redact_diff(&diagnostic);
+        if hits == 0 && !binary {
+            (diagnostic, true)
+        } else {
+            (
+                format!(
+                    "# Inspection only: redacted or binary content; use the private verified recovery artifact.\n{diagnostic}"
+                ),
+                false,
+            )
+        }
     } else {
-        format!(
-            "# Inspection only: redacted or binary content; use the private verified recovery artifact.\n{diagnostic}"
+        (
+            "# Preview unavailable; use the complete private verified delivery patch.\n".into(),
+            false,
         )
     };
     write_atomic(&path, diagnostic.as_bytes())?;
@@ -608,13 +631,14 @@ async fn capture_tree(
     .await
 }
 
-async fn tree_diff<S: AsRef<std::ffi::OsStr>>(
+fn diff_command<S: AsRef<std::ffi::OsStr>>(
     isolation: &Isolation,
     runtime: &RuntimeState,
     tree: &str,
     scope: &[S],
     binary: bool,
-) -> io::Result<String> {
+    output: Option<&Path>,
+) -> Command {
     let mut cmd = isolation_git(&isolation.worktree_path, runtime);
     cmd.args([
         "diff",
@@ -626,13 +650,54 @@ async fn tree_diff<S: AsRef<std::ffi::OsStr>>(
     if binary {
         cmd.arg("--binary");
     }
+    if let Some(output) = output {
+        let mut option = std::ffi::OsString::from("--output=");
+        option.push(strip_verbatim_prefix(output));
+        cmd.arg(option);
+    }
     cmd.args([&isolation.base, tree]).args(scope);
-    checked(
-        &mut cmd,
-        "export complete isolated changes",
-        MAX_PATCH_BYTES,
-    )
-    .await
+    cmd
+}
+
+async fn export_patch<S: AsRef<std::ffi::OsStr>>(
+    isolation: &Isolation,
+    runtime: &RuntimeState,
+    tree: &str,
+    scope: &[S],
+    path: &Path,
+) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing private parent"))?;
+    let temporary = tempfile::NamedTempFile::new_in(parent)?;
+    let mut cmd = diff_command(
+        isolation,
+        runtime,
+        tree,
+        scope,
+        true,
+        Some(temporary.path()),
+    );
+    checked(&mut cmd, "export complete isolated changes", 4096).await?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    #[cfg(unix)]
+    fs::File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+fn patch_digest(path: &Path) -> io::Result<String> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut digest = Sha256::new();
+    let mut bytes = [0; 32 * 1024];
+    loop {
+        let count = file.read(&mut bytes)?;
+        if count == 0 {
+            return Ok(crate::read_output::sha256_finish_hex(digest));
+        }
+        digest.update(&bytes[..count]);
+    }
 }
 
 async fn replay_patch(
@@ -769,16 +834,11 @@ async fn verify_cleanup(lease: &Lease, runtime: &RuntimeState) -> io::Result<()>
         return Err(io::Error::other("recovery manifest exceeds budget"));
     }
     let manifest: Preservation = serde_json::from_slice(&manifest)?;
-    let mut patch = Vec::new();
-    fs::File::open(&patch_path)?
-        .take(MAX_PATCH_BYTES as u64 + 1)
-        .read_to_end(&mut patch)?;
     if !manifest.cleanup_allowed
-        || patch.len() > MAX_PATCH_BYTES
         || manifest.task_id != lease.task_id
         || manifest.base != isolation.base
         || manifest.tree != tree
-        || manifest.patch_sha256 != sha256_hex(&patch)
+        || manifest.patch_sha256 != patch_digest(&patch_path)?
         || replay_patch(isolation, runtime, &patch_path).await? != tree
     {
         return Err(io::Error::other(

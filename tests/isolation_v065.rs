@@ -274,19 +274,36 @@ async fn diverged_history_is_preserved_and_reports_retention() {
 }
 
 #[tokio::test]
-async fn oversized_export_and_write_failure_keep_worktree_and_report_reason() {
-    let f = Fixture::new(None, false).await;
-    fs::write(f.isolated().join("large.txt"), vec![b'x'; 9 * 1024 * 1024]).unwrap();
-    let result = worktree::collect(&f.lease, &f.runtime, false, &f.redactor())
+async fn oversized_export_keeps_complete_private_patch_and_releases_worktree() {
+    let f = Fixture::new(None, true).await;
+    let contents = vec![b'x'; 9 * 1024 * 1024];
+    fs::write(f.isolated().join("large.txt"), &contents).unwrap();
+    let result = worktree::collect(&f.lease, &f.runtime, true, &f.redactor())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(result.artifact_status.as_deref(), Some("worktree_retained"));
-    assert!(result.preservation_error.is_some());
-    assert!(worktree::remove(&f.lease, &f.runtime).await.is_err());
-    fs::remove_file(f.isolated().join("large.txt")).unwrap();
+    assert_eq!(result.artifact_status.as_deref(), Some("verified"));
+    assert!(result.preservation_error.is_none());
+    assert!(!result.patch_applicable);
+    let patch = result.delivery_patch_path.unwrap();
+    assert!(fs::metadata(&patch).unwrap().len() > 8 * 1024 * 1024);
+    git(
+        &f.root,
+        &[
+            "apply",
+            "--binary",
+            gemlatch::sandbox::strip_verbatim_prefix(&patch)
+                .to_str()
+                .unwrap(),
+        ],
+    );
+    assert!(fs::read(f.root.join("large.txt")).unwrap() == contents);
     f.cleanup().await;
+    assert!(!f.isolated().exists());
+}
 
+#[tokio::test]
+async fn export_write_failure_keeps_worktree_and_report_reason() {
     let f = Fixture::new(None, false).await;
     fs::write(f.isolated().join("text.txt"), "changed").unwrap();
     fs::write(f.runtime.reports().join("recovery"), "blocked directory").unwrap();

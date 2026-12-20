@@ -1179,7 +1179,8 @@ impl WorkspaceManager {
                 .as_ref()
                 .is_some_and(|i| i.retained_worktree.is_some())
             {
-                self.finish(lease, saved).await?;
+                let retried = self.finish(lease, saved).await?;
+                self.archive_expired_retained_lease(lease, &retried)?;
                 return Ok(());
             }
             return self.release(lease, runtime).await;
@@ -1198,9 +1199,7 @@ impl WorkspaceManager {
                         .map_err(internal)?
                 {
                     self.restore_current_if_leased(lease)?;
-                    runtime
-                        .retain_unsubmitted_checkout(lease)
-                        .map_err(internal)?;
+                    runtime.retain_checkout(lease).map_err(internal)?;
                     self.sync_workspace_locks().map_err(internal)?;
                     self.record_recovery_or_log(
                         runtime, Some(&lease.task_id), "checkout_retained",
@@ -1228,6 +1227,57 @@ impl WorkspaceManager {
         report.worker_error =
             Some("Worker report missing. Recovered from the saved task record.".into());
         self.finish(lease, report).await?;
+        Ok(())
+    }
+
+    fn archive_expired_retained_lease(
+        &self,
+        lease: &Lease,
+        report: &DelegateReport,
+    ) -> HttpResult<()> {
+        if lease.expires_at > gemlatch::clock::Utc::now()
+            || report.task_id != lease.task_id
+            || !report.status.is_terminal()
+            || !lease.isolation.as_ref().is_some_and(|isolation| {
+                isolation.worktree_path.is_dir()
+                    && report
+                        .isolation
+                        .as_ref()
+                        .and_then(|i| i.retained_worktree.as_ref())
+                        == Some(&isolation.worktree_path)
+            })
+        {
+            return Ok(());
+        }
+        let current = self.current_tools();
+        let Some(bus) = current.task_bus() else {
+            return Ok(());
+        };
+        let snapshot = bus.get_task(&lease.task_id).map_err(internal)?;
+        if !snapshot.task.status.is_terminal()
+            || snapshot.task.acceptance_pending.is_some()
+            || snapshot.mcp_heartbeat.in_flight_calls != 0
+            || snapshot.mcp_heartbeat.acceptance_in_flight != 0
+        {
+            return Ok(());
+        }
+        let runtime = self.runtime()?;
+        let identity = runtime
+            .worker_health_for(&lease.task_id)
+            .map_err(internal)?
+            .and_then(|health| health.process_identity);
+        if lease
+            .worker_pid
+            .is_some_and(|pid| worker_may_be_alive(pid, identity.as_deref()))
+        {
+            return Ok(());
+        }
+        runtime.retain_checkout(lease).map_err(internal)?;
+        self.sync_workspace_locks().map_err(internal)?;
+        self.record_recovery_or_log(
+            runtime, Some(&lease.task_id), "checkout_retained",
+            "The expired lease was released. The worktree, branch and delivery report were kept because artifact verification could not finish.",
+        );
         Ok(())
     }
 
@@ -3778,6 +3828,67 @@ mod recovery_tests {
         run_git(&["commit", "-q", "-m", "init"]);
         manager.claim_workspace(&root).unwrap();
         (temp, manager, root)
+    }
+
+    #[tokio::test]
+    async fn expired_failed_export_releases_lease_without_removing_checkout() {
+        let (_temp, manager, _) = git_fixture();
+        let submitted = manager
+            .submit_task(
+                serde_json::from_value(json!({
+                    "prompt":"write", "template":"build", "allow_concurrent":true,
+                    "managed":{"isolate":true}
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let id = submitted["task_id"].as_str().unwrap();
+        let runtime = manager.runtime().unwrap();
+        let mut lease = runtime.lease_for(id).unwrap().unwrap();
+        let kept_file = lease.active_root.join("preserve.txt");
+        std::fs::write(&kept_file, "changes with no recovery file").unwrap();
+        std::fs::write(runtime.reports().join("recovery"), "blocked directory").unwrap();
+        let report = manager
+            .finish(
+                &lease,
+                DelegateReport {
+                    task_id: id.to_owned(),
+                    status: TaskStatus::Completed,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(report.isolation.unwrap().retained_worktree.is_some());
+        assert!(runtime.lease_for(id).unwrap().is_some());
+        lease.expires_at = Utc::now() - TimeDelta::seconds(1);
+        runtime.set_lease_for(&lease).unwrap();
+        manager.recover(&lease).await.unwrap();
+        assert!(runtime.lease_for(id).unwrap().is_none());
+        assert!(
+            runtime
+                .reports()
+                .parent()
+                .unwrap()
+                .join("retained-checkouts")
+                .join(format!("{id}.json"))
+                .is_file()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&kept_file).unwrap(),
+            "changes with no recovery file"
+        );
+        assert!(
+            runtime
+                .completed_report(id)
+                .unwrap()
+                .unwrap()
+                .isolation
+                .unwrap()
+                .retained_worktree
+                .is_some()
+        );
     }
 
     #[tokio::test]
