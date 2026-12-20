@@ -2176,8 +2176,8 @@ async fn swarm_send_state_unknown_is_not_resent_on_resume() {
         "json".into(),
     ])
     .await;
-    let report1 = cli_json(&out1, 12);
-    assert_eq!(report1["status"], "paused");
+    let report1 = cli_json(&out1, 5);
+    assert_eq!(report1["status"], "failed");
     let batch_id = report1["batch_id"].as_str().unwrap();
     assert_eq!(report1["items"][0]["send_phase"], "send_state_unknown");
     assert_eq!(cdp.state.lock().unwrap().total_sends, 1);
@@ -2208,7 +2208,7 @@ async fn swarm_send_state_unknown_is_not_resent_on_resume() {
         "json".into(),
     ])
     .await;
-    let report2 = cli_json(&out2, 12);
+    let report2 = cli_json(&out2, 5);
     assert_eq!(report2["items"][0]["send_phase"], "send_state_unknown");
     assert_eq!(
         cdp.state.lock().unwrap().total_sends,
