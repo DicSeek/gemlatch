@@ -758,7 +758,7 @@ impl MockSwarmCdp {
                                         "captcha_or_rate_limit": false,
                                         "input_ready": true,
                                         "input_empty": pending_id.is_none() || dispatched,
-                                        "last_user_task_id": if dispatched { pending_id } else { None },
+                                        "last_user_task_id": if dispatched && !matches!(scenario, SwarmScenario::SendStateUnknown) { pending_id } else { None },
                                         "user_message_count": usize::from(dispatched && !matches!(scenario, SwarmScenario::SendStateUnknown)),
                                         "send_enabled": true,
                                         "generating": false,
@@ -2155,7 +2155,7 @@ async fn swarm_send_state_unknown_is_not_resent_on_resume() {
         &manifest_path,
         json!({
             "tasks": [
-                { "id": "t_unknown", "prompt": "Unconfirmed prompt send", "access": "write" }
+                { "id": "t_unknown", "prompt": "Unconfirmed prompt send", "access": "write", "timeout_sec": 20 }
             ]
         })
         .to_string(),
@@ -3865,6 +3865,16 @@ async fn web_lead_default_off_role_isolation_and_secret_protection() {
         );
     }
 
+    let worker_task: Value = post_json(
+        gw.port,
+        "/local/tasks",
+        &json!({"prompt": "worker secret protection regression"}),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let task_id = worker_task["task_id"].as_str().unwrap();
+
     // Secret leakage defense under --unrestricted-fs.
     let runtime_parent = gw.base_dir().join(".runtime");
     fs::create_dir_all(&runtime_parent).unwrap();
@@ -3885,7 +3895,7 @@ async fn web_lead_default_off_role_isolation_and_secret_protection() {
             &worker_path,
             20 + idx as u64,
             "batch_read",
-            json!({"items": [{"path": target_str, "start_line": 1, "end_line": 10}]}),
+            json!({"task_id": task_id, "items": [{"path": target_str, "start_line": 1, "end_line": 10}]}),
             TUNNEL_HEADERS,
         )
         .await;
@@ -3904,7 +3914,7 @@ async fn web_lead_default_off_role_isolation_and_secret_protection() {
             &worker_path,
             30 + idx as u64,
             "code_search",
-            json!({"pattern": ".*", "subpath": target_str}),
+            json!({"task_id": task_id, "pattern": ".*", "subpath": target_str}),
             TUNNEL_HEADERS,
         )
         .await;
@@ -3925,7 +3935,7 @@ async fn web_lead_default_off_role_isolation_and_secret_protection() {
         &worker_path,
         40,
         "shell_exec",
-        json!({"command": format!("echo {lead_key}")}),
+        json!({"task_id": task_id, "command": format!("echo {lead_key}")}),
         TUNNEL_HEADERS,
     )
     .await;
