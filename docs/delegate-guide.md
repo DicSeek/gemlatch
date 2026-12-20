@@ -324,7 +324,7 @@ gemlatch delegate --prompt "检查临时日志" --attach C:\temp\debug.log --att
 | `1` | `local_error` | 本地参数或脚本前置错误 |
 | `2` | `failed` | Gemini Web 回报失败，或服务端 `--acceptance` 耗尽重试仍未通过 |
 | `3` | `needs_input` | Gemini Web 提出澄清问题（见 `questions` / `web_reply_excerpt`） |
-| `4` | `needs_human` | 检测到登录过期、人机校验或 Allow/Deny 确认卡片后立即返回，需切到 Chrome 人工处理。`--approval-timeout-sec` 保留用于兼容旧命令 |
+| `4` | `needs_human` | 登录过期或人机校验需人工处理。可确认且仍待答复的工具审批会显示 `approval_waiting` 并保留原任务。`--approval-timeout-sec` 保留用于兼容旧命令 |
 | `5` | `timed_out` | 超过 `--timeout-sec` |
 | `6` | `cancelled` | 任务被取消（`task cancel` 或 `Ctrl+C`） |
 | `7` | `completed_unreported` | Web 停止生成但未调用 `report_task_done`（默认不采信文本中的 `GEMLATCH_DONE:`；仅在显式开启 `--allow-text-sentinel`、`task_id` 匹配且未配置服务端 `--acceptance` 门时作为兜底生效），可查看 `web_reply_excerpt` |
@@ -434,7 +434,13 @@ Agent 可运行 `gemlatch task status <task-id>` 查看任务详情，或运行 
 
 隔离工作树由网关创建。启动网关的进程环境中，绝对路径 `GEMLATCH_WORKTREE_CACHE` 优先于系统缓存默认值。只给派单 CLI 设置这个变量不会改变正在运行的网关。可查看本地 `GET /local/workspace` 的 `worktree_cache` 确认解析出的根及来源，再用任务的 `execution_root` 确认新隔离树的实际位置。
 
-ego 新任务空间若只有一个 Agent 自建的新标签页，GemLatch 会复用它。完成的独立派单只有在报告已保存、原任务回执仍匹配、工具与验收均已结束时，才会关闭本任务自建的页面。写入任务还需有已保存的补丁。续接会话和用户控制的页面会保留。完成页的关闭动作不等其他任务结束；只交还空间所有权的后台流程会等网关空闲。关闭结果可按任务 ID 查报告目录旁的 `cleanup.log`。
+ego 新任务空间若只有一个 Agent 自建的新标签页，GemLatch 会复用它。完成的独立派单只有在报告已保存、原任务回执仍匹配、工具与验收均已结束时，才会关闭本任务自建的页面。写入任务还需有已保存的补丁。续接会话和用户控制的页面会保留。完成页的关闭动作不等其他任务结束；只交还空间所有权的后台流程会等网关空闲。关闭结果可按任务 ID 查报告目录旁的 `cleanup.log`。待清理记录跨重启保留，默认每 30 分钟复查一次，可用 `GEMLATCH_EGO_REVIEW_INTERVAL_SEC` 调整。队列为空时网关不打开浏览器。24 小时内无法确认交付时保留标签。超时后核实的迟到回复会另存为 `.late-reply.json`，原任务状态和聊天记录保留。
+
+### 工具审批与原任务续接
+
+`gemlatch task status <task-id>` 会显示待审批的工具、页面可见范围、选项和卡片 ID。用户明确授权当前卡片后，调用 `gemlatch task approval <task-id> --allow-once <card-id>`。拒绝时使用 `--deny <card-id>`。授权与原任务、原会话及工作树绑定，批准后继续等待同一任务。过期任务无法恢复审批。
+
+委派 Worker 调用 MCP 工具时需携带原任务 ID，包括只读调用。网关用它核对任务的工作区与运行状态，并阻止终态任务继续写入。
 
 用 `gemlatch task batch-submit --batch-file tasks.json --idempotency-key project-run --priority 10` 提交批次。运行 `gemlatch task batch-status --summary` 查看批次与优先级。网关负责按优先级和入队时间调度等待的批次，同一工作目录一次运行一个批次。用 `gemlatch task batch-pause <batch-id>` 暂停批次的新任务派发，已运行的任务会完成当前一轮，用 `gemlatch task batch-resume <batch-id>` 重新入队，用 `gemlatch task batch-priority <batch-id> --priority 10` 调整优先级。
 
