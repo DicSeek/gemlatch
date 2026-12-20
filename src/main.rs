@@ -669,7 +669,17 @@ async fn run_main() {
                     cdp_port,
                     selectors,
                 } => run_probe_cdp(cdp_port, selectors.as_deref()).await,
-                TaskAction::Quota { port } => gemlatch::delegate::run_task_quota(port).await,
+                TaskAction::Quota {
+                    port,
+                    ego_space,
+                    target_id,
+                } => {
+                    gemlatch::delegate::run_task_quota(
+                        port,
+                        ego_space.as_deref().zip(target_id.as_deref()),
+                    )
+                    .await
+                }
                 TaskAction::Status { port, task_id } => {
                     run_task_status(port, task_id.as_deref()).await
                 }

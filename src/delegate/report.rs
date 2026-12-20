@@ -87,6 +87,9 @@ pub struct FullDelegateReport {
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct DelegateReport {
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub ego_cleanup: Option<super::watchdog::EgoPageCleanup>,
     pub task_id: String,
     pub status: TaskStatus,
     pub exit_code: i32,

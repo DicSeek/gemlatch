@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::clock::{DateTime, SecondsFormat, Utc};
@@ -39,8 +40,8 @@ use super::session::{
     select_or_open_leased_tab,
 };
 use super::{
-    DelegateError, DelegateErrorKind, DelegateOptions, EXIT_NEEDS_HUMAN, EXIT_REVIEW_REJECTED,
-    exit_reason_for_code,
+    DelegateError, DelegateErrorKind, DelegateOptions, EXIT_COMPLETED, EXIT_NEEDS_HUMAN,
+    EXIT_REVIEW_REJECTED, exit_reason_for_code,
 };
 
 const DEFAULT_READY_TIMEOUT_SEC: u64 = 60;
@@ -55,6 +56,97 @@ fn resolve_ready_timeout() -> Duration {
     Duration::from_secs(parse_ready_timeout_secs(
         std::env::var("GEMLATCH_READY_TIMEOUT_SEC").ok().as_deref(),
     ))
+}
+
+#[derive(Clone, Debug)]
+pub struct EgoPageCleanup {
+    lease: Arc<super::cdp_lease::CdpTargetLease>,
+    selectors: DomSelectors,
+}
+
+pub(super) async fn cleanup_finished_ego_page(port: u16, report: &mut DelegateReport) {
+    let Some(cleanup) = report.ego_cleanup.take() else {
+        return;
+    };
+    let Some(url) = report
+        .chat_url
+        .as_deref()
+        .filter(|url| is_specific_gemini_chat_url(url))
+    else {
+        return;
+    };
+    let Some(report_path) = report
+        .report_path
+        .as_deref()
+        .map(Path::new)
+        .filter(|path| path.is_file())
+    else {
+        return;
+    };
+    if report.status != TaskStatus::Completed
+        || report.exit_code != EXIT_COMPLETED
+        || report.send_phase.as_deref() != Some("sent")
+        || report.acceptance_passed == Some(false)
+        || report.report_copy_error.is_some()
+        || report.report_copy_pending_since.is_some()
+        || report.partial_output
+        || !report.blockers.is_empty()
+        || report.isolation.as_ref().is_some_and(|isolation| {
+            isolation.retained_worktree.is_some() || isolation.preservation_error.is_some()
+        })
+    {
+        return;
+    }
+    let changes = !report.changed_files.is_empty() || !report.git_diff_stat.trim().is_empty();
+    if changes
+        && !report.isolation.as_ref().is_some_and(|isolation| {
+            isolation
+                .delivery_patch_path
+                .as_deref()
+                .or(isolation.patch_path.as_deref())
+                .is_some_and(Path::is_file)
+        })
+    {
+        return;
+    }
+    let Ok(snapshot) = get_json::<TaskEnvelope>(
+        port,
+        &format!("/local/tasks/{}", report.task_id),
+        Duration::from_secs(4),
+    )
+    .await
+    else {
+        return;
+    };
+    if snapshot.task.status != TaskStatus::Completed
+        || snapshot.task.acceptance_pending.is_some()
+        || snapshot.mcp_heartbeat.in_flight_calls != 0
+        || snapshot.mcp_heartbeat.acceptance_in_flight != 0
+        || snapshot
+            .task
+            .instructions
+            .iter()
+            .any(|instruction| instruction.delivered_at.is_none())
+    {
+        return;
+    }
+    let Some((space, target)) = cleanup
+        .lease
+        .target_id()
+        .strip_prefix("ego://")
+        .and_then(|address| address.rsplit_once('/'))
+    else {
+        return;
+    };
+    let result = crate::ego_bridge::run_state_in_space(
+        space,
+        "closeFinished",
+        json!({"targetId": target, "taskId": report.task_id, "url": url,
+               "probe": crate::gemini_dom::page_probe_script(&cleanup.selectors, false)}),
+        Duration::from_secs(15),
+    )
+    .await;
+    crate::ego_release::log_page_cleanup(report_path, &report.task_id, result);
 }
 
 struct DelegatePage<'a> {
@@ -1018,7 +1110,7 @@ pub(super) async fn execute_prepared(
         Duration::from_secs(30)
     };
     let dispatch_wait_started = Instant::now();
-    let (target, skip_mention, opened_new_tab, _target_lease) = match select_or_open_leased_tab(
+    let (target, skip_mention, opened_new_tab, target_lease) = match select_or_open_leased_tab(
         opts.cdp_port,
         &targets,
         session.as_ref(),
@@ -1346,6 +1438,19 @@ pub(super) async fn execute_prepared(
         update_persisted_full_report(&mut report);
     }
 
+    if opened_new_tab
+        && target_lease.target_id().starts_with("ego://")
+        && !opts.persist_session
+        && !opts.continue_chat
+        && !opts.cross_review
+        && report.status == TaskStatus::Completed
+        && report.exit_code == EXIT_COMPLETED
+    {
+        report.ego_cleanup = Some(EgoPageCleanup {
+            lease: Arc::new(target_lease),
+            selectors,
+        });
+    }
     Ok(report)
 }
 

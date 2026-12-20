@@ -327,9 +327,22 @@ async fn probe_page_inner(
     selectors: &DomSelectors,
     include_reply: bool,
 ) -> Result<(PageProbe, String), DomError> {
+    let mut val = cdp
+        .eval_json(&page_probe_script(selectors, include_reply))
+        .await?;
+    let reply = match val.get_mut("last_reply").map(serde_json::Value::take) {
+        Some(serde_json::Value::String(reply)) => reply,
+        _ => String::new(),
+    };
+    let probe = serde_json::from_value(val)
+        .map_err(|err| CdpError::Protocol(format!("invalid page probe response: {err}")))?;
+    Ok((probe, reply))
+}
+
+pub(crate) fn page_probe_script(selectors: &DomSelectors, include_reply: bool) -> String {
     let sel_json = serde_json::to_string(selectors).unwrap_or_else(|_| "{}".into());
     let full_reply = if include_reply { "lastText" } else { "null" };
-    let script = format!(
+    format!(
         r#"(() => {{
             {VISIBILITY_HELPER}
             {PROBE_HELPERS}
@@ -411,15 +424,7 @@ async fn probe_page_inner(
                 web_model: webModel,
             }};
         }})()"#
-    );
-    let mut val = cdp.eval_json(&script).await?;
-    let reply = match val.get_mut("last_reply").map(serde_json::Value::take) {
-        Some(serde_json::Value::String(reply)) => reply,
-        _ => String::new(),
-    };
-    let probe = serde_json::from_value(val)
-        .map_err(|err| CdpError::Protocol(format!("invalid page probe response: {err}")))?;
-    Ok((probe, reply))
+    )
 }
 
 pub(crate) async fn probe_unblocked_page(

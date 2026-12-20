@@ -71,6 +71,8 @@ EOF
 2. **Use `-CrossReview` for high-risk changes**: Prefer `--cross-review --fail-on-review-blocker` to have a second read-only session inspect the diff instead of reading large diffs in the orchestrator.
 3. **2-round circuit breaker**: Cap rework for any subtask at `2` rounds; if round 2 still fails acceptance, stop delegating and finish locally.
 
+For ego cleanup, confirm the original task is terminal and its receipt and report or patch are saved. Close only pages created for that task. Keep user-controlled pages and conversations still generating, being verified, or awaiting continuation.
+
 ## 5. Exit Codes, Quota Protection & Allow Card Red Lines
 
 | Exit Code | Status | Action |

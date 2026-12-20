@@ -26,8 +26,8 @@ use crate::clock::{SecondsFormat, Utc};
 /// finalize the task and gives the host agent a head start on follow-ups.
 pub const DEFAULT_RELEASE_DELAY_SEC: u64 = 10;
 
-const RELEASE_ATTEMPTS: u32 = 3;
-const RELEASE_RETRY_DELAY_SEC: u64 = 10;
+const RELEASE_ATTEMPTS: u32 = 120;
+const RELEASE_RETRY_DELAY_SEC: u64 = 60;
 
 pub struct ReleaseSchedule {
     pub delay_sec: u64,
@@ -60,10 +60,27 @@ fn append_log(log_file: Option<&Path>, message: &str) {
     }
 }
 
+pub(crate) fn log_page_cleanup(
+    report_path: &Path,
+    task_id: &str,
+    result: Result<serde_json::Value, String>,
+) {
+    let log = report_path.to_str().and_then(cleanup_log_from_report);
+    let outcome = match result {
+        Ok(value) => value.to_string(),
+        Err(error) => format!("failed: {error}"),
+    };
+    append_log(
+        log.as_deref(),
+        &format!("task={task_id} page_cleanup={outcome}"),
+    );
+}
+
 fn spawn_detached_self(args: &[String]) -> std::io::Result<()> {
     let exe = std::env::current_exe()?;
     let mut cmd = Command::new(exe);
     cmd.args(args)
+        .env("GEMLATCH_EGO_SPACE", crate::ego_bridge::ego_space_name())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -89,9 +106,11 @@ async fn gateway_has_no_active_tasks(port: u16) -> Result<bool, String> {
     struct Health {
         #[serde(default)]
         active_task_ids: Vec<String>,
+        #[serde(default)]
+        in_flight_calls: usize,
     }
     match crate::local_http::get_json::<Health>(port, "/health", Duration::from_secs(2)).await {
-        Ok(h) => Ok(h.active_task_ids.is_empty()),
+        Ok(h) => Ok(h.active_task_ids.is_empty() && h.in_flight_calls == 0),
         Err(e) => Err(format!("gateway health unavailable: {e}")),
     }
 }

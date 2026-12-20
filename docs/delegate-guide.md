@@ -121,7 +121,7 @@ gemlatch task batch-status --summary --port 3006
 gemlatch task batch-status [<batch-id>] --port 3006
 gemlatch task batch-cancel <batch-id> [--abort-inflight] --port 3006
 
-# 9. Task 模式会自动按任务复杂度选择 Hydrogen 或 Neon；也可手动指定档位
+# 9. Task 模式会自动按任务复杂度选择 Helium 或 Neon；也可手动指定档位
 gemlatch delegate --task-file .gemlatch/task.md --ui-mode task --new-chat --format json
 gemlatch delegate --task-file .gemlatch/task.md --task-reasoning deep --new-chat --format json
 ```
@@ -176,11 +176,11 @@ Summary: all active checks passed (port=3006, cdp_port=9222, skip_cdp=false).
 
 ### 2.2 Task 模式推理强度
 
-- Task 模式下未指定 `--web-model` 且未配置 `GEMLATCH_WEB_MODEL` 时，GemLatch 会根据任务文本自动选择档位；`--task-reasoning auto` 可显式启用自动判断。复杂实现、架构/性能/安全审查、根因分析和多步骤任务倾向选 `Deeper analysis / Neon`；简短问答和简单任务默认选 `Everyday help / Hydrogen`。判断在本地完成，不会额外调用模型。
-- `--task-reasoning everyday` 手动选择 `Everyday help / Hydrogen`；`--task-reasoning deep` 手动选择 `Deeper analysis / Neon`。
+- Task 模式按任务文本自动选档。复杂实现、审查和多步骤任务倾向 Neon；简短问答与简单任务默认选 Helium。判断在本地完成。
+- `--task-reasoning everyday` 请求 Helium；`--task-reasoning deep` 请求 Neon。
 - 设置该参数会自动要求并验证 Task 模式，派发前也会重新读取页面确认模型；菜单或页面状态不匹配时拒绝发送。该参数与 `--web-model` 互斥。
 - 批处理可在 manifest 的 `defaults.task_reasoning` 或单个任务的 `task_reasoning` 中填写 `auto` / `everyday` / `deep`。自动判断是基于任务文本的本地启发式规则，任务复杂度判断可能不完全符合预期，可用 `everyday` / `deep` 手动覆盖。
-- `everyday` 是 GemLatch 请求 Hydrogen 的预设。若要明确选 Helium，单任务使用 `--ui-mode task --web-model Helium`，批次可在单项或 `defaults` 填写 `"ui_mode": "task", "web_model": "Helium"`。同一层级不要同时指定 `task_reasoning`。页面需明确显示 Helium 才会发送。仅显示 `Everyday help` 时不足以确认 Helium。
+- 单任务也可用 `--ui-mode task --web-model Helium`，批次可在单项或 `defaults` 填写 `"ui_mode": "task", "web_model": "Helium"`。同一层级不要同时指定 `task_reasoning`。页面需明确显示 Helium 才会发送。仅显示 `Everyday help` 时不足以确认 Helium。
 
 若 Gemini 更新后无法发现模式控件，委派会继续 fail-closed 并返回退出码 `13`。可用 `gemlatch task probe-cdp --cdp-port 9222` 检查 `ui_mode`，或通过 `selectors.toml` 的 `mode_button` 配置经页面验证的选择器：
 
@@ -426,9 +426,13 @@ Agent 可运行 `gemlatch task status <task-id>` 查看任务详情，或运行 
 
 `gemlatch task quota --port 3006` 查询最近观测，不打开 Gemini 页面，也不发送消息。使用 `GEMLATCH_QUOTA_ACCOUNT` 设置一个不含凭据的账号别名。同一账号的直接派单进程使用同一个别名，不同账号使用不同别名。`task batch-submit` 会固化提交者的别名，供网关启动和恢复该批次。未设置时使用 `default`。记录区分页面重置提示、推算冷却和已过期观测。缺少页面证据时，模型的剩余额度和总限额均为 `null`。页面日期未标时区时按派单机器的本地时区解释，结果以 UTC 输出。
 
+若专用 ego 标签页已经打开「设置 → 用量限额」，用 `gemlatch task quota --ego-space <空间> --target-id <标签目标ID>` 刷新该页，等待新数据，再读取当前用量和每周用量。命令只刷新指定的 Agent 自建限额页，不打开设置、不发送消息。刷新失败时返回错误。账号百分比不分摊到单个模型。结果保留页面重置原文，并能转换时输出 UTC 时间。页面观测不会改写模型冷却。
+
 沙盒网关的写入批次按实际工作树目录分组。每组使用已绑定到该目录的网关；不同工作树上的独立任务也可用获准的 `delegate --concurrent --isolate` 分开提交。配置额外只读根不会授予写权限。批次预检失败时先修正工作区分组，再重新提交。
 
 隔离工作树由网关创建。启动网关的进程环境中，绝对路径 `GEMLATCH_WORKTREE_CACHE` 优先于系统缓存默认值。只给派单 CLI 设置这个变量不会改变正在运行的网关。可查看本地 `GET /local/workspace` 的 `worktree_cache` 确认解析出的根及来源，再用任务的 `execution_root` 确认新隔离树的实际位置。
+
+ego 新任务空间若只有一个 Agent 自建的新标签页，GemLatch 会复用它。完成的独立派单只有在报告已保存、原任务回执仍匹配、工具与验收均已结束时，才会关闭本任务自建的页面。写入任务还需有已保存的补丁。续接会话和用户控制的页面会保留。完成页的关闭动作不等其他任务结束；只交还空间所有权的后台流程会等网关空闲。关闭结果可按任务 ID 查报告目录旁的 `cleanup.log`。
 
 用 `gemlatch task batch-submit --batch-file tasks.json --idempotency-key project-run --priority 10` 提交批次。运行 `gemlatch task batch-status --summary` 查看批次与优先级。网关负责按优先级和入队时间调度等待的批次，同一工作目录一次运行一个批次。用 `gemlatch task batch-pause <batch-id>` 暂停批次的新任务派发，已运行的任务会完成当前一轮，用 `gemlatch task batch-resume <batch-id>` 重新入队，用 `gemlatch task batch-priority <batch-id> --priority 10` 调整优先级。
 

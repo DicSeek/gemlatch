@@ -10,6 +10,7 @@ use crate::task_bus::TaskStatus;
 
 #[test]
 fn automatic_task_reasoning_uses_deep_for_complex_work_and_everyday_by_default() {
+    assert_eq!(TaskReasoning::Everyday.web_model(), "Helium");
     assert_eq!(
         TaskReasoning::Auto.resolve("帮我总结这段文字"),
         TaskReasoning::Everyday

@@ -185,7 +185,7 @@ pub enum TaskReasoning {
 impl TaskReasoning {
     pub fn web_model(self) -> &'static str {
         match self {
-            Self::Auto | Self::Everyday => "Hydrogen",
+            Self::Auto | Self::Everyday => "Helium",
             Self::Deep => "Neon",
         }
     }
@@ -458,7 +458,10 @@ pub async fn run_probe_cdp(cdp_port: u16, selectors_path: Option<&Path>) -> i32 
     }
 }
 
-pub async fn run_task_quota(port: u16) -> i32 {
+pub async fn run_task_quota(port: u16, page: Option<(&str, &str)>) -> i32 {
+    if let Some((space, target)) = page {
+        return quota::read_visible_panel(space, target).await;
+    }
     match get_json::<Value>(
         port,
         &crate::runtime_state::quota_path("quota"),
@@ -476,6 +479,8 @@ pub async fn run_task_quota(port: u16) -> i32 {
         }
     }
 }
+
+mod quota;
 
 pub async fn run_task_status(port: u16, task_id: Option<&str>) -> i32 {
     let path = match task_id {
@@ -873,7 +878,8 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
     // state is known (detached dispatchers return Ok(None); their worker
     // schedules the release instead). No-op unless the driver is ego.
     match result {
-        Ok(Some(report)) => {
+        Ok(Some(mut report)) => {
+            watchdog::cleanup_finished_ego_page(cleanup_port, &mut report).await;
             if cleanup_after_sec > 0
                 && report.status == crate::task_bus::TaskStatus::Completed
                 && let Some(chat_url) = report.chat_url.as_deref()

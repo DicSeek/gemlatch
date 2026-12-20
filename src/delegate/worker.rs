@@ -228,6 +228,7 @@ async fn finish(prepared: PreparedDelegate) -> Result<DelegateReport, DelegateEr
     report.report_copy_pending_since = override_path
         .as_ref()
         .map(|_| crate::runtime_state::unix_now());
+    let ego_cleanup = report.ego_cleanup.take();
     let mut report = Box::pin(finish_remote(port, &report)).await?;
     if report.exit_reason == "recovery_pending" {
         return Ok(report);
@@ -252,6 +253,8 @@ async fn finish(prepared: PreparedDelegate) -> Result<DelegateReport, DelegateEr
             }
         }
     }
+    report.ego_cleanup = ego_cleanup;
+    super::watchdog::cleanup_finished_ego_page(port, &mut report).await;
     Ok(report)
 }
 

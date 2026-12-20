@@ -372,7 +372,7 @@ pub(super) struct DelegateArgs {
     /// Required Gemini Web model name(s), comma-separated or repeatable (e.g. "Hydrogen,Pro"; or GEMLATCH_WEB_MODEL env). Fails closed if none match.
     #[arg(long = "web-model")]
     pub(super) web_models: Vec<String>,
-    /// Task reasoning preset (auto, everyday requests Hydrogen, deep requests Neon). For Helium, use --web-model Helium.
+    /// Task reasoning preset (auto, everyday requests Helium, deep requests Neon).
     #[arg(long = "task-reasoning", value_enum, conflicts_with = "web_models")]
     pub(super) task_reasoning: Option<TaskReasoning>,
     /// Start a fresh Gemini Web chat (default).
@@ -493,6 +493,11 @@ pub(super) enum TaskAction {
     Quota {
         #[arg(long, default_value_t = 3006)]
         port: u16,
+        /// Refresh and read an already open Usage Limits page in this agent-owned ego space.
+        #[arg(long, requires = "target_id")]
+        ego_space: Option<String>,
+        #[arg(long, requires = "ego_space")]
+        target_id: Option<String>,
     },
     /// Probe Chrome CDP connection, Gemini tab, login status and DOM selectors.
     ProbeCdp {

@@ -96,6 +96,7 @@ fn read_existing_record(path: &Path) -> Option<CdpTargetLeaseRecord> {
     serde_json::from_slice(&bytes).ok()
 }
 
+#[derive(Debug)]
 pub struct CdpTargetLease {
     key: (PathBuf, String),
     lock_file: File,

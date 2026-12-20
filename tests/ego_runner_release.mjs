@@ -7,25 +7,42 @@ import test from "node:test";
 
 const runner = new URL("../src/ego_runner.js", import.meta.url).href;
 
-function run({ state = "finish", labels = ["p1"], ownership = "agent", failure = null } = {}) {
+const chat = "https://gemini.google.com/app/test";
+const finished = { url: chat, last_user_task_id: "t_abcd", input_ready: true, input_empty: true, reply_count: 1 };
+
+function run({ state = "finish", labels = ["p1"], ownership = "agent", failure = null,
+  tabs = labels.map(label => ({ label, targetId: label, openedBy: "agent", url: chat })),
+  probe = finished, refreshedProbe = probe, absent = false, navigationFailure = false } = {}) {
   const directory = mkdtempSync(join(tmpdir(), "gemlatch-ego-release-"));
   try {
     const config = join(directory, "config.json");
     const out = join(directory, "output.json");
     const calls = join(directory, "calls.json");
-    writeFileSync(config, JSON.stringify({ state, out, args: { keep: ["p1"] } }));
+    writeFileSync(config, JSON.stringify({ state, out, args: { targetId: "p1", taskId: "t_abcd", url: chat, probe: "mock" } }));
     const script = `
       import { appendFileSync } from "node:fs";
       globalThis.GEMLATCH_STATE = ${JSON.stringify(config)};
-      globalThis.listTaskSpaces = async () => [
+      let absent = ${absent};
+      let reloaded = false;
+      const tabs = ${JSON.stringify(tabs)};
+      globalThis.listTaskSpaces = async () => absent ? [] : [
         { name: "GemLatch", ownership: ${JSON.stringify(ownership)} },
       ];
       const record = (value) => appendFileSync(${JSON.stringify(calls)}, JSON.stringify(value) + "\\n");
       globalThis.useTaskSpace = async () => ({
-        tabs: async () => ${JSON.stringify(labels)}.map((label) => ({ label })),
+        tabs: async () => tabs,
         page: (label) => {
           record({ page: label });
-          return {};
+          return {
+            evaluate: async () => reloaded ? (${JSON.stringify(refreshedProbe)}) : (${JSON.stringify(probe)}),
+            reload: async () => { reloaded = true; record({ reload: label }); },
+            goto: async (url) => {
+              record({ goto: label });
+              if (${navigationFailure}) throw new Error("navigation failed");
+              tabs.find(tab => tab.label === label).url = url;
+            },
+            close: async () => record({ close: label }),
+          };
         },
         newPage: async () => {
           record({ page: "new" });
@@ -37,6 +54,10 @@ function run({ state = "finish", labels = ["p1"], ownership = "agent", failure =
           if (failure && keep.length > 0) throw new Error(failure);
         },
       });
+      globalThis.createTaskSpace = async () => {
+        absent = false;
+        return useTaskSpace();
+      };
       await import(${JSON.stringify(runner)});
     `;
     writeFileSync(calls, "");
@@ -88,12 +109,12 @@ test("leaves a user-controlled space untouched", () => {
   });
 });
 
-test("reuses and keeps the only page when its label changed", () => {
+test("ping observes without making a page and finish keeps relabeled tabs", () => {
   const labels = ["p2"];
   assert.deepEqual(run({ state: "ping", labels }), {
     status: 0,
     response: { ok: true, value: "pong" },
-    calls: [{ page: "p2" }],
+    calls: [],
   });
   assert.deepEqual(run({ labels }), {
     status: 0,
@@ -102,17 +123,50 @@ test("reuses and keeps the only page when its label changed", () => {
   });
 });
 
-test("fails closed when several tabs could be the working page", () => {
-  for (const state of ["ping", "finish"]) {
-    const result = run({ state, labels: ["p2", "p3"] });
-    assert.equal(result.status, 2);
-    assert.match(result.response.error, /cannot identify the GemLatch working page/);
-    assert.deepEqual(result.calls, []);
+test("closes only the completed task in a space with other task and user pages", () => {
+  const tabs = [
+    { label: "p4", targetId: "p1", openedBy: "agent", url: chat },
+    { label: "p2", targetId: "p2", openedBy: "agent", url: chat },
+    { label: "p3", targetId: "p3", openedBy: "unknown", url: chat },
+  ];
+  const result = run({ state: "closeFinished", tabs });
+  assert.deepEqual(result.calls, [{ page: "p4" }, { close: "p4" }]);
+  assert.equal(result.response.value.closed, true);
+});
+
+test("manual close, takeover, reused conversation and generation preserve pages", () => {
+  for (const options of [
+    { labels: [] }, { ownership: "agentDelegatedToUser" },
+    { probe: { ...finished, last_user_task_id: "t_ffff" } },
+    { probe: { ...finished, generating: true } },
+    { tabs: [{ label: "p1", targetId: "p1", url: chat, openedBy: "unknown" }] },
+  ]) {
+    const result = run({ state: "closeFinished", ...options });
+    assert.equal(result.response.value.closed, false);
+    assert.ok(result.calls.every(call => !call.close));
   }
 });
 
-test("creates a page only for an empty task space", () => {
-  const result = run({ state: "ping", labels: [] });
-  assert.equal(result.status, 0);
-  assert.deepEqual(result.calls, [{ page: "new" }]);
+test("new space reuses its starter blank and cleans it if navigation fails", () => {
+  const tabs = [{ label: "p1", targetId: "p1", openedBy: "agent", url: "chrome://newtab/" }];
+  const result = run({ state: "open", tabs, absent: true });
+  assert.deepEqual(result.calls, [{ page: "p1" }, { goto: "p1" }]);
+  assert.equal(result.response.value.url, chat);
+  const failure = run({ state: "open", tabs, absent: true, navigationFailure: true });
+  assert.deepEqual(failure.calls, [{ page: "p1" }, { goto: "p1" }, { close: "p1" }]);
+  assert.match(failure.response.error, /navigation failed/);
+});
+
+test("quota returns the refreshed document and leaves a non-quota page unchanged", () => {
+  const result = run({
+    state: "readQuota",
+    probe: { timeOrigin: 100, lines: ["已使用 27%"] },
+    refreshedProbe: { timeOrigin: 200, lines: ["已使用 29%"] },
+  });
+  assert.deepEqual(result.calls, [{ page: "p1" }, { reload: "p1" }]);
+  assert.equal(result.response.value.refreshed, true);
+  assert.deepEqual(result.response.value.lines, ["已使用 29%"]);
+  const other = run({ state: "readQuota", probe: null });
+  assert.deepEqual(other.calls, [{ page: "p1" }]);
+  assert.equal(other.response.value, null);
 });

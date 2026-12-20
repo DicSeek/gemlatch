@@ -64,11 +64,11 @@ async function findTask(createIfMissing) {
       task = await useTaskSpace(SPACE);
     }
   } else if (createIfMissing) {
-    task = await createTaskSpace(SPACE);
+    return { task: await createTaskSpace(SPACE), created: true };
   } else {
     throw new Error("the original ego task space is no longer available");
   }
-  return task;
+  return { task, created: false };
 }
 
 // Runtime.evaluate with CDP semantics (returnByValue + awaitPromise), falling
@@ -176,6 +176,74 @@ async function runFinish() {
   }
 }
 
+async function closeFinished(args) {
+  const entry = (await listTaskSpaces()).find((space) => space.name === SPACE);
+  if (!entry || entry.ownership !== "agent") return { closed: false, reason: "space_not_agent_owned" };
+  const task = await useTaskSpace(SPACE);
+  const candidate = (await task.tabs()).find((tab) => tab.targetId === args.targetId);
+  if (!candidate) return { closed: false, reason: "target_absent" };
+  if (!candidate.label || candidate.openedBy !== "agent" || candidate.url !== args.url) {
+    return { closed: false, reason: "target_changed_or_unowned" };
+  }
+  const page = task.page(candidate.label);
+  const probe = (await evalExpression(page, args.probe, 5000)).value;
+  if (!probe || probe.url !== args.url || probe.last_user_task_id !== args.taskId ||
+      !probe.input_ready || !probe.input_empty || probe.generating || probe.approval_card_visible ||
+      probe.login_redirect || probe.captcha_required || probe.rate_limited || !(probe.reply_count > 0)) {
+    return { closed: false, reason: "page_not_settled_for_task" };
+  }
+  const current = (await task.tabs()).find((tab) => tab.targetId === args.targetId);
+  const owner = (await listTaskSpaces()).find((space) => space.name === SPACE);
+  if (owner?.ownership !== "agent" || !current || current.label !== candidate.label ||
+      current.openedBy !== "agent" || current.url !== args.url) {
+    return { closed: false, reason: "target_or_owner_changed" };
+  }
+  await page.close();
+  return { closed: true };
+}
+
+function isOwnedBlank(tab) {
+  return tab?.label && tab.targetId && tab.openedBy === "agent" &&
+    (tab.url === "about:blank" || tab.url === "chrome://newtab/");
+}
+
+async function readQuota(args) {
+  const owner = (await listTaskSpaces()).find((space) => space.name === SPACE);
+  if (owner?.ownership !== "agent") throw new Error("quota read requires an agent-owned space");
+  const task = await useTaskSpace(SPACE);
+  const tab = (await task.tabs()).find(({targetId}) => targetId === args.targetId);
+  if (!tab?.label || tab.openedBy !== "agent") throw new Error("quota target is absent or user owned");
+  const page = task.page(tab.label);
+  const probe = `(() => {
+    if (location.origin !== "https://gemini.google.com") return null;
+    const lines = document.body.innerText.split("\\n").map(line => line.trim()).filter(Boolean);
+    if (!lines.some(line => /^(用量限额|使用限额|使用限制|usage limits?)$/i.test(line))) return null;
+    const keep = /^(当前用量|每周限额|当前限额|current usage|weekly usage|weekly limit|已使用\\s*\\d+(?:\\.\\d+)?\\s*%|\\d+(?:\\.\\d+)?\\s*%\\s*used|重置时间[：:]|(?:resets?|refreshes?)\\b)/i;
+    return {
+      lines: lines.filter(line => keep.test(line)).slice(0, 30),
+      timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      timeOrigin: performance.timeOrigin,
+    };
+  })()`;
+  const before = (await evalExpression(page, probe, 5000)).value;
+  if (!before?.timeOrigin) return null;
+  const current = (await task.tabs()).find(({targetId}) => targetId === args.targetId);
+  const currentOwner = (await listTaskSpaces()).find((space) => space.name === SPACE);
+  if (currentOwner?.ownership !== "agent" || current?.label !== tab.label || current.openedBy !== "agent" || current.url !== tab.url) {
+    throw new Error("quota target changed before refresh");
+  }
+  await page.reload();
+  for (let attempt = 0; attempt < 12; attempt++) {
+    const after = (await evalExpression(page, probe, 5000)).value;
+    if (after?.timeOrigin > before.timeOrigin &&
+        after.lines.some(line => /%|重置时间|resets?|refreshes?/i.test(line))) {
+      return { ...after, refreshed: true };
+    }
+    await sleep(500);
+  }
+  throw new Error("fresh Gemini Usage Limits data did not appear after refresh");
+}
+
 async function main() {
   const state = String(cfg.state || "");
   if (state === "finish") {
@@ -185,16 +253,46 @@ async function main() {
   const args = cfg.args || {};
   let value;
   try {
-    const task = await findTask(state === "ping" || state === "open" || (state === "list" && !args.existingOnly));
     if (state === "ping") {
-      value = "pong";
-    } else if (state === "list") {
+      await listTaskSpaces();
+      writeFileSync(OUT, JSON.stringify({ ok: true, value: "pong" }));
+      return;
+    }
+    if (state === "closeFinished") {
+      writeFileSync(OUT, JSON.stringify({ ok: true, value: await closeFinished(args) }));
+      return;
+    }
+    if (state === "readQuota") {
+      writeFileSync(OUT, JSON.stringify({ ok: true, value: await readQuota(args) }));
+      return;
+    }
+    if (state === "list" && !args.existingOnly && !(await listTaskSpaces()).some((space) => space.name === SPACE)) {
+      writeFileSync(OUT, JSON.stringify({ ok: true, value: [] }));
+      return;
+    }
+    const { task, created: createdSpace } = await findTask(state === "open");
+    if (state === "list") {
       value = describeTabs(await task.tabs());
     } else if (state === "open") {
-      const before = new Set((await task.tabs()).map(({targetId}) => targetId));
-      const page = await task.newPage();
-      await executeState(page, "goto", args);
-      const created = describeTabs(await task.tabs()).filter(({targetId}) => !before.has(targetId));
+      const tabs = await task.tabs();
+      const before = new Set(tabs.map(({targetId}) => targetId));
+      const starter = createdSpace && tabs.length === 1 && isOwnedBlank(tabs[0]) ? tabs[0] : null;
+      const page = starter ? task.page(starter.label) : await task.newPage();
+      const added = (await task.tabs()).filter(tab => starter ? tab.targetId === starter.targetId : !before.has(tab.targetId));
+      if (added.length !== 1) throw new Error("cannot identify the new ego target");
+      try {
+        await executeState(page, "goto", args);
+      } catch (error) {
+        if (!takeoverCode(error)) {
+          try {
+            const owner = (await listTaskSpaces()).find((space) => space.name === SPACE);
+            const current = (await task.tabs()).find((tab) => tab.targetId === added[0].targetId);
+            if (owner?.ownership === "agent" && isOwnedBlank(current)) await page.close();
+          } catch { /* preserve the original navigation failure */ }
+        }
+        throw error;
+      }
+      const created = describeTabs(await task.tabs()).filter(({targetId}) => targetId === added[0].targetId);
       if (created.length !== 1) throw new Error("cannot identify the new ego target");
       value = created[0];
     } else {
