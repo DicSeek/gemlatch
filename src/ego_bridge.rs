@@ -313,7 +313,11 @@ pub async fn run_state_in_space(
         file_url(&runner),
     );
 
-    let mut child = match tokio::process::Command::new(&exe)
+    let mut command = tokio::process::Command::new(&exe);
+    // Detached delegate workers have no console. Keep browser RPCs windowless.
+    #[cfg(windows)]
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    let mut child = match command
         .args(["nodejs", "-e", &bootstrap])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -430,6 +434,20 @@ mod tests {
             tokio::join!(first, second),
             ("Android".into(), "AI search".into())
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires the local ego browser and an interactive Windows desktop"]
+    async fn live_repeated_ego_probes() {
+        for _ in 0..24 {
+            assert_eq!(
+                run_state("ping", json!({}), Duration::from_secs(5))
+                    .await
+                    .expect("read-only ego probe"),
+                json!("pong")
+            );
+        }
     }
 
     #[test]
