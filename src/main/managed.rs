@@ -4124,6 +4124,57 @@ mod recovery_tests {
     }
 
     #[tokio::test]
+    async fn first_read_only_worker_allows_three_followup_workers() {
+        let (_temp, manager, _) = git_fixture();
+        let recon = json!({"prompt":"inspect", "template":"recon", "allow_concurrent":true});
+        let first = manager
+            .submit_task(serde_json::from_value(recon.clone()).unwrap())
+            .await
+            .unwrap();
+        let first_id = first["task_id"].as_str().unwrap();
+        let bus = manager.current_tools().task_bus().unwrap();
+        assert!(bus.claim_pending_task(Some(first_id)).unwrap().is_some());
+        assert!(manager.runtime().unwrap().legacy_lease().unwrap().is_none());
+
+        let writer = manager
+            .submit_task(
+                serde_json::from_value(json!({
+                    "prompt":"write", "template":"build", "allow_concurrent":true,
+                    "managed":{"isolate":true}
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let writer_id = writer["task_id"].as_str().unwrap();
+        let mut readers = vec![first_id.to_owned()];
+        for _ in 0..2 {
+            let reader = manager
+                .submit_task(serde_json::from_value(recon.clone()).unwrap())
+                .await
+                .unwrap();
+            readers.push(reader["task_id"].as_str().unwrap().to_owned());
+        }
+        assert_eq!(bus.active_task_count(), 4);
+        let (status, _) = manager
+            .submit_task(serde_json::from_value(recon).unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        for id in readers {
+            bus.cancel_with_transition(&id).unwrap();
+        }
+        bus.cancel_with_transition(writer_id).unwrap();
+        let lease = manager
+            .runtime()
+            .unwrap()
+            .lease_for(writer_id)
+            .unwrap()
+            .unwrap();
+        manager.recover(&lease).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn legacy_lease_rejects_concurrent_submission_with_conflict() {
         let (_temp, manager, lease) = fixture();
         manager.runtime.as_ref().unwrap().set_lease(&lease).unwrap();

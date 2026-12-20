@@ -110,8 +110,10 @@ gemlatch delegate --task-file .gemlatch/task.md --workspace D:\path\to\another\p
 # 7. 任务模板 + 服务端验收门 + 第二会话交叉审查 + 候选模型回退
 gemlatch delegate --task-file .gemlatch/build.md --template build --acceptance "preset:cargo_check" --acceptance "cargo test --locked" --cross-review --fail-on-review-blocker --web-model "Pro,Thinking" --format json
 
-# 8. 顺序或并发（Swarm Mode）执行任务（批量队列最多 8 并发；单任务 --concurrent 支持主 Agent 并行后台派发、完成一个即推进）
-gemlatch delegate --task-file .gemlatch/recon-a.md --template recon --concurrent --format json
+# 8. 新的 recon / review 默认使用并发准入，可从第一单开始追加。需要独占时加 --serial。
+gemlatch delegate --task-file .gemlatch/recon-a.md --template recon --format json
+# 写任务参与并发时需独立工作树。
+gemlatch delegate --task-file .gemlatch/build.md --template build --isolate --concurrent --format json
 gemlatch delegate-batch --batch-file .gemlatch/batch.json --stop-on-error --web-model "Pro,Thinking" --format json
 gemlatch delegate-batch --batch-file .gemlatch/batch.json --max-parallel 4 --base-ref HEAD --export-patch-only --share-cargo-target --format json
 gemlatch delegate-batch --resume <batch-id> --format json

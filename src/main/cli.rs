@@ -345,9 +345,12 @@ pub(super) struct DelegateArgs {
     /// Run the complete delegation in a background worker and return its ID.
     #[arg(long)]
     pub(super) detach: bool,
-    /// Allow concurrent single-task delegation alongside other concurrent tasks (requires --isolate for write tasks; incompatible with --force, --continue, and --tab-url).
-    #[arg(long, conflicts_with_all = ["force", "continue_chat", "tab_url"])]
+    /// Allow parallel delegation. New recon and review tasks already use this mode. Writes require --isolate.
+    #[arg(long, conflicts_with_all = ["serial", "force", "continue_chat", "tab_url"])]
     pub(super) concurrent: bool,
+    /// Use an exclusive lease for a new single-task delegation.
+    #[arg(long)]
+    pub(super) serial: bool,
     /// Repeatable allowed workspace-relative safe_patch glob for this task.
     #[arg(long = "allow-write")]
     pub(super) allowed_write_globs: Vec<String>,
@@ -430,6 +433,17 @@ pub(super) struct DelegateArgs {
     /// Exit with code 14 if cross-review finds BLOCKER or CHANGES_REQUESTED.
     #[arg(long)]
     pub(super) fail_on_review_blocker: bool,
+}
+
+impl DelegateArgs {
+    pub(super) fn allows_concurrent(&self) -> bool {
+        self.concurrent
+            || (!self.serial
+                && !self.force
+                && !self.continue_chat
+                && self.tab_url.is_none()
+                && self.template.is_some_and(TaskTemplate::is_read_only))
+    }
 }
 
 #[derive(Args)]

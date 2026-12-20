@@ -6,6 +6,38 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use tempfile::tempdir;
 
+#[test]
+fn new_read_only_delegation_defaults_to_parallel_admission() {
+    for (flags, expected) in [
+        (&["--template", "recon"][..], true),
+        (&["--template", "review"][..], true),
+        (&["--template", "recon", "--serial"][..], false),
+        (&["--template", "recon", "--continue"][..], false),
+        (
+            &[
+                "--template",
+                "review",
+                "--tab-url",
+                "https://gemini.google.com/app/qa",
+            ][..],
+            false,
+        ),
+        (&["--template", "recon", "--force"][..], false),
+        (&["--template", "build"][..], false),
+        (
+            &["--template", "build", "--isolate", "--concurrent"][..],
+            true,
+        ),
+    ] {
+        let command = ["gemlatch", "delegate", "--prompt", "test"];
+        let cli = Cli::try_parse_from(command.into_iter().chain(flags.iter().copied())).unwrap();
+        let Some(Commands::Delegate(args)) = cli.command else {
+            panic!("expected delegate command");
+        };
+        assert_eq!(args.allows_concurrent(), expected, "{flags:?}");
+    }
+}
+
 #[tokio::test]
 async fn explicit_empty_root_reaches_exit_one_validation() {
     let cli = Cli::try_parse_from(["gemlatch", "--root", ""]).unwrap();

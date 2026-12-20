@@ -460,6 +460,7 @@ async fn run_main() {
         }
         Some(Commands::Delegate(args)) => {
             let args = *args;
+            let allow_concurrent = args.allows_concurrent();
             let format = match args.format {
                 CliFormat::Json => OutputFormat::Json,
                 CliFormat::Markdown => OutputFormat::Markdown,
@@ -572,8 +573,8 @@ async fn run_main() {
                 allowed_write_globs: args.allowed_write_globs,
                 forbidden_paths: args.forbidden_paths,
                 lease_owner: None,
-                allow_concurrent: args.concurrent,
-                require_task_id: args.concurrent,
+                allow_concurrent,
+                require_task_id: allow_concurrent,
                 base_head: None,
                 launch_stagger_ms,
                 cancel_token: None,
