@@ -507,6 +507,7 @@ async fn run_main() {
                     isolate: args.isolate,
                     base_ref: args.base_ref,
                     export_patch_only: args.export_patch_only,
+                    commit_title: args.commit_title,
                     share_cargo_target: args.share_cargo_target,
                     timeout_sec: args
                         .timeout_sec

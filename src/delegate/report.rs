@@ -891,6 +891,7 @@ fn recovery_fallback(report: &DelegateReport, max_bytes: usize) -> Option<String
             "delivery_patch_path": isolation.delivery_patch_path,
             "recovery_sha256": isolation.recovery_sha256,
             "delivery_tree": isolation.delivery_tree,
+            "commit_sha": isolation.commit_sha,
             "merge_command": isolation.merge_command,
             "patch_applicable": isolation.patch_applicable,
             "preservation_error": isolation.preservation_error.as_ref().map(|reason| truncate_utf8(reason, 256, "…")),
@@ -984,6 +985,9 @@ fn append_isolation_markdown(out: &mut String, isolation: &crate::runtime_state:
         "- **Isolation branch**: `{}`\n",
         isolation.isolation_branch
     ));
+    if let Some(commit) = &isolation.commit_sha {
+        out.push_str(&format!("- **Delivery commit**: `{commit}`\n"));
+    }
     if let Some(command) = &isolation.merge_command {
         out.push_str(&format!("- **Merge command**: `{command}`\n"));
     }

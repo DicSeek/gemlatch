@@ -23,6 +23,14 @@ const MAX_DIAGNOSTIC_BYTES: usize = 8 * 1024 * 1024;
 
 pub async fn prepare(root: &Path, id: &str, request: &ManagedTaskRequest) -> io::Result<Lease> {
     crate::runtime_state::validate_task_id(id)?;
+    if let Some(title) = &request.commit_title {
+        if !request.isolate || request.export_patch_only {
+            return Err(io::Error::other(
+                "commit_title requires isolation and conflicts with patch-only export",
+            ));
+        }
+        validate_commit_title(title)?;
+    }
     let original_root = fs::canonicalize(root)?;
     let mut lease = Lease {
         task_id: id.to_owned(),
@@ -108,6 +116,7 @@ pub async fn prepare(root: &Path, id: &str, request: &ManagedTaskRequest) -> io:
         branch: format!("gemlatch/{id}"),
         base,
         export_patch_only: request.export_patch_only,
+        commit_title: request.commit_title.clone(),
         cargo_target_dir,
         private_cargo_target: !request.share_cargo_target && !pooled_cargo_target,
         pooled_cargo_target,
@@ -341,7 +350,18 @@ pub async fn collect(
             "isolation worktree is missing; recovery cannot be verified",
         ));
     }
-    match collect_preserved(lease, runtime, success, redactor, &mut result).await {
+    let collected = if let Some(title) = &isolation.commit_title {
+        if success {
+            collect_commit(lease, isolation, runtime, title, &mut result).await
+        } else {
+            Err(io::Error::other(
+                "task did not pass acceptance; isolated checkout retained",
+            ))
+        }
+    } else {
+        collect_preserved(lease, runtime, success, redactor, &mut result).await
+    };
+    match collected {
         Ok(()) => Ok(Some(result)),
         Err(error) => {
             result.artifact_status = Some("worktree_retained".into());
@@ -351,6 +371,272 @@ pub async fn collect(
             Ok(Some(result))
         }
     }
+}
+
+pub(super) fn validate_commit_title(title: &str) -> io::Result<()> {
+    let valid = title.split_once(": ").is_some_and(|(prefix, description)| {
+        let prefix = prefix.strip_suffix('!').unwrap_or(prefix);
+        let kind = prefix
+            .split_once('(')
+            .map_or(Some(prefix), |(kind, scope)| {
+                scope
+                    .strip_suffix(')')
+                    .filter(|scope| !scope.trim().is_empty() && !scope.contains(['(', ')']))
+                    .map(|_| kind)
+            });
+        kind.is_some_and(|kind| {
+            !kind.is_empty() && kind.bytes().all(|byte| byte.is_ascii_lowercase())
+        }) && !description.trim().is_empty()
+    });
+    if !valid || title != title.trim() || title.chars().any(char::is_control) || title.len() > 512 {
+        return Err(io::Error::other(
+            "commit_title must be a single Conventional Commits title",
+        ));
+    }
+    Ok(())
+}
+
+async fn verify_commit_scope(
+    lease: &Lease,
+    isolation: &Isolation,
+    runtime: &RuntimeState,
+    tree: &str,
+) -> io::Result<()> {
+    let scope = lease
+        .active_root
+        .strip_prefix(&isolation.worktree_path)
+        .map_err(|_| io::Error::other("task scope escaped isolation worktree"))?;
+    let mut changes = isolation_git(&isolation.repo_root, runtime);
+    changes.args([
+        "diff",
+        "--name-only",
+        "--no-renames",
+        &isolation.base,
+        tree,
+        "--",
+    ]);
+    if !scope.as_os_str().is_empty() {
+        let mut outside = std::ffi::OsString::from(":(exclude,literal)");
+        for (index, component) in scope.components().enumerate() {
+            if index != 0 {
+                outside.push("/");
+            }
+            outside.push(component.as_os_str());
+        }
+        if !checked(changes.arg(outside), "verify commit scope", 4096)
+            .await?
+            .is_empty()
+        {
+            return Err(io::Error::other(
+                "delivery commit has changes outside the task scope",
+            ));
+        }
+    }
+    let internal = checked(
+        isolation_git(&isolation.repo_root, runtime).args([
+            "diff",
+            "--name-only",
+            "--no-renames",
+            &isolation.base,
+            tree,
+            "--",
+            ":(glob)**/.mcp-trash/**",
+            ":(glob)**/.runtime/**",
+        ]),
+        "verify delivery excludes internal files",
+        4096,
+    )
+    .await?;
+    if !internal.is_empty() {
+        return Err(io::Error::other("delivery commit contains internal files"));
+    }
+    Ok(())
+}
+
+fn delivery_ref(lease: &Lease) -> String {
+    format!("refs/gemlatch/deliveries/{}", lease.task_id)
+}
+
+async fn verify_delivery_ref(
+    lease: &Lease,
+    isolation: &Isolation,
+    runtime: &RuntimeState,
+    title: &str,
+) -> io::Result<(String, String)> {
+    let reference = delivery_ref(lease);
+    let commit = object_id(
+        isolation_git(&isolation.repo_root, runtime).args([
+            "rev-parse",
+            "--verify",
+            &format!("{reference}^{{commit}}"),
+        ]),
+        "read retained delivery commit",
+    )
+    .await?;
+    for (format, expected) in [
+        ("--format=%P", isolation.base.as_str()),
+        ("--format=%s", title),
+    ] {
+        let actual = checked(
+            isolation_git(&isolation.repo_root, runtime).args(["show", "-s", format, &commit]),
+            "verify delivery commit identity",
+            4096,
+        )
+        .await?;
+        if actual.trim_end_matches(['\r', '\n']) != expected {
+            return Err(io::Error::other(
+                "delivery commit does not match the requested base or title",
+            ));
+        }
+    }
+    let tree = object_id(
+        isolation_git(&isolation.repo_root, runtime)
+            .args(["rev-parse", &format!("{commit}^{{tree}}")]),
+        "read retained delivery tree",
+    )
+    .await?;
+    verify_commit_scope(lease, isolation, runtime, &tree).await?;
+    Ok((commit, tree))
+}
+
+async fn capture_commit_tree(isolation: &Isolation, runtime: &RuntimeState) -> io::Result<String> {
+    let ignored = checked(
+        isolation_git(&isolation.worktree_path, runtime)
+            .args([
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "--directory",
+            ])
+            .args(FULL_SCOPE),
+        "check for ignored checkout files",
+        4096,
+    )
+    .await?;
+    if !ignored.is_empty() {
+        return Err(io::Error::other(
+            "isolated checkout contains ignored files; checkout retained",
+        ));
+    }
+    let changes = checked(
+        isolation_git(&isolation.worktree_path, runtime)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .args(["status", "--porcelain", "--untracked-files=normal"])
+            .args(FULL_SCOPE),
+        "check whether the isolated commit matches the checkout",
+        64 * 1024,
+    )
+    .await?;
+    if changes.is_empty() {
+        return object_id(
+            isolation_git(&isolation.worktree_path, runtime).args(["rev-parse", "HEAD^{tree}"]),
+            "read clean isolated commit tree",
+        )
+        .await;
+    }
+    capture_tree(isolation, runtime, false).await
+}
+
+pub async fn retained_commit_matches(root: &Path, task_id: &str, sha: &str) -> bool {
+    if crate::runtime_state::validate_task_id(task_id).is_err() {
+        return false;
+    }
+    let reference = format!("refs/gemlatch/deliveries/{task_id}^{{commit}}");
+    object_id(
+        git(root).args(["rev-parse", "--verify", &reference]),
+        "verify delivery reference",
+    )
+    .await
+    .is_ok_and(|commit| commit == sha)
+}
+
+async fn collect_commit(
+    lease: &Lease,
+    isolation: &Isolation,
+    runtime: &RuntimeState,
+    title: &str,
+    result: &mut IsolationResult,
+) -> io::Result<()> {
+    verify_location(isolation)?;
+    let root = &isolation.worktree_path;
+    let branch = checked(
+        isolation_git(root, runtime).args(["symbolic-ref", "--short", "HEAD"]),
+        "verify isolation branch",
+        4096,
+    )
+    .await?;
+    if branch.trim() != isolation.branch {
+        return Err(io::Error::other("isolated worktree HEAD changed branches"));
+    }
+    let tree = capture_commit_tree(isolation, runtime).await?;
+    verify_commit_scope(lease, isolation, runtime, &tree).await?;
+    let base_tree = object_id(
+        isolation_git(root, runtime).args(["rev-parse", &format!("{}^{{tree}}", isolation.base)]),
+        "read delivery base tree",
+    )
+    .await?;
+    if base_tree == tree {
+        return Err(io::Error::other(
+            "isolated checkout has no changes to commit",
+        ));
+    }
+    let head = object_id(
+        isolation_git(root, runtime).args(["rev-parse", "HEAD"]),
+        "read isolated HEAD",
+    )
+    .await?;
+    let reference = delivery_ref(lease);
+    let already_recorded = verify_delivery_ref(lease, isolation, runtime, title).await;
+    if already_recorded.is_err() {
+        let commit = if head == isolation.base {
+            object_id(
+                isolation_git(root, runtime).args([
+                    "commit-tree",
+                    &tree,
+                    "-p",
+                    &isolation.base,
+                    "-m",
+                    title,
+                ]),
+                "create isolated delivery commit",
+            )
+            .await?
+        } else {
+            let identity = checked(
+                isolation_git(root, runtime).args(["show", "-s", "--format=%P%n%T%n%s", &head]),
+                "verify existing isolated commit",
+                4096,
+            )
+            .await?;
+            if identity.trim_end_matches(['\r', '\n'])
+                != format!("{}\n{tree}\n{title}", isolation.base)
+            {
+                return Err(io::Error::other(
+                    "isolated commit must match the base, requested title and current files",
+                ));
+            }
+            head
+        };
+        checked(
+            isolation_git(root, runtime).args(["update-ref", &reference, &commit, ""]),
+            "retain isolated delivery commit",
+            4096,
+        )
+        .await?;
+    }
+    let (commit, committed_tree) = verify_delivery_ref(lease, isolation, runtime, title).await?;
+    if committed_tree != tree {
+        return Err(io::Error::other(
+            "recorded delivery commit differs from the isolated files",
+        ));
+    }
+    result.artifact_status = Some("verified_commit".into());
+    result.delivery_repo_root = Some(isolation.repo_root.clone());
+    result.delivery_tree = Some(committed_tree);
+    result.merge_command = Some(format!("git cherry-pick {commit}"));
+    result.commit_sha = Some(commit);
+    Ok(())
 }
 
 async fn collect_preserved(
@@ -842,6 +1128,16 @@ fn verified_preservation(
 
 async fn verify_cleanup(lease: &Lease, runtime: &RuntimeState) -> io::Result<()> {
     let isolation = lease.isolation.as_ref().expect("isolation checked");
+    if let Some(title) = &isolation.commit_title {
+        let tree = capture_commit_tree(isolation, runtime).await?;
+        let (_, committed_tree) = verify_delivery_ref(lease, isolation, runtime, title).await?;
+        if committed_tree != tree {
+            return Err(io::Error::other(
+                "isolated files no longer match the delivery commit",
+            ));
+        }
+        return Ok(());
+    }
     let tree = current_tree(isolation, runtime).await?;
     let base_tree = object_id(
         isolation_git(&isolation.worktree_path, runtime)
@@ -872,7 +1168,11 @@ fn missing_git_metadata(root: &Path) -> io::Result<bool> {
 }
 
 /// Recognize a partially removed checkout without trying to use its missing Git index.
-pub async fn verified_checkout_remnants(lease: &Lease, runtime: &RuntimeState) -> io::Result<bool> {
+pub async fn verified_checkout_remnants(
+    lease: &Lease,
+    runtime: &RuntimeState,
+    expected_commit: Option<&str>,
+) -> io::Result<bool> {
     let Some(isolation) = &lease.isolation else {
         return Ok(false);
     };
@@ -880,6 +1180,18 @@ pub async fn verified_checkout_remnants(lease: &Lease, runtime: &RuntimeState) -
         return Ok(false);
     }
     verify_location(isolation)?;
+    if let Some(title) = &isolation.commit_title {
+        let Some(expected) = expected_commit else {
+            return Ok(false);
+        };
+        let (commit, _) = verify_delivery_ref(lease, isolation, runtime, title).await?;
+        if commit != expected {
+            return Err(io::Error::other(
+                "delivery reference no longer matches the saved report",
+            ));
+        }
+        return Ok(true);
+    }
     let (manifest, patch) = verified_preservation(lease, runtime)?;
     if replay_patch(isolation, runtime, &isolation.repo_root, &patch).await? != manifest.tree {
         return Err(io::Error::other(

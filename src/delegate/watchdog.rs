@@ -182,7 +182,22 @@ pub(super) async fn cleanup_finished_ego_page(port: u16, report: &mut DelegateRe
             })
         })
         .filter(|path| path.is_file());
-    let patch_required = changes || (timed_out || terminal_approval) && !read_only;
+    let commit = match &report.isolation {
+        Some(isolation) if isolation.artifact_status.as_deref() == Some("verified_commit") => {
+            let (Some(repo), Some(sha)) = (&isolation.delivery_repo_root, &isolation.commit_sha)
+            else {
+                keep("verified_commit_receipt_missing");
+                return;
+            };
+            Some(crate::ego_release::CommitReceipt {
+                repo: repo.clone(),
+                sha: sha.clone(),
+            })
+        }
+        _ => None,
+    };
+    let patch_required =
+        commit.is_none() && (changes || (timed_out || terminal_approval) && !read_only);
     let Some((space, target)) = cleanup
         .lease
         .target_id()
@@ -208,6 +223,7 @@ pub(super) async fn cleanup_finished_ego_page(port: u16, report: &mut DelegateRe
             patch: patch.cloned(),
             patch_required,
             patch_sha256: None,
+            commit: commit.clone(),
             acceptance_passed: report.acceptance_passed == Some(true),
             reason: reason.to_owned(),
             created: 0,
@@ -223,6 +239,12 @@ pub(super) async fn cleanup_finished_ego_page(port: u16, report: &mut DelegateRe
             ));
         }
     };
+    if let Some(commit) = &commit
+        && !commit.verified(&report.task_id).await
+    {
+        defer("verified_commit_missing");
+        return;
+    }
     if patch_required && patch.is_none() {
         defer("verified_patch_missing");
         return;
@@ -880,6 +902,15 @@ pub(super) async fn prepare_delegate(
             ));
         }
     };
+    if let Some(title) = opts
+        .managed
+        .as_ref()
+        .and_then(|managed| managed.commit_title.as_ref())
+    {
+        opts.constraints.push(format!(
+            "Deliver the accepted changes as one commit on the pinned base with this exact title: {title}. If the authorized tools cannot commit, leave the changes in the isolated checkout for the gateway to commit."
+        ));
+    }
     redactor.redact_list(TextKind::Source, &mut opts.constraints);
     redactor.redact_list(TextKind::Source, &mut opts.acceptance_criteria);
     if let Some(feedback) = &mut opts.review_feedback {

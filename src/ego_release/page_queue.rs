@@ -36,9 +36,23 @@ pub(crate) struct PendingPage {
     pub(crate) patch_required: bool,
     #[serde(default)]
     pub(crate) patch_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) commit: Option<CommitReceipt>,
     pub(crate) acceptance_passed: bool,
     pub(crate) reason: String,
     pub(crate) created: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct CommitReceipt {
+    pub(crate) repo: PathBuf,
+    pub(crate) sha: String,
+}
+
+impl CommitReceipt {
+    pub(crate) async fn verified(&self, task_id: &str) -> bool {
+        crate::delegate::worktree::retained_commit_matches(&self.repo, task_id, &self.sha).await
+    }
 }
 
 impl PendingPage {
@@ -418,6 +432,11 @@ async fn review(port: u16, record: &PendingPage) -> Result<Value, String> {
     if let Err(reason) = eligible(record, &fresh) {
         return Ok(json!({"closed":false,"reason":reason}));
     }
+    if let Some(commit) = &record.commit
+        && !commit.verified(&record.task_id).await
+    {
+        return Ok(json!({"closed":false,"reason":"verified_commit_missing"}));
+    }
     run_state_in_space(
         &record.space,
         "closeFinished",
@@ -438,6 +457,7 @@ pub(crate) fn retry(reason: &str) -> bool {
             | "calls_in_flight"
             | "reply_changed"
             | "verified_patch_missing"
+            | "verified_commit_missing"
             | "retry_error"
     )
 }
@@ -595,6 +615,7 @@ mod tests {
             terminal_approval: false,
             patch: None,
             patch_required: false,
+            commit: None,
             patch_sha256: None,
             acceptance_passed: false,
             reason: "generating".into(),

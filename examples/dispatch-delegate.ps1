@@ -87,6 +87,8 @@ param(
 
     [switch]$ExportPatchOnly,
 
+    [string]$CommitTitle = '',
+
     [switch]$ShareCargoTarget,
 
     [switch]$Detach,
@@ -306,6 +308,10 @@ if ($CheckOnly) {
     exit 0
 }
 
+if ($isBatch -and $CommitTitle) {
+    throw 'Set commit_title on each isolated write task in the batch manifest.'
+}
+
 if ($isBatch) {
     $baseArgs = @(
         'delegate-batch',
@@ -426,6 +432,9 @@ if ($isBatch) {
     }
     if (-not [string]::IsNullOrWhiteSpace($BaseRef)) {
         $baseArgs += @('--base-ref', $BaseRef)
+    }
+    if ($CommitTitle) {
+        $baseArgs += @('--commit-title', $CommitTitle)
     }
     if ($ExportPatchOnly) {
         $baseArgs += '--export-patch-only'

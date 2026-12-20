@@ -95,6 +95,8 @@ pub struct ManagedTaskRequest {
     pub isolate: bool,
     pub base_ref: Option<String>,
     pub export_patch_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit_title: Option<String>,
     pub share_cargo_target: bool,
     pub timeout_sec: u64,
     pub worker_pid: Option<u32>,
@@ -106,6 +108,7 @@ impl Default for ManagedTaskRequest {
             isolate: false,
             base_ref: None,
             export_patch_only: false,
+            commit_title: None,
             share_cargo_target: false,
             timeout_sec: 600,
             worker_pid: None,
@@ -120,6 +123,8 @@ pub struct Isolation {
     pub branch: String,
     pub base: String,
     pub export_patch_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_title: Option<String>,
     pub cargo_target_dir: Option<PathBuf>,
     #[serde(default)]
     pub private_cargo_target: bool,
@@ -156,6 +161,8 @@ impl Lease {
 pub struct IsolationResult {
     pub isolation_branch: String,
     pub commit_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_repo_root: Option<PathBuf>,
     pub diff_stat: String,
     pub merge_command: Option<String>,
     pub patch_path: Option<PathBuf>,

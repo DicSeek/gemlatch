@@ -138,6 +138,14 @@ Agents must ask for explicit user approval before:
 - Enabling `--enable-shell-exec`, `--enable-delegate`, `--enable-web-lead`, or `--unrestricted-fs`.
 - Running `gemlatch install-rule` or overwriting a customized `allowlist.toml`.
 
+## Deliver an isolated task as a Git commit
+
+```bash
+gemlatch delegate --isolate --commit-title "fix(ui): 修复列表滚动" --prompt "Fix list scrolling and run the targeted tests."
+```
+
+Use the reported `commit_sha` to inspect or test the delivered tree in a separate checkout. GemLatch keeps it reachable at `refs/gemlatch/deliveries/TASK_ID`. If the worker commits itself, use one commit based on the pinned base with the requested title. If the worker leaves the changes in the isolated checkout, GemLatch creates the commit after acceptance. A failed check or unexpected files leave the checkout available for inspection. The caller can cherry-pick the verified commit. Batch callers set `commit_title` on each isolated write task.
+
 ## Common Issues
 
 | Symptom | Likely Cause & Fix |

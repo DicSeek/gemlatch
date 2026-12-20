@@ -281,6 +281,8 @@ pub struct BatchTaskItem {
     pub base_ref: Option<String>,
     #[serde(default)]
     pub export_patch_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_title: Option<String>,
     #[serde(default)]
     pub share_cargo_target: Option<bool>,
     #[serde(default, alias = "allowed_write_globs")]
@@ -1231,6 +1233,15 @@ pub(super) fn validate_and_plan_manifest(
                 .export_patch_only
                 .or(manifest.defaults.export_patch_only)
                 .unwrap_or(false);
+        if let Some(title) = &item.commit_title {
+            if !isolate_effective || export_patch_only {
+                return Err(format!(
+                    "task {label}: commit_title requires an isolated write task without patch-only export"
+                ));
+            }
+            super::worktree::validate_commit_title(title)
+                .map_err(|error| format!("task {label}: {error}"))?;
+        }
         let share_cargo_target = cli_share_cargo_target
             || item
                 .share_cargo_target
@@ -1896,6 +1907,7 @@ fn build_item_delegate_options(
                     isolate: true,
                     base_ref: pinned_base_head.map(str::to_owned),
                     export_patch_only: task.export_patch_only,
+                    commit_title: task.item.commit_title.clone(),
                     share_cargo_target: task.share_cargo_target,
                     timeout_sec: managed_timeout,
                     worker_pid: Some(std::process::id()),

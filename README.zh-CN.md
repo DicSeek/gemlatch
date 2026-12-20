@@ -138,6 +138,14 @@ Get-FileHash ".\gemlatch-<tag>-windows-x86_64.zip" -Algorithm SHA256
 - 开启 `--enable-shell-exec`、`--enable-delegate`、`--enable-web-lead` 或 `--unrestricted-fs`。
 - 执行 `gemlatch install-rule` 写入宿主规则，或覆盖用户修改过的 `allowlist.toml`。
 
+## 用 Git 提交交付隔离任务
+
+```bash
+gemlatch delegate --isolate --commit-title "fix(ui): 修复列表滚动" --prompt "修复列表滚动并运行相关测试。"
+```
+
+任务报告会返回 `commit_sha`。调用者可用它检出、验收或挑选提交。GemLatch 会保留 `refs/gemlatch/deliveries/TASK_ID` 引用。小G 自己提交时，从指定基点创建一条提交并使用指定标题。如果小G只修改了隔离工作树，GemLatch 会在验收通过后创建提交。验收失败或发现意外文件时保留工作树。批次可在每个隔离写任务中分别设置 `commit_title`。
+
 ## 常见失败定位
 
 | 现象 | 常见原因与处理 |

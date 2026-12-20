@@ -1235,15 +1235,19 @@ impl WorkspaceManager {
         saved: DelegateReport,
     ) -> HttpResult<DelegateReport> {
         let runtime = self.runtime()?;
+        let expected_commit = saved
+            .isolation
+            .as_ref()
+            .and_then(|delivery| delivery.commit_sha.as_deref());
         if lease.expires_at <= gemlatch::clock::Utc::now()
-            && worktree::verified_checkout_remnants(lease, runtime)
+            && worktree::verified_checkout_remnants(lease, runtime, expected_commit)
                 .await
                 .map_err(internal)?
         {
             self.archive_expired_checkout(
                 lease,
                 &saved,
-                "The expired lease was released after replaying the saved patch. Remaining checkout files, branch and delivery report were kept.",
+                "The expired lease was released after verifying the saved delivery. Remaining checkout files, branch and delivery report were kept.",
             )?;
             return Ok(saved);
         }
@@ -1268,6 +1272,19 @@ impl WorkspaceManager {
                 )?;
             }
             return Ok(retried);
+        }
+        if let Some(isolation) = lease
+            .isolation
+            .as_ref()
+            .filter(|i| i.commit_title.is_some())
+        {
+            let sha = expected_commit
+                .ok_or_else(|| internal("saved report is missing its delivery commit"))?;
+            if !worktree::retained_commit_matches(&isolation.repo_root, &lease.task_id, sha).await {
+                return Err(internal(
+                    "delivery reference no longer matches the saved report",
+                ));
+            }
         }
         self.release(lease, runtime).await?;
         Ok(saved)
@@ -1425,7 +1442,16 @@ impl WorkspaceManager {
                 .task
         };
         report.reconcile_task(&task);
-        let success = report.status == TaskStatus::Completed && report.exit_code == EXIT_COMPLETED;
+        let mut success =
+            report.status == TaskStatus::Completed && report.exit_code == EXIT_COMPLETED;
+        if lease
+            .isolation
+            .as_ref()
+            .is_some_and(|i| i.commit_title.is_some())
+        {
+            success &= report.acceptance_passed != Some(false)
+                && (task.acceptance_commands.is_empty() || report.acceptance_passed == Some(true));
+        }
         report.isolation = worktree::collect(lease, runtime, success, current.redactor())
             .await
             .map_err(internal)?;

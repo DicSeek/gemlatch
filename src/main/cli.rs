@@ -342,6 +342,9 @@ pub(super) struct DelegateArgs {
     /// Export the isolated changes as a patch instead of committing them.
     #[arg(long, requires = "isolate")]
     pub(super) export_patch_only: bool,
+    /// Deliver the isolated changes as a verified Git commit with this Conventional Commits title.
+    #[arg(long, requires = "isolate", conflicts_with = "export_patch_only")]
+    pub(super) commit_title: Option<String>,
     /// Let isolated verification commands share the original Cargo target directory.
     #[arg(long, requires = "isolate")]
     pub(super) share_cargo_target: bool,
