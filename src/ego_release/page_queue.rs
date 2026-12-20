@@ -513,6 +513,7 @@ pub(super) fn spawn_review(port: u16) {
     if !crate::ego_bridge::ego_release_enabled() || crate::ego_bridge::driver_mode() == "cdp" {
         return;
     }
+    super::page_slots::spawn_slot_review(port);
     let delay = review_interval(
         std::env::var("GEMLATCH_EGO_REVIEW_INTERVAL_SEC")
             .ok()

@@ -340,6 +340,8 @@ pub async fn run_release_worker(
                 )
             };
             append_log(log_file, &msg);
+            drop(_release_lock);
+            page_slots::review(port).await;
             if released { 0 } else { 1 }
         }
         Err(err) => {

@@ -12,7 +12,9 @@ use crate::runtime_state::{make_directory, unix_now, validate_task_id, write_jso
 
 use super::{coordination_root, try_space_lock};
 
-#[derive(Deserialize, Serialize)]
+const SLOT_REVIEW_INTERVAL: Duration = Duration::from_secs(15);
+
+#[derive(Deserialize, PartialEq, Serialize)]
 struct Slot {
     task_id: String,
     space: String,
@@ -94,35 +96,61 @@ pub(crate) async fn reserve(
     if !health.active_task_ids.iter().any(|id| id == task_id) {
         return Err("task is no longer active".into());
     }
-    if count(port).map_err(|error| error.to_string())? >= limit {
-        super::review_pending_pages(port, None)
-            .await
-            .map_err(|error| error.to_string())?;
-        review(port).await;
-    }
     let lock_name = format!("ego page slots:{port}");
-    let lock = loop {
-        if let Some(lock) = try_space_lock(&lock_name, true).map_err(|error| error.to_string())? {
-            break lock;
+    for after_review in [false, true] {
+        let lock = loop {
+            if let Some(lock) =
+                try_space_lock(&lock_name, true).map_err(|error| error.to_string())?
+            {
+                break lock;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let existing = slots(port).map_err(|error| error.to_string())?;
+        if existing.iter().any(|(_, slot)| slot.task_id == task_id) {
+            return Err("task already has an ego page slot".into());
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
-    let existing = slots(port).map_err(|error| error.to_string())?;
-    if existing.len() >= limit || existing.iter().any(|(_, slot)| slot.task_id == task_id) {
-        return Err("ego page slots are full or already reserved; finish or resolve existing pages before dispatching".into());
+        if existing.len() < limit {
+            let slot = Slot {
+                task_id: task_id.into(),
+                space,
+                target: None,
+                created: unix_now(),
+            };
+            let path = make_directory(&directory(port))
+                .map_err(|error| error.to_string())?
+                .join(format!("{task_id}.json"));
+            write_json(&path, &slot).map_err(|error| error.to_string())?;
+            return Ok(Reservation { path, slot });
+        }
+        drop(lock);
+        if !after_review {
+            super::review_pending_pages(port, None)
+                .await
+                .map_err(|error| error.to_string())?;
+            review(port).await;
+        }
     }
-    let slot = Slot {
-        task_id: task_id.into(),
-        space,
-        target: None,
-        created: unix_now(),
-    };
-    let path = make_directory(&directory(port))
-        .map_err(|error| error.to_string())?
-        .join(format!("{task_id}.json"));
-    write_json(&path, &slot).map_err(|error| error.to_string())?;
-    drop(lock);
-    Ok(Reservation { path, slot })
+    Err("ego page slots are full; finish or resolve existing pages before dispatching".into())
+}
+
+fn still_reserved(path: &std::path::Path, expected: &Slot) -> bool {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Slot>(&bytes).ok())
+        .is_some_and(|current| current == *expected)
+}
+
+fn slot_task_terminal(task: &Value) -> bool {
+    task["task"]["status"]
+        .as_str()
+        .and_then(|status| {
+            serde_json::from_value::<crate::task_bus::TaskStatus>(json!(status)).ok()
+        })
+        .is_some_and(crate::task_bus::TaskStatus::is_terminal)
+        && task["task"]["acceptance_pending"].is_null()
+        && task["mcp_heartbeat"]["in_flight_calls"].as_u64() == Some(0)
+        && task["mcp_heartbeat"]["acceptance_in_flight"].as_u64() == Some(0)
 }
 
 pub(crate) async fn review(port: u16) {
@@ -135,10 +163,7 @@ pub(crate) async fn review(port: u16) {
         )
         .await;
         let done = match response {
-            Ok(task) => !matches!(
-                task["task"]["status"].as_str(),
-                None | Some("pending" | "claimed" | "running")
-            ),
+            Ok(task) => slot_task_terminal(&task),
             Err(crate::local_http::LocalHttpError::HttpStatus { status: 404, .. }) => {
                 unix_now().saturating_sub(slot.created) > 60
             }
@@ -150,6 +175,9 @@ pub(crate) async fn review(port: u16) {
         let Ok(Some(_lock)) = try_space_lock(&slot.space, true) else {
             continue;
         };
+        if !still_reserved(&path, &slot) {
+            continue;
+        }
         let probe = run_state_in_space(
             &slot.space,
             "inspectSlot",
@@ -157,10 +185,28 @@ pub(crate) async fn review(port: u16) {
             Duration::from_secs(10),
         )
         .await;
-        if probe.is_ok_and(|value| value["gone"] == true) {
+        if !probe.is_ok_and(|value| value["gone"] == true) {
+            continue;
+        }
+        let Ok(Some(_admission_lock)) = try_space_lock(&format!("ego page slots:{port}"), true)
+        else {
+            continue;
+        };
+        if still_reserved(&path, &slot) {
             let _ = fs::remove_file(path);
         }
     }
+}
+
+pub(super) fn spawn_slot_review(port: u16) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(SLOT_REVIEW_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            review(port).await;
+        }
+    });
 }
 
 pub(crate) fn release_closed(port: u16, task_id: &str) {
@@ -172,6 +218,44 @@ pub(crate) fn release_closed(port: u16, task_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_tasks_with_no_outstanding_work_can_reconcile_slots() {
+        let mut task = json!({
+            "task": {"status":"running","browser_observation":{"approval_waiting":true}},
+            "mcp_heartbeat":{"in_flight_calls":0,"acceptance_in_flight":0}
+        });
+        assert!(!slot_task_terminal(&task));
+        task["task"]["status"] = json!("needs_input");
+        assert!(slot_task_terminal(&task));
+        task["mcp_heartbeat"]["in_flight_calls"] = json!(1);
+        assert!(!slot_task_terminal(&task));
+        task["mcp_heartbeat"]["in_flight_calls"] = json!(0);
+        task["task"]["acceptance_pending"] = json!({"started_at":1});
+        assert!(!slot_task_terminal(&task));
+    }
+
+    #[test]
+    fn an_old_review_cannot_delete_a_rebound_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("slot.json");
+        let mut slot = Slot {
+            task_id: "t_review".into(),
+            space: "space".into(),
+            target: None,
+            created: 1,
+        };
+        write_json(&path, &slot).unwrap();
+        assert!(still_reserved(&path, &slot));
+        let mut rebound = fs::read(&path)
+            .map(|bytes| serde_json::from_slice::<Slot>(&bytes).unwrap())
+            .unwrap();
+        rebound.target = Some("new-target".into());
+        write_json(&path, &rebound).unwrap();
+        assert!(!still_reserved(&path, &slot));
+        slot.target = rebound.target;
+        assert!(still_reserved(&path, &slot));
+    }
 
     #[tokio::test]
     async fn four_reserved_pages_limit_admission_until_a_slot_is_released() {
