@@ -718,9 +718,7 @@ async fn run_main() {
                         &task_id,
                         &allowlist,
                         &preset,
-                        &reference,
-                        &actual,
-                        &output,
+                        [&reference, &actual, &output],
                         native_only,
                     )
                     .await

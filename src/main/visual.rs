@@ -82,9 +82,7 @@ pub(super) async fn review(
     task_id: &str,
     allowlist: &Path,
     presets: &[String],
-    reference: &Path,
-    actual: &Path,
-    output: &Path,
+    images: [&Path; 3],
     native_only: bool,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     use gemlatch::exec::AllowlistExecutor;
@@ -93,6 +91,7 @@ pub(super) async fn review(
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
 
+    let [reference, actual, output] = images;
     gemlatch::runtime_state::validate_task_id(task_id)?;
     let task_path = format!("/local/tasks/{task_id}");
     let timeout = Duration::from_secs(5);
