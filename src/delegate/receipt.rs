@@ -193,7 +193,7 @@ pub async fn observe_interrupted_task(
                         BrowserObservation {
                             generating: page.generating,
                             user_in_control: false,
-                            model: page.web_model,
+                            model: page.web_model.clone(),
                             approval_waiting: page.approval_card_visible,
                             approval: None,
                         },
@@ -222,6 +222,10 @@ pub async fn observe_interrupted_task(
                                 risk_points: vec![],
                                 abort_inflight: false,
                                 approval_card: false,
+                                actual_model: page.web_model,
+                                error_code: None,
+                                duration_ms: None,
+                                approval_tool: None,
                             },
                         );
                         return;

@@ -8,8 +8,8 @@ use gemlatch::delegate::{
     BatchCliOptions, DelegateError, DelegateErrorKind, DelegateOptions, DoctorFormat,
     DoctorOptions, OutputFormat, TaskSubmitOptions, emit_error_json, parse_web_model_candidates,
     run_batch_cancel, run_batch_status, run_delegate, run_delegate_batch, run_delegate_worker,
-    run_doctor, run_probe_cdp, run_task_cancel, run_task_status, run_task_submit, run_wait,
-    run_workspace_get, run_workspace_set,
+    run_doctor, run_probe_cdp, run_task_cancel, run_task_models, run_task_status, run_task_submit,
+    run_wait, run_workspace_get, run_workspace_set,
 };
 use gemlatch::exec::AllowlistExecutor;
 use gemlatch::guard::ExecutionGuard;
@@ -438,7 +438,24 @@ async fn run_main() {
             std::process::exit(run_wait(port, &task_id, timeout, format).await);
         }
         Some(Commands::DelegateWorker { task_id }) => {
-            std::process::exit(Box::pin(run_delegate_worker(&task_id)).await)
+            #[cfg(windows)]
+            {
+                // A detached cross-review exceeds the Windows entry stack in a debug build.
+                let runtime = tokio::runtime::Handle::current();
+                let result = std::thread::Builder::new()
+                    .stack_size(4 * 1024 * 1024)
+                    .spawn(move || runtime.block_on(run_delegate_worker(&task_id)));
+                let code = match result {
+                    Ok(worker) => worker.join().unwrap_or(1),
+                    Err(error) => {
+                        eprintln!("could not start delegate worker thread: {error}");
+                        1
+                    }
+                };
+                std::process::exit(code);
+            }
+            #[cfg(not(windows))]
+            std::process::exit(Box::pin(run_delegate_worker(&task_id)).await);
         }
         Some(Commands::Delegate(args)) => {
             let args = *args;
@@ -680,6 +697,11 @@ async fn run_main() {
                     )
                     .await
                 }
+                TaskAction::Models {
+                    cdp_port,
+                    tab_url,
+                    selectors,
+                } => run_task_models(cdp_port, tab_url.as_deref(), selectors.as_deref()).await,
                 TaskAction::Status { port, task_id } => {
                     run_task_status(port, task_id.as_deref()).await
                 }

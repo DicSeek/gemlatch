@@ -174,6 +174,8 @@ Summary: all active checks passed (port=3006, cdp_port=9222, skip_cdp=false).
   - 若显式传入 `--ui-mode` 或 `--web-model`，仍保持 fail-closed 门禁校验（不满足则返回退出码 `13`）。
   - 派发前会在原标签上重新探测。看到可能仍在生成的停止控件时，即使编辑区已经可见且为空，也会等待。若收到 `send_phase: "not_sent"`，先在原标签确认回复已结束、授权已处理、编辑区为空且模式符合要求，再重试。续接期间 GemLatch 不会自动点击停止或刷新标签。若发送状态未知，先检查原会话是否已经收到消息。
 
+使用 `gemlatch task models --tab-url <Gemini 会话 URL>` 可查看已打开的 CDP 标签页中当前模型和菜单选项。命令会显示禁用和升级入口，保持原模型且不发送消息。
+
 ### 2.2 Task 模式推理强度
 
 - Task 模式按任务文本自动选档。复杂实现、审查和多步骤任务倾向 Neon；简短问答与简单任务默认选 Helium。判断在本地完成。

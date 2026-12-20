@@ -271,7 +271,7 @@ async fn spawn_attach_mock_cdp(
                             if status_probes == 1 {
                                 json!({ "preview_count": 1, "loading": true, "images_ready": false, "upload_error": "" })
                             } else {
-                                json!({ "preview_count": 1, "loading": false, "images_ready": true, "upload_error": "" })
+                                json!({ "preview_count": 1, "loading": false, "images_ready": true, "ready_image_previews": 1, "upload_error": "" })
                             }
                         }
                     } else if expr.contains("r.width > 10 && r.height > 10") {

@@ -189,6 +189,18 @@ assert.equal(
     'visible header Chat/Task pair outside main should be accepted as fallbackPair when main has no mode controls',
 );
 console.log('Gemini mode discovery fixtures passed');
+const { hasVisibleTaskPlan } = vm.runInNewContext(source + '\n({ hasVisibleTaskPlan })');
+const taskPlan = new Element('remy-plan-pill', {}, '', [new Element('button', { 'aria-haspopup': 'true' })]);
+const taskHeader = new Element('div', { class: 'top-bar-actions' }, '', [taskPlan]);
+const taskDocument = makeDocument(taskHeader);
+assert.equal(hasVisibleTaskPlan(taskDocument, () => true), true);
+assert.equal(hasVisibleTaskPlan(taskDocument, () => false), false);
+taskPlan.attrs['aria-hidden'] = 'true';
+assert.equal(hasVisibleTaskPlan(taskDocument, () => true), false);
+delete taskPlan.attrs['aria-hidden'];
+assert.equal(hasVisibleTaskPlan(makeDocument(new Element('main', {}, '', [taskPlan])), () => true), false);
+const chatHeader = new Element('div', { class: 'top-bar-actions' }, '', [new Element('button', { 'aria-haspopup': 'true' })]);
+assert.equal(hasVisibleTaskPlan(makeDocument(chatHeader), () => true), false);
 const { currentWebModel } = vm.runInNewContext(source + '\n({ currentWebModel })');
 const modelPicker = new Element('button', { 'aria-label': 'Open mode picker, currently Neon High' }, 'NeonHigh', [
     new Element('span', {}, 'Neon'), new Element('span', {}, 'High'),
@@ -202,4 +214,14 @@ selectedModel.attrs['aria-checked'] = 'false';
 assert.equal(currentWebModel(modelDocument, ['picker'], ['option'], () => true), 'Neon High');
 assert.equal(currentWebModel({ querySelectorAll: () => [] }, ['picker'], ['option'], () => true), null);
 assert.equal(currentWebModel(modelDocument, ['picker'], ['option'], () => false), null);
+for (const aria of ['打开模式选择器，当前模式为「氦」', '開啟模式選擇器，目前模式為「氦」']) {
+    modelPicker.attrs['aria-label'] = aria;
+    modelPicker.children = [];
+    modelPicker.innerText = '';
+    assert.equal(currentWebModel(modelDocument, ['picker'], ['option'], () => true), '氦');
+}
+modelPicker.attrs['aria-label'] = 'Ouvrir le sélecteur de mode';
+selectedModel.attrs['aria-checked'] = 'true';
+selectedModel.innerText = 'Aide au quotidien Helium';
+assert.equal(currentWebModel(modelDocument, ['picker'], ['option'], () => true), 'Aide au quotidien Helium');
 console.log('Gemini model label and missing-picker fixtures passed');

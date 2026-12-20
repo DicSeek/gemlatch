@@ -140,7 +140,7 @@ function currentWebModel(document, pickerSelectors, optionSelectors, isVisible) 
             const aria = picker.getAttribute('aria-label') || '';
             const current = aria.match(/\bcurrently\s+(.+)$/i);
             if (current?.[1]?.trim()) return current[1].normalize('NFKC').replace(/\s+/g, ' ').trim();
-            const zhCurrent = aria.match(/当前(?:模式|模型)(?:为|是)\s*[“"'「『]?([^”"'」』]+)/);
+            const zhCurrent = aria.match(/(?:当前|當前|目前)\s*(?:模式|模型)(?:为|為|是)\s*[“"'「『]?([^”"'」』]+)/u);
             if (zhCurrent?.[1]?.trim()) return zhCurrent[1].normalize('NFKC').replace(/[”"'」』]+$/u, '').replace(/\s+/g, ' ').trim();
             for (const optionSelector of optionSelectors || []) {
                 for (const option of document.querySelectorAll(optionSelector)) {
@@ -294,6 +294,15 @@ function findModeControls(selectors, input) {
     return controls.sort((a, b) => Number(b.sameInputRegion) - Number(a.sameInputRegion)
         || Number(b.sameMain) - Number(a.sameMain)
         || Number(b.fallbackPair) - Number(a.fallbackPair));
+}
+
+function hasVisibleTaskPlan(document, isVisible) {
+    // Existing Task conversations can hide the Chat/Task switch. The Task
+    // plan control is separate from the model picker and has no stable label.
+    return Array.from(document.querySelectorAll('remy-plan-pill button[aria-haspopup="true"]'))
+        .some(button => isVisible(button)
+            && !!button.closest('.top-bar-actions')
+            && !button.closest('[hidden],[aria-hidden="true"],[inert],user-query,message-content,model-response'));
 }
 
 // === MENTION_HELPERS_START ===

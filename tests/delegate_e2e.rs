@@ -4381,3 +4381,32 @@ async fn delegate_attach_validates_policy_uploads_before_send_and_fails_closed_o
         "must never send prompt when attachment preview fails: {evs_fail:?}"
     );
 }
+
+#[tokio::test]
+async fn task_models_reports_the_selected_model_and_menu_without_dispatching() {
+    let gateway = GatewayGuard::spawn(true).await;
+    let (port, inserted) = spawn_mock_chrome(
+        gateway.port,
+        gateway.key.clone(),
+        MockMode::LocalizedModelMenu,
+    )
+    .await;
+    let result = run_cli(vec![
+        "task".into(),
+        "models".into(),
+        "--cdp-port".into(),
+        port.to_string(),
+        "--tab-url".into(),
+        "https://gemini.google.com/app/session123".into(),
+    ])
+    .await;
+    let listing = cli_json(&result, 0);
+    assert_eq!(listing["current_model"], "氦");
+    assert_eq!(listing["menu_status"], "listed");
+    assert_eq!(listing["models"][0]["requires_upgrade"], true);
+    assert_eq!(listing["models"][0]["disabled"], true);
+    assert_eq!(listing["models"][1]["label"], "更深入的分析 Neon");
+    assert_eq!(listing["models"][2]["label"], "日常幫助 氦");
+    assert!(inserted.lock().unwrap().is_empty());
+    assert!(gateway.active_task_id().await.is_none());
+}

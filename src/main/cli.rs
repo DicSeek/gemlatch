@@ -369,7 +369,7 @@ pub(super) struct DelegateArgs {
     /// Required Gemini Web UI mode (e.g. "task" or "chat"; or GEMLATCH_UI_MODE env). Fails closed if unmet.
     #[arg(long)]
     pub(super) ui_mode: Option<String>,
-    /// Required Gemini Web model name(s), comma-separated or repeatable (e.g. "Hydrogen,Pro"; or GEMLATCH_WEB_MODEL env). Fails closed if none match.
+    /// Required Gemini Web model name(s), comma-separated or repeatable (e.g. "Helium,Pro"; or GEMLATCH_WEB_MODEL env). Fails closed if none match.
     #[arg(long = "web-model")]
     pub(super) web_models: Vec<String>,
     /// Task reasoning preset (auto, everyday requests Helium, deep requests Neon).
@@ -503,6 +503,15 @@ pub(super) enum TaskAction {
     ProbeCdp {
         #[arg(long, default_value_t = 9222)]
         cdp_port: u16,
+        #[arg(long)]
+        selectors: Option<PathBuf>,
+    },
+    /// List the selected model and the model menu options on an open Gemini tab.
+    Models {
+        #[arg(long, default_value_t = 9222)]
+        cdp_port: u16,
+        #[arg(long)]
+        tab_url: Option<String>,
         #[arg(long)]
         selectors: Option<PathBuf>,
     },

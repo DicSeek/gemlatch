@@ -480,6 +480,92 @@ pub async fn run_task_quota(port: u16, page: Option<(&str, &str)>) -> i32 {
     }
 }
 
+pub async fn run_task_models(
+    cdp_port: u16,
+    tab_url: Option<&str>,
+    selectors_path: Option<&Path>,
+) -> i32 {
+    let result = async {
+        let tab_url = tab_url.map(str::trim);
+        if tab_url.is_some_and(|url| !session::is_gemini_host_url(url)) {
+            return Err("--tab-url must identify a Gemini conversation".to_owned());
+        }
+        let selectors =
+            DomSelectors::load_optional(selectors_path).map_err(|err| err.to_string())?;
+        let _guard = cdp_lease::CdpUiDispatchGuard::acquire(cdp_port, Duration::from_secs(3))
+            .await
+            .map_err(|_| {
+                "GemLatch is busy using the browser. Try again when it is idle.".to_owned()
+            })?;
+        let targets = list_targets(cdp_port, Duration::from_secs(3))
+            .await
+            .map_err(|err| err.to_string())?;
+        let mut matches = targets.iter().filter(|target| {
+            target.target_type == "page"
+                && target.web_socket_debugger_url.is_some()
+                && session::is_gemini_host_url(&target.url)
+                && tab_url.is_none_or(|url| gemini_tab_urls_match(&target.url, url))
+        });
+        let tab = matches.next().ok_or("No matching open Gemini tab.")?;
+        if matches.next().is_some() {
+            return Err("Multiple Gemini tabs match. Use a specific --tab-url.".into());
+        }
+        let cdp = CdpClient::connect(
+            tab.web_socket_debugger_url
+                .as_deref()
+                .expect("connected page target"),
+            Duration::from_secs(4),
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+        let before = probe_page(&cdp, &selectors)
+            .await
+            .map_err(|err| err.to_string())?;
+        if !gemini_tab_urls_match(&before.url, &tab.url) {
+            return Err("The Gemini conversation changed during inspection.".into());
+        }
+        let (options, status) = if before.login_redirect
+            || before.captcha_required
+            || before.approval_card_visible
+            || before.generating
+            || !before.input_ready
+        {
+            (Vec::new(), "page_blocked")
+        } else {
+            let options =
+                crate::gemini_dom::inspect_bound_model_options(&cdp, &selectors, &before.url)
+                    .await
+                    .map_err(|err| err.to_string())?;
+            let after = probe_page(&cdp, &selectors)
+                .await
+                .map_err(|err| err.to_string())?;
+            if after.url != before.url || after.web_model != before.web_model {
+                return Err(
+                    "The Gemini conversation or selected model changed during inspection.".into(),
+                );
+            }
+            let status = if options.is_empty() {
+                "menu_unavailable"
+            } else {
+                "listed"
+            };
+            (options, status)
+        };
+        Ok(json!({ "current_model": before.web_model, "menu_status": status, "models": options }))
+    }
+    .await;
+    match result {
+        Ok(result) => {
+            println!("{result:#}");
+            EXIT_COMPLETED
+        }
+        Err(err) => {
+            eprintln!("gemlatch task models: {err}");
+            EXIT_CDP_UNAVAILABLE
+        }
+    }
+}
+
 mod quota;
 
 pub async fn run_task_status(port: u16, task_id: Option<&str>) -> i32 {
