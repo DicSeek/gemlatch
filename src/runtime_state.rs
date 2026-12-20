@@ -540,6 +540,11 @@ impl RuntimeState {
     pub fn clear_lease_for(&self, id: &str) -> io::Result<()> {
         validate_task_id(id)?;
         self.clear_recovery_for(id)?;
+        match fs::remove_file(self.health.join(format!("{id}.renewal"))) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
         match fs::remove_file(self.leases.join(format!("{id}.json"))) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -590,6 +595,19 @@ impl RuntimeState {
             leases.push(legacy);
         }
         Ok(leases)
+    }
+
+    pub fn renew_worker_for(&self, id: &str, identity: &str, timestamp: u64) -> io::Result<()> {
+        validate_task_id(id)?;
+        write_json(
+            &self.health.join(format!("{id}.renewal")),
+            &(identity, timestamp),
+        )
+    }
+
+    pub fn worker_renewal_for(&self, id: &str) -> io::Result<Option<(String, u64)>> {
+        validate_task_id(id)?;
+        read_json(&self.health.join(format!("{id}.renewal")), 4096)
     }
 
     pub fn worker_health_for(&self, id: &str) -> io::Result<Option<WorkerHealth>> {

@@ -1136,7 +1136,13 @@ impl WorkspaceManager {
             let legacy = Self::is_legacy_lease(runtime, &lease.task_id)?;
             Self::save_worker_health(runtime, &health, legacy)?;
         }
-        let stale_heartbeat = now.saturating_sub(health.heartbeat_unix) > 30;
+        let renewal = runtime.worker_renewal_for(&lease.task_id)?;
+        let latest_heartbeat = renewal
+            .filter(|(identity, _)| health.process_identity.as_ref() == Some(identity))
+            .map_or(health.heartbeat_unix, |(_, timestamp)| {
+                timestamp.max(health.heartbeat_unix)
+            });
+        let stale_heartbeat = now.saturating_sub(latest_heartbeat) > 30;
         let stalled = now.saturating_sub(health.progress_unix) > 900;
         let expired = if accepting {
             let allowance = snapshot
@@ -2114,8 +2120,27 @@ pub(super) fn routes() -> Router<LocalAppState> {
                 |State(state): State<LocalAppState>,
                  AxumPath(id): AxumPath<String>,
                  Json(req): Json<WorkerRequest>| async move {
-                    let _switch = state.manager.switch_lock.lock().await;
                     let runtime = state.manager.runtime()?;
+                    // An established worker renews liveness without waiting for Git
+                    // or report finalization. Registration and persistent state
+                    // changes still go through the workspace lock.
+                    if req.pid != 0
+                        && let Some(lease) = runtime.lease_for(&id).map_err(internal)?
+                        && lease.worker_pid == Some(req.pid)
+                        && let Some(health) = runtime.worker_health_for(&id).map_err(internal)?
+                        && health.cancellation_unix.is_none()
+                        && health.process_identity.is_some()
+                        && health.process_identity == process_identity(req.pid)
+                        && state.server.task_bus().and_then(|bus| bus.get_task(&id).ok())
+                            .is_some_and(|snapshot| !snapshot.task.status.is_terminal()
+                                && !snapshot.task.worker_interrupted)
+                    {
+                        if let Some(identity) = health.process_identity {
+                            runtime.renew_worker_for(&id, &identity, unix_now()).map_err(internal)?;
+                        }
+                        return Ok(Json(json!({"task_id": id, "worker_pid": req.pid})));
+                    }
+                    let _switch = state.manager.switch_lock.lock().await;
                     let mut lease = runtime
                         .lease_for(&id)
                         .map_err(internal)?
@@ -3896,6 +3921,25 @@ mod recovery_tests {
         for submit in submissions {
             let record = submit.await.unwrap().unwrap();
             assert!(ids.insert(record["task_id"].as_str().unwrap().to_owned()));
+        }
+        let mut saved_health = runtime.worker_health_for(first_id).unwrap().unwrap();
+        saved_health.heartbeat_unix = unix_now() - 31;
+        runtime.set_worker_health_for(&saved_health).unwrap();
+        let lease = runtime.lease_for(first_id).unwrap().unwrap();
+        assert!(manager.recovery_needed(&lease).unwrap());
+        {
+            // A different worker can hold this lock while preserving its report.
+            let _finalizing = manager.switch_lock.lock().await;
+            let renewed = post_json::<Value>(
+                port,
+                &format!("/local/tasks/{first_id}/worker"),
+                &json!({"pid": std::process::id()}),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+            assert_eq!(renewed["task_id"], first_id);
+            assert!(!manager.recovery_needed(&lease).unwrap());
         }
         for id in &ids {
             let lease = runtime.lease_for(id).unwrap().unwrap();
