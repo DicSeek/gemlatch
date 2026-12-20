@@ -530,6 +530,13 @@ impl RuntimeState {
         write_json(&self.leases.join(format!("{}.json", lease.task_id)), lease)
     }
 
+    pub fn retain_unsubmitted_checkout(&self, lease: &Lease) -> io::Result<()> {
+        validate_lease(lease)?;
+        let retained = make_directory(&self.dir.join("retained-checkouts"))?;
+        write_json(&retained.join(format!("{}.json", lease.task_id)), lease)?;
+        self.clear_lease_for(&lease.task_id)
+    }
+
     pub fn clear_lease_for(&self, id: &str) -> io::Result<()> {
         validate_task_id(id)?;
         self.clear_recovery_for(id)?;

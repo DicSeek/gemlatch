@@ -1181,6 +1181,27 @@ impl WorkspaceManager {
         let snapshot = match bus.get_task(&lease.task_id) {
             Ok(snapshot) => bus.public_snapshot(snapshot),
             Err(gemlatch::task_bus::TaskBusError::NotFound(_)) => {
+                if lease.worker_pid.is_none()
+                    && lease.expires_at <= gemlatch::clock::Utc::now()
+                    && runtime
+                        .worker_health_for(&lease.task_id)
+                        .map_err(internal)?
+                        .is_none()
+                    && worktree::is_initializing_checkout(lease, runtime)
+                        .await
+                        .map_err(internal)?
+                {
+                    self.restore_current_if_leased(lease)?;
+                    runtime
+                        .retain_unsubmitted_checkout(lease)
+                        .map_err(internal)?;
+                    self.sync_workspace_locks().map_err(internal)?;
+                    self.record_recovery_or_log(
+                        runtime, Some(&lease.task_id), "checkout_retained",
+                        "Expired unsubmitted Git checkout kept for inspection. The inactive lease was released; see retained-checkouts for its path and branch.",
+                    );
+                    return Ok(());
+                }
                 return self.release(lease, runtime).await;
             }
             Err(error) => return Err(internal(error)),
@@ -3732,6 +3753,61 @@ mod recovery_tests {
         run_git(&["commit", "-q", "-m", "init"]);
         manager.claim_workspace(&root).unwrap();
         (temp, manager, root)
+    }
+
+    #[tokio::test]
+    async fn expired_initializing_checkout_releases_only_the_unsubmitted_lease() {
+        let (_temp, manager, root) = git_fixture();
+        let runtime = manager.runtime().unwrap();
+        let mut lease = worktree::prepare(
+            &root,
+            &new_managed_id(),
+            &gemlatch::runtime_state::ManagedTaskRequest {
+                isolate: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        worktree::create(&lease, runtime).await.unwrap();
+        let lock = |command: &str| {
+            let mut git = gemlatch::process::background_git();
+            git.current_dir(&root).args(["worktree", command]);
+            if command == "lock" {
+                git.args(["--reason", "initializing"]);
+            }
+            assert!(
+                git.arg(gemlatch::sandbox::strip_verbatim_prefix(&lease.active_root))
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        lock("lock");
+        std::fs::write(
+            lease.active_root.join("keep.txt"),
+            "preserve checkout evidence",
+        )
+        .unwrap();
+        lease.expires_at = Utc::now() - TimeDelta::seconds(1);
+        runtime.set_lease_for(&lease).unwrap();
+        manager.recover(&lease).await.unwrap();
+        assert!(runtime.lease_for(&lease.task_id).unwrap().is_none());
+        assert!(lease.active_root.join("keep.txt").is_file());
+        assert_eq!(
+            runtime
+                .recovery_diagnostic_for(&lease.task_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "checkout_retained"
+        );
+        std::fs::remove_file(lease.active_root.join("keep.txt")).unwrap();
+        lock("unlock");
+        worktree::remove(&lease, runtime).await.unwrap();
+        worktree::discard_unsubmitted_branch(&lease, runtime)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

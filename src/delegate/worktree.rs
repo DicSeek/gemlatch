@@ -857,6 +857,47 @@ pub async fn remove(lease: &Lease, runtime: &RuntimeState) -> io::Result<()> {
     Ok(())
 }
 
+/// Recognize Git's reservation for a checkout that did not finish initializing.
+pub async fn is_initializing_checkout(lease: &Lease, runtime: &RuntimeState) -> io::Result<bool> {
+    let Some(isolation) = &lease.isolation else {
+        return Ok(false);
+    };
+    let worktrees = checked(
+        isolation_git(&isolation.repo_root, runtime).args([
+            "worktree",
+            "list",
+            "--porcelain",
+            "-z",
+        ]),
+        "check initializing worktree",
+        1024 * 1024,
+    )
+    .await?;
+    let expected_branch = format!("branch refs/heads/{}", isolation.branch);
+    let expected_head = format!("HEAD {}", isolation.base);
+    Ok(worktrees.split("\0\0").any(|record| {
+        let mut fields = record.split('\0');
+        let Some(path) = fields
+            .next()
+            .and_then(|field| field.strip_prefix("worktree "))
+        else {
+            return false;
+        };
+        let mut branch = false;
+        let mut head = false;
+        let mut initializing = false;
+        for field in fields {
+            branch |= field == expected_branch;
+            head |= field == expected_head;
+            initializing |= field == "locked initializing";
+        }
+        branch
+            && head
+            && initializing
+            && fs::canonicalize(path).is_ok_and(|path| path == isolation.worktree_path)
+    }))
+}
+
 /// Only called after a successful `worktree add -b` and failed task insertion.
 pub async fn discard_unsubmitted_branch(lease: &Lease, runtime: &RuntimeState) -> io::Result<()> {
     let Some(isolation) = &lease.isolation else {
