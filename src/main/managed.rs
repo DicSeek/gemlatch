@@ -764,10 +764,52 @@ impl WorkspaceManager {
         } else {
             None
         };
+        let delivery = if !snapshot.task.status.is_terminal() {
+            "pending"
+        } else if report
+            .as_ref()
+            .and_then(|report| report.isolation.as_ref())
+            .is_some_and(|isolation| {
+                isolation.patch_applicable && isolation.delivery_patch_path.is_some()
+            })
+        {
+            "patch_ready"
+        } else if snapshot
+            .task
+            .report
+            .as_ref()
+            .and_then(|report| report.acceptance_passed)
+            == Some(true)
+        {
+            "acceptance_passed"
+        } else {
+            "unverified"
+        };
+        let page_receipt =
+            snapshot.task.dispatch_phase == Some(gemlatch::task_bus::DispatchPhase::Sent);
+        let progress = json!({
+            "page_receipt": page_receipt,
+            "claimed_at": snapshot.task.claimed_at,
+            "first_tool_success_at": snapshot.mcp_heartbeat.first_successful_business_tool_at,
+            "completed_tool_calls": snapshot.mcp_heartbeat.completed_calls,
+            "connection": if snapshot.task.status == TaskStatus::RateLimited {
+                "rate_limited"
+            } else if snapshot.mcp_heartbeat.first_successful_business_tool_at.is_some() {
+                "tool_confirmed"
+            } else if snapshot.task.claimed_at.is_some() {
+                "claimed_without_tool_success"
+            } else if page_receipt {
+                "awaiting_claim"
+            } else {
+                "unconfirmed"
+            },
+            "delivery": delivery,
+        });
         Ok(json!({
             "task": snapshot.task, "mcp_heartbeat": snapshot.mcp_heartbeat,
             "seq": snapshot.seq, "ledger_summary": ledger_summary, "delegate_report": report,
             "activity": snapshot.activity(),
+            "progress": progress,
             "worker_claimed": snapshot.task.claimed_at.is_some(),
             "acceptance_passed": snapshot.task.report.as_ref().and_then(|report| report.acceptance_passed)
         }))

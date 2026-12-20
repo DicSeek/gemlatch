@@ -418,6 +418,8 @@ gemlatch wait <task_id> --timeout 600 --format json
 
 为每个项目设置不同的 `GEMLATCH_EGO_SPACE`，在同一工作树上续接时使用同一个空间名称。已绑定的会话按工作树和空间保存。旧会话可以用 `--tab-url` 显式绑定一次，之后用 `--continue`。GemLatch 枚举空间内的标签页，按 Gemini 会话 URL 选择目标。浏览器交还后，原有标签页会保留。
 
+`task status` 和 `task watch` 的 `progress` 分别记录页面回执、领取时间、首次业务工具成功时间、已完成调用数和交付证据。调用数包括失败调用。交付标记 `patch_ready` 表示有可应用补丁，`acceptance_passed` 表示有通过的验收，`unverified` 表示终态缺少这两类证据。已发送但未领取时，先查原任务，避免在新会话再次提交可能仍在执行的写入。队列由网关自动交接，其他 Agent 可在已有权限内查看批次状态或订阅自己的任务。
+
 批次清单可用 `tasks[].ego_space` 分配独立空间，并用 `tasks[].workspace` 指定项目目录。`tasks[].priority` 接受整数，数值越高的就绪任务越先派发。未填写时为零，同优先级沿用既有排序。网关启动的批次若因额度暂停，且检查点确认任务尚未发送，网关运行期间会在记录的冷却时间到期后尝试恢复。取消批次或手动改变批次状态后，旧的恢复计划失效。发送状态未知的项目沿用检查点保护，避免重复派发。
 
 Agent 可运行 `gemlatch task status <task-id>` 查看任务详情，或运行 `gemlatch task watch <task-id>` 持续接收逐行 JSON。字段 `dispatch_phase`、`worker_claimed` 和 `acceptance_passed` 分别表示页面回执、领取和验收。任务报告中的 `chat_url` 和 `report_path` 可用于恢复会话和查看产物。 如果发送开始后执行进程退出，网关会在原任务期限内保留工作区和任务 ID，状态流显示 `interrupted`。仍在原会话中的 Gemini 可以按原 ID 继续调用 MCP 工具并提交报告。网关会在后台按原任务 ID 查找已打开的对话，续接页面状态观察。只读任务的结果标记连续两次一致后，网关会保存最终回复。 Agent 可运行 `gemlatch task recover-receipt <task-id> --ego-space <space>` 查找已打开的原对话并核对页面回执。命令只读取页面，输出原对话地址和任务状态。

@@ -690,6 +690,7 @@ pub async fn run_task_watch(port: u16, task_id: &str) -> i32 {
             "browser": task["browser_observation"],
             "worker_claimed": snapshot["worker_claimed"],
             "acceptance_passed": snapshot["acceptance_passed"],
+            "progress": snapshot["progress"],
             "delegate_report": snapshot["delegate_report"],
         });
         if event != previous {

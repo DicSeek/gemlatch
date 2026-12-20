@@ -679,7 +679,7 @@ pub(super) fn app_with_max_mcp_body(
                 let req = body.map(|Json(v)| v).unwrap_or_default();
                 let abort=req.abort_inflight;
                 match bus.cancel_with_transition(&id) {
-                    Ok((record,changed)) => {
+                    Ok((record,_changed)) => {
                         if record.status.is_terminal() && !record.managed {
                             state.manager.task_tools.write().expect("task_tools lock").remove(&id);
                         }
@@ -687,7 +687,7 @@ pub(super) fn app_with_max_mcp_body(
                             "task_id": record.task_id,
                             "status": record.status,
                             "seq":record.seq,
-                            "aborted_inflight": if abort && changed {srv.execution_guard().cancel_task(&id)} else {0},
+                            "aborted_inflight": if abort {srv.execution_guard().cancel_task(&id)} else {0},
                         })))
                     }
                     Err(error) => Err((task_bus_status(&error), Json(json!({ "error": error.to_string() })))),
@@ -703,7 +703,7 @@ pub(super) fn app_with_max_mcp_body(
                 };
                 let abort=req.abort_inflight;
                 match bus.finalize_with_transition(&id, req) {
-                    Ok((record,changed)) => {
+                    Ok((record,_changed)) => {
                         if record.status.is_terminal() && !record.managed {
                             state.manager.task_tools.write().expect("task_tools lock").remove(&id);
                         }
@@ -711,7 +711,7 @@ pub(super) fn app_with_max_mcp_body(
                             "task_id": record.task_id,
                             "status": record.status,
                             "seq":record.seq,
-                            "aborted_inflight": if abort && changed {srv.execution_guard().cancel_task(&id)} else {0},
+                            "aborted_inflight": if abort {srv.execution_guard().cancel_task(&id)} else {0},
                         })))
                     }
                     Err(error) => Err((task_bus_status(&error), Json(json!({ "error": error.to_string() })))),
