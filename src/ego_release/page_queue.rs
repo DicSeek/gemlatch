@@ -468,9 +468,6 @@ pub(super) async fn review_pending(port: u16, only_space: Option<&str>) -> io::R
             write_json(&path, &record)?;
             continue;
         }
-        if outcome["closed"] == true || matches!(reason, "space_absent" | "target_absent") {
-            super::page_slots::release_closed(port, &record.task_id);
-        }
         fs::remove_file(&path)?;
         if !has_pending_space(port, &record.space)?
             && !matches!(
@@ -633,7 +630,8 @@ mod tests {
         assert!(retry("verified_patch_missing"));
         assert!(!retry("space_not_agent_owned"));
         assert!(!retry("target_changed_or_unowned"));
-        assert!(!retry("page_not_settled_for_task"));
+        assert!(retry("page_not_settled_for_task"));
+        assert!(!retry("task_target_mismatch"));
         assert_eq!(review_interval(None), 1_800);
         assert_eq!(review_interval(Some("10")), 10);
     }

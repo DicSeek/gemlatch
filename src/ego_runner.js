@@ -193,8 +193,10 @@ async function closeFinished(args) {
   }
   const page = task.page(candidate.label);
   const probe = (await evalExpression(page, args.probe, 5000)).value;
-  if (!probe || probe.url !== args.url || probe.last_user_task_id !== args.taskId ||
-      probe.approval_card_visible ||
+  if (!probe || probe.url !== args.url || (probe.last_user_task_id && probe.last_user_task_id !== args.taskId)) {
+    return { closed: false, reason: "task_target_mismatch" };
+  }
+  if (!probe.last_user_task_id || probe.approval_card_visible ||
       probe.login_redirect || probe.captcha_required || probe.rate_limited) {
     return { closed: false, reason: "page_not_settled_for_task" };
   }
@@ -297,7 +299,14 @@ async function main() {
         const tabs = await task.tabs();
         gone = args.targetId ? !tabs.some(tab => tab.targetId === args.targetId)
           : !tabs.some(tab => tab.openedBy === "agent" && !isOwnedBlank(tab));
-        if (gone && tabs.every(isOwnedBlank)) {
+        if (gone && tabs.some(isOwnedBlank)) {
+          if (tabs.some(tab => tab.openedBy === "agent" && !isOwnedBlank(tab))) {
+            gone = false;
+          } else {
+            const keep = tabs.filter(tab => !isOwnedBlank(tab)).map(tab => tab.label).filter(Boolean);
+            await task.finish({ keep });
+          }
+        } else if (gone && tabs.length === 0) {
           await task.finish({ keep: [] });
         }
       }

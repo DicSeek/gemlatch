@@ -248,18 +248,7 @@ pub(super) async fn cleanup_finished_ego_page(port: u16, report: &mut DelegateRe
                 {
                     defer(value["reason"].as_str().unwrap_or("retry_error"));
                 }
-                ok => {
-                    if ok.as_ref().is_ok_and(|value| {
-                        value["closed"] == true
-                            || matches!(
-                                value["reason"].as_str(),
-                                Some("space_absent" | "target_absent")
-                            )
-                    }) {
-                        crate::ego_release::page_slots::release_closed(port, &report.task_id);
-                    }
-                    log(ok);
-                }
+                ok => log(ok),
             }
             return;
         }

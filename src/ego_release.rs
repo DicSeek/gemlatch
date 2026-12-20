@@ -265,7 +265,8 @@ pub async fn run_release_worker(
         if let Err(error) = page_queue::review_pending(port, Some(&space)).await {
             append_log(log_file, &format!("page review failed: {error}"));
         }
-        // The periodic reviewer hands the space back after resolving its last record.
+        // Release the slot only after the target and its starter blank are gone.
+        page_slots::review(port).await;
         return 0;
     }
     let mut release_lock = None;
