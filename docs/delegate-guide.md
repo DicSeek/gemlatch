@@ -121,7 +121,7 @@ gemlatch task batch-status --summary --port 3006
 gemlatch task batch-status [<batch-id>] --port 3006
 gemlatch task batch-cancel <batch-id> [--abort-inflight] --port 3006
 
-# 9. Task 模式会自动按任务复杂度选择 Hydrogen 或 Neon；也可手动指定档位
+# 9. Task 模式会自动按任务复杂度选择 Helium 或 Neon；也可手动指定档位
 gemlatch delegate --task-file .gemlatch/task.md --ui-mode task --new-chat --format json
 gemlatch delegate --task-file .gemlatch/task.md --task-reasoning deep --new-chat --format json
 ```
@@ -167,19 +167,20 @@ Summary: all active checks passed (port=3006, cdp_port=9222, skip_cdp=false).
 - **匹配语义**：
   - `--ui-mode`：忽略大小写的精确匹配（如 `task` / `chat`）。模式探测和切换共用同一套控件发现逻辑：优先使用 `selectors.toml` 的 `mode_button`，并兼容可见按钮、ARIA button/tab/menuitem 等语义控件；名称从精确文本、`aria-label`、`title`、显式 mode data 属性识别。控件必须位于输入区所属主区域，且可见、可操作、未禁用。当前状态由控件自身的 `aria-pressed`、`aria-selected`、`aria-current` 或明确的选中 class token 判断。发现 Task 按钮本身不会被当作已经处于 Task。
   - `--web-model`：支持逗号分隔或重复传参的候选模型列表（如 `"Pro,Thinking"`），按优先级依次匹配；按非字母数字分词，选择菜单项时优先精确匹配，再回退子集包含匹配。
-- **执行链路**：`ensure_ui_mode`（`--continue` 续接时若 DOM 切换栏不可见，可回退校验 `delegate-session.json` 中已保存的 `ui_mode`） → `ensure_web_model` → 发送前 `probe_page` 二次复核。
+- **执行链路**：新会话通过页面控件确认模式与模型。续接时只读取原页面。如果页面未显示模式，`--continue --tab-url` 会从当前工作区查找该会话地址最近保存的模式，包括任务级会话记录。页面显示的模式优先，Neon 模型标签本身无法证明 Task 模式。发送前再次核对会话地址、模式和模型。
 - **手动会话接管（`--tab-url <URL>`）**：当 Gemini Web 更新 `@` 提及菜单导致自动新开对话失败时，可在浏览器中手动打开目标会话并激活 `@<AppName>`，再传入 `--continue --tab-url "https://gemini.google.com/app/<id>"` 直接接管该标签页：
-  - 仅接受严格的 `gemini.google.com` 源（origin）URL，且仅附着到当前 CDP 中**已经打开**的标签页；
+  - 仅接受严格的 `gemini.google.com` 源（origin）URL，且仅附着到当前浏览器驱动中**已经打开并匹配**的标签页（CDP 标签页或 ego TaskSpace 暴露的页面）；
   - 接管成功后会将目标 URL 持久化到 `delegate-session.json`，后续 `--continue` 可直接续接；
   - 若显式传入 `--ui-mode` 或 `--web-model`，仍保持 fail-closed 门禁校验（不满足则返回退出码 `13`）。
+  - 派发前会在原标签上重新探测。看到可能仍在生成的停止控件时，即使编辑区已经可见且为空，也会等待。若收到 `send_phase: "not_sent"`，先在原标签确认回复已结束、授权已处理、编辑区为空且模式符合要求，再重试。续接期间 GemLatch 不会自动点击停止或刷新标签。若发送状态未知，先检查原会话是否已经收到消息。
 
 ### 2.2 Task 模式推理强度
 
-- Task 模式下未指定 `--web-model` 且未配置 `GEMLATCH_WEB_MODEL` 时，GemLatch 会根据任务文本自动选择档位；`--task-reasoning auto` 可显式启用自动判断。复杂实现、架构/性能/安全审查、根因分析和多步骤任务倾向选 `Deeper analysis / Neon`；简短问答和简单任务默认选 `Everyday help / Hydrogen`。判断在本地完成，不会额外调用模型。
-- `--task-reasoning everyday` 手动选择 `Everyday help / Hydrogen`；`--task-reasoning deep` 手动选择 `Deeper analysis / Neon`。
+- Task 模式按任务文本自动选档。复杂实现、审查和多步骤任务倾向 Neon；简短问答与简单任务默认选 Helium。判断在本地完成。
+- `--task-reasoning everyday` 请求 Helium；`--task-reasoning deep` 请求 Neon。
 - 设置该参数会自动要求并验证 Task 模式，派发前也会重新读取页面确认模型；菜单或页面状态不匹配时拒绝发送。该参数与 `--web-model` 互斥。
 - 批处理可在 manifest 的 `defaults.task_reasoning` 或单个任务的 `task_reasoning` 中填写 `auto` / `everyday` / `deep`。自动判断是基于任务文本的本地启发式规则，任务复杂度判断可能不完全符合预期，可用 `everyday` / `deep` 手动覆盖。
-- 档位映射依赖 Gemini Web 当前菜单命名：`Everyday help` 对应 `Hydrogen`，`Deeper analysis` 对应 `Neon`；界面变更后需更新映射。
+- 单任务也可用 `--ui-mode task --web-model Helium`，批次可在单项或 `defaults` 填写 `"ui_mode": "task", "web_model": "Helium"`。同一层级不要同时指定 `task_reasoning`。页面需明确显示 Helium 才会发送。仅显示 `Everyday help` 时不足以确认 Helium。
 
 若 Gemini 更新后无法发现模式控件，委派会继续 fail-closed 并返回退出码 `13`。可用 `gemlatch task probe-cdp --cdp-port 9222` 检查 `ui_mode`，或通过 `selectors.toml` 的 `mode_button` 配置经页面验证的选择器：
 
@@ -412,3 +413,37 @@ gemlatch wait <task_id> --timeout 600 --format json
 `--detach` 输出任务 ID 和后台 worker PID。`wait` 仅读取回环长轮询和已持久化的报告，可反复运行。`wait` 超时会返回退出码 `5`，后台任务仍可继续。登录、CAPTCHA 和审批卡返回 `4`。模型限流返回 `15` 与 `retry_after_sec`，下次派单会跳过冷却中的 `--web-model` 候选项。
 
 任务本身完成后，若隔离产物的保全或交付失败，`delivery_incomplete` 会使退出码变为 `1`。按报告中的 `retained_worktree` 和 `preservation_error` 处理。`worker_error` 记录执行器异常，`report_copy_error` 记录额外副本失败。`wait` 会等待副本结果最多 15 秒。较早的托管任务归档到任务库旁的 `tasks.archive/`，仍可按原任务 ID 查询。普通任务的历史按最近 20 条终态记录轮换。
+
+## 多会话与运行状态
+
+为每个项目设置不同的 `GEMLATCH_EGO_SPACE`，在同一工作树上续接时使用同一个空间名称。已绑定的会话按工作树和空间保存。旧会话可以用 `--tab-url` 显式绑定一次，之后用 `--continue`。GemLatch 枚举空间内的标签页，按 Gemini 会话 URL 选择目标。浏览器交还后，原有标签页会保留。
+
+`task status` 和 `task watch` 的 `progress` 分别记录页面回执、领取时间、首次业务工具成功时间、已完成调用数和交付证据。调用数包括失败调用。交付标记 `patch_ready` 表示有可应用补丁，`acceptance_passed` 表示有通过的验收，`unverified` 表示终态缺少这两类证据。已发送但未领取时，先查原任务，避免在新会话再次提交可能仍在执行的写入。队列由网关自动交接，其他 Agent 可在已有权限内查看批次状态或订阅自己的任务。
+
+批次清单可用 `tasks[].ego_space` 分配独立空间，并用 `tasks[].workspace` 指定项目目录。`tasks[].priority` 接受整数，数值越高的就绪任务越先派发。未填写时为零，同优先级沿用既有排序。网关启动的批次若因额度暂停，且检查点确认任务尚未发送，网关运行期间会在记录的冷却时间到期后尝试恢复。取消批次或手动改变批次状态后，旧的恢复计划失效。发送状态未知的项目沿用检查点保护，避免重复派发。
+
+Agent 可运行 `gemlatch task status <task-id>` 查看任务详情，或运行 `gemlatch task watch <task-id>` 持续接收逐行 JSON。字段 `dispatch_phase`、`worker_claimed` 和 `acceptance_passed` 分别表示页面回执、领取和验收。任务报告中的 `chat_url` 和 `report_path` 可用于恢复会话和查看产物。 如果发送开始后执行进程退出，网关会在原任务期限内保留工作区和任务 ID，状态流显示 `interrupted`。仍在原会话中的 Gemini 可以按原 ID 继续调用 MCP 工具并提交报告。网关会在后台按原任务 ID 查找已打开的对话，续接页面状态观察。只读任务的结果标记连续两次一致后，网关会保存最终回复。 Agent 可运行 `gemlatch task recover-receipt <task-id> --ego-space <space>` 查找已打开的原对话并核对页面回执。命令只读取页面，输出原对话地址和任务状态。
+
+`gemlatch task quota --port 3006` 查询最近观测，不打开 Gemini 页面，也不发送消息。使用 `GEMLATCH_QUOTA_ACCOUNT` 设置一个不含凭据的账号别名。同一账号的直接派单进程使用同一个别名，不同账号使用不同别名。`task batch-submit` 会固化提交者的别名，供网关启动和恢复该批次。未设置时使用 `default`。记录区分页面重置提示、推算冷却和已过期观测。缺少页面证据时，模型的剩余额度和总限额均为 `null`。页面日期未标时区时按派单机器的本地时区解释，结果以 UTC 输出。
+
+若专用 ego 标签页已经打开「设置 → 用量限额」，用 `gemlatch task quota --ego-space <空间> --target-id <标签目标ID>` 刷新该页，等待新数据，再读取当前用量和每周用量。命令只刷新指定的 Agent 自建限额页，不打开设置、不发送消息。刷新失败时返回错误。账号百分比不分摊到单个模型。结果保留页面重置原文，并能转换时输出 UTC 时间。页面观测不会改写模型冷却。
+
+沙盒网关的写入批次按实际工作树目录分组。每组使用已绑定到该目录的网关；不同工作树上的独立任务也可用获准的 `delegate --concurrent --isolate` 分开提交。配置额外只读根不会授予写权限。批次预检失败时先修正工作区分组，再重新提交。
+
+隔离工作树由网关创建。启动网关的进程环境中，绝对路径 `GEMLATCH_WORKTREE_CACHE` 优先于系统缓存默认值。只给派单 CLI 设置这个变量不会改变正在运行的网关。可查看本地 `GET /local/workspace` 的 `worktree_cache` 确认解析出的根及来源，再用任务的 `execution_root` 确认新隔离树的实际位置。
+
+ego 新任务空间若只有一个 Agent 自建的新标签页，GemLatch 会复用它。完成的独立派单只有在报告已保存、原任务回执仍匹配、工具与验收均已结束时，才会关闭本任务自建的页面。写入任务还需有已保存的补丁。续接会话和用户控制的页面会保留。完成页的关闭动作不等其他任务结束；只交还空间所有权的后台流程会等网关空闲。关闭结果可按任务 ID 查报告目录旁的 `cleanup.log`。
+
+用 `gemlatch task batch-submit --batch-file tasks.json --idempotency-key project-run --priority 10` 提交批次。运行 `gemlatch task batch-status --summary` 查看批次与优先级。网关负责按优先级和入队时间调度等待的批次，同一工作目录一次运行一个批次。用 `gemlatch task batch-pause <batch-id>` 暂停批次的新任务派发，已运行的任务会完成当前一轮，用 `gemlatch task batch-resume <batch-id>` 重新入队，用 `gemlatch task batch-priority <batch-id> --priority 10` 调整优先级。
+
+运行中的任务可以用 `gemlatch task append <task-id> --instruction "新增要求"` 追加要求。任务状态列出每条要求的排队与交付时间。Gemini 下次读取同一个任务 ID 时会一并收到追加内容。有待交付要求时，写任务的完成报告会先提示 Gemini 读取这些要求。验收执行期间追加会返回冲突，避免已有验收结果覆盖后来添加的要求。
+
+
+视觉验收可由 Agent 把参考图和截图保存在任务工作目录。用 `gemlatch task compare-images --reference reference.png --actual actual.png --output comparison.png` 生成并排图，或加 `--overlay 50` 生成叠图。命令输出逐像素变化数与产物路径。Agent 可以用原任务的 `task append` 指定这些路径，交给启用了 `read_image` 的 Gemini 对照，也可以在新任务中用 `delegate --attach` 随提示附图。
+
+若要把本地构建、截屏和对照一次交接给 Gemini，运行 `gemlatch task visual-check <task-id> --allowlist allowlist.toml --preset build --preset capture --reference design.png --actual capture.png --output comparison.png`。预设按给定顺序在原任务工作目录运行。截图与对照输出路径须为新路径。命令会把三张图的工作区相对路径追加到原任务。机器可接着用 `task watch` 读取最终验收结果。
+
+### 原任务续验与图片证据
+
+- 带验收命令的托管任务如果超时后 Gemini 仍在生成，会显示 `recovery_pending`，网关延长原任务工作区保留时间并继续观察原对话。原会话可继续调用 `report_task_done` 触发原验收。Agent 已确认原对话完成且空闲时，也可用 `gemlatch task resume-acceptance <task-id> --summary "原对话的完成证据"` 补验第一轮。重复调用会返回已保存的第一轮结果。工作区已释放的旧任务无法走此续验路径。
+- 视觉确认优先使用 `task visual-check --native-only` 生成对照产物和 `native_attachments`，由 Agent 在获准的视觉评审中把这些路径传给 `delegate --attach`。图片附件需要等可见预览解码才发送。MCP 客户端只显示路径、尺寸或字节数时，Agent 应报告未看到像素。

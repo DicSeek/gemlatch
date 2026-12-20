@@ -131,6 +131,78 @@ pub(super) enum Commands {
     Doctor(DoctorArgs),
     /// Install a GemLatch delegation rule for Antigravity, Claude Code, Cursor, or Codex.
     InstallRule(InstallRuleArgs),
+    /// Safely manage Gemini Web chat conversations.
+    Chat {
+        #[command(subcommand)]
+        action: ChatAction,
+    },
+    #[command(hide = true)]
+    CleanupChat(CleanupChatArgs),
+    #[command(hide = true)]
+    EgoRelease(EgoReleaseArgs),
+}
+
+#[derive(Args)]
+pub(super) struct CleanupChatArgs {
+    #[arg(long)]
+    pub(super) chat_id: String,
+    #[arg(long, default_value_t = 0)]
+    pub(super) delay_sec: u64,
+    #[arg(long, default_value_t = 9222)]
+    pub(super) cdp_port: u16,
+    #[arg(long, default_value_t = 3006)]
+    pub(super) port: u16,
+    #[arg(long)]
+    pub(super) reset_tab_id: Option<String>,
+    #[arg(long)]
+    pub(super) session_file: Option<PathBuf>,
+    #[arg(long)]
+    pub(super) session_mtime_secs: Option<u64>,
+    #[arg(long)]
+    pub(super) log_file: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+pub(super) enum ChatAction {
+    /// Delete one Gemini conversation by exact chat id or URL (never by title).
+    Delete(ChatDeleteArgs),
+}
+
+#[derive(Args)]
+pub(super) struct ChatDeleteArgs {
+    /// Exact Gemini conversation id from https://gemini.google.com/app/<id>.
+    #[arg(long, conflicts_with = "url")]
+    pub(super) chat_id: Option<String>,
+    /// Gemini conversation URL (https://gemini.google.com/app/<id>).
+    #[arg(long, conflicts_with = "chat_id")]
+    pub(super) url: Option<String>,
+    /// Local Chrome DevTools Protocol (CDP) port.
+    #[arg(long, default_value_t = 9222)]
+    pub(super) cdp_port: u16,
+    /// Local gemlatch gateway port (used for the active-task guard).
+    #[arg(long, default_value_t = 3006)]
+    pub(super) port: u16,
+    /// Skip the active-task guard (busy/generating/draft checks still apply).
+    #[arg(long)]
+    pub(super) force: bool,
+    /// After deletion, if this CDP tab id was showing the chat, navigate it back to a blank new chat.
+    #[arg(long)]
+    pub(super) reset_tab_id: Option<String>,
+}
+
+/// One-shot detached worker that hands the ego task space back to the user.
+#[derive(Args)]
+pub(super) struct EgoReleaseArgs {
+    #[arg(long, default_value_t = 0)]
+    pub(super) delay_sec: u64,
+    /// Local Chrome DevTools Protocol (CDP) port; used only for driver probing.
+    #[arg(long, default_value_t = 9222)]
+    pub(super) cdp_port: u16,
+    /// Local gemlatch gateway port (used for the active-task guard).
+    #[arg(long, default_value_t = 3006)]
+    pub(super) port: u16,
+    #[arg(long)]
+    pub(super) log_file: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -300,7 +372,7 @@ pub(super) struct DelegateArgs {
     /// Required Gemini Web model name(s), comma-separated or repeatable (e.g. "Hydrogen,Pro"; or GEMLATCH_WEB_MODEL env). Fails closed if none match.
     #[arg(long = "web-model")]
     pub(super) web_models: Vec<String>,
-    /// Reasoning level for Gemini Web Task mode (auto, everyday=Hydrogen, deep=Neon).
+    /// Task reasoning preset (auto, everyday requests Helium, deep requests Neon).
     #[arg(long = "task-reasoning", value_enum, conflicts_with = "web_models")]
     pub(super) task_reasoning: Option<TaskReasoning>,
     /// Start a fresh Gemini Web chat (default).
@@ -318,6 +390,10 @@ pub(super) struct DelegateArgs {
     /// Overall delegation timeout in seconds.
     #[arg(long, default_value_t = 600)]
     pub(super) timeout_sec: u64,
+    /// After a completed task, safely delete this chat after the given delay (seconds).
+    /// Only the exact conversation id recorded by this run is eligible; 0 disables.
+    #[arg(long, default_value_t = 0)]
+    pub(super) cleanup_after_sec: u64,
     /// Retained for compatibility. An Allow/Deny card always triggers an immediate exit.
     #[arg(long, default_value_t = 180)]
     pub(super) approval_timeout_sec: u64,
@@ -391,7 +467,7 @@ pub(super) struct DelegateBatchArgs {
     /// Default candidate Gemini Web model(s), comma-separated or repeatable (or GEMLATCH_WEB_MODEL env).
     #[arg(long = "web-model")]
     pub(super) web_models: Vec<String>,
-    /// Default reasoning level for Gemini Web Task mode (auto, everyday=Hydrogen, deep=Neon).
+    /// Default Task reasoning preset. For Helium, use --web-model Helium or a manifest web_model.
     #[arg(long = "task-reasoning", value_enum, conflicts_with = "web_models")]
     pub(super) task_reasoning: Option<TaskReasoning>,
     /// Stop queue on general task failure (blocking errors always abort).
@@ -413,6 +489,16 @@ pub(super) struct DelegateBatchArgs {
 
 #[derive(Subcommand)]
 pub(super) enum TaskAction {
+    /// Show last observed Gemini quota information without opening the browser.
+    Quota {
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        /// Refresh and read an already open Usage Limits page in this agent-owned ego space.
+        #[arg(long, requires = "target_id")]
+        ego_space: Option<String>,
+        #[arg(long, requires = "ego_space")]
+        target_id: Option<String>,
+    },
     /// Probe Chrome CDP connection, Gemini tab, login status and DOM selectors.
     ProbeCdp {
         #[arg(long, default_value_t = 9222)]
@@ -425,6 +511,46 @@ pub(super) enum TaskAction {
         #[arg(long, default_value_t = 3006)]
         port: u16,
         task_id: Option<String>,
+    },
+    /// Queue an instruction for the original task. Delivery occurs when the worker next fetches it.
+    Append {
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        task_id: String,
+        #[arg(long)]
+        instruction: String,
+    },
+    /// Write a side-by-side comparison or overlay of two screenshots as PNG.
+    CompareImages {
+        #[arg(long)]
+        reference: PathBuf,
+        #[arg(long)]
+        actual: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        /// Actual image opacity as a percentage. Omit to place images side by side.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+        overlay: Option<u8>,
+    },
+    /// Run approved build and capture presets and request Gemini review on the original task.
+    VisualCheck {
+        task_id: String,
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        #[arg(long)]
+        allowlist: PathBuf,
+        /// Ordered allowlist preset names for build, launch and capture.
+        #[arg(long, required = true)]
+        preset: Vec<String>,
+        #[arg(long)]
+        reference: PathBuf,
+        #[arg(long)]
+        actual: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        /// Prepare native attachments without appending a request to the original task.
+        #[arg(long)]
+        native_only: bool,
     },
     /// Cancel an active task.
     Cancel {
@@ -442,6 +568,86 @@ pub(super) enum TaskAction {
         /// Show counts by status without prompts or individual task reports.
         #[arg(long)]
         summary: bool,
+    },
+    /// Submit a batch manifest to the persistent local gateway queue.
+    BatchSubmit {
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        #[arg(long, default_value_t = 9222)]
+        cdp_port: u16,
+        #[arg(long)]
+        batch_file: PathBuf,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
+        priority: i32,
+    },
+    /// Pause queued work after the batch’s current tasks finish.
+    BatchPause {
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        batch_id: String,
+    },
+    /// Put a manually paused batch back in the queue.
+    BatchResume {
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        batch_id: String,
+    },
+    /// Set the priority of a waiting batch. Higher values run earlier.
+    BatchPriority {
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        batch_id: String,
+        #[arg(long, allow_hyphen_values = true)]
+        priority: i32,
+    },
+    /// Apply an explicitly authorized decision to one waiting Gemini card.
+    Approval {
+        task_id: String,
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        #[arg(
+            long,
+            conflicts_with = "deny",
+            required_unless_present = "deny",
+            value_name = "CARD_ID"
+        )]
+        allow_once: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "allow_once",
+            required_unless_present = "allow_once",
+            value_name = "CARD_ID"
+        )]
+        deny: Option<String>,
+    },
+    /// Run or retrieve the first acceptance attempt on an idle recovered task.
+    ResumeAcceptance {
+        task_id: String,
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        /// Completion evidence from the original conversation.
+        #[arg(long)]
+        summary: String,
+    },
+    /// Locate the original Gemini message and confirm its receipt by task ID.
+    RecoverReceipt {
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        #[arg(long, default_value_t = 9222)]
+        cdp_port: u16,
+        #[arg(long)]
+        ego_space: Option<String>,
+        #[arg(long)]
+        selectors: Option<PathBuf>,
+        task_id: String,
+    },
+    /// Stream task activity as newline-delimited JSON until completion.
+    Watch {
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        task_id: String,
     },
     /// Cancel active tasks belonging to a batch and mark its checkpoint cancelled.
     BatchCancel {

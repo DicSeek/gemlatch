@@ -139,13 +139,25 @@ pub async fn run_delegate_worker(id: &str) -> i32 {
     if prepared.submitted.task_id != id || prepared.opts.managed.is_none() {
         return EXIT_LOCAL_ERROR;
     }
+    let (port, cdp_port) = (prepared.opts.port, prepared.opts.cdp_port);
     match Box::pin(finish(prepared)).await {
-        Ok(report) => report.exit_code,
-        Err(error) => error.kind.exit_code(),
+        Ok(report) => {
+            crate::ego_release::maybe_schedule_after_delegate(
+                port,
+                cdp_port,
+                report.report_path.as_deref(),
+            )
+            .await;
+            report.exit_code
+        }
+        Err(error) => {
+            crate::ego_release::maybe_schedule_after_delegate(port, cdp_port, None).await;
+            error.kind.exit_code()
+        }
     }
 }
 
-fn transient(error: &LocalHttpError) -> bool {
+pub(super) fn transient(error: &LocalHttpError) -> bool {
     matches!(
         error,
         LocalHttpError::Io(_)
@@ -210,10 +222,17 @@ async fn finish(prepared: PreparedDelegate) -> Result<DelegateReport, DelegateEr
         Ok(report) => report,
         Err(error) => failure_report(&id, &error),
     };
+    if report.exit_reason == "recovery_pending" {
+        return Ok(report);
+    }
     report.report_copy_pending_since = override_path
         .as_ref()
         .map(|_| crate::runtime_state::unix_now());
+    let ego_cleanup = report.ego_cleanup.take();
     let mut report = Box::pin(finish_remote(port, &report)).await?;
+    if report.exit_reason == "recovery_pending" {
+        return Ok(report);
+    }
     if let (Some(target), Some(source)) = (override_path, report.report_path.as_deref()) {
         let error = super::save_report_copy_result(std::path::Path::new(source), &target, None)
             .err()
@@ -234,6 +253,8 @@ async fn finish(prepared: PreparedDelegate) -> Result<DelegateReport, DelegateEr
             }
         }
     }
+    report.ego_cleanup = ego_cleanup;
+    super::watchdog::cleanup_finished_ego_page(port, &mut report).await;
     Ok(report)
 }
 
@@ -362,7 +383,7 @@ pub(super) async fn filter_models(
     }
     let cooldowns = get_json::<BTreeMap<String, u64>>(
         opts.port,
-        "/local/models/cooldowns",
+        &crate::runtime_state::quota_cooldowns_path(),
         Duration::from_secs(4),
     )
     .await
@@ -405,8 +426,12 @@ pub(super) async fn ensure_observed_model_ready(
     port: u16,
     model: &str,
 ) -> Result<(), DelegateError> {
-    match get_json::<BTreeMap<String, u64>>(port, "/local/models/cooldowns", Duration::from_secs(4))
-        .await
+    match get_json::<BTreeMap<String, u64>>(
+        port,
+        &crate::runtime_state::quota_cooldowns_path(),
+        Duration::from_secs(4),
+    )
+    .await
     {
         Ok(cooldowns) => {
             model_retry(&cooldowns, model).map_or(Ok(()), |retry| Err(rate_limit_error(retry)))

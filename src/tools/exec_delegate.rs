@@ -102,6 +102,11 @@ impl AgentTools {
             "base_head": task.base_head,
             "protocol_reminder": protocol_parts.join("\n")
         });
+        if !task.instructions.is_empty() {
+            payload["appended_instructions"] = serde_json::json!(task.instructions.iter().map(|instruction| {
+                serde_json::json!({"index": instruction.index, "text": self.redactor().redact(TextKind::Source, &instruction.text)})
+            }).collect::<Vec<_>>());
+        }
         if let Some(nonce) = &task.nonce {
             payload["nonce"] = serde_json::Value::String(nonce.clone());
         }
@@ -428,6 +433,20 @@ impl AgentTools {
             .as_ref()
             .ok_or_else(|| problem("delegate task bus is not enabled"))?;
         let task = bus.get_task(&args.task_id)?.task;
+        if args.status == ReportStatus::Completed
+            && !task.status.is_terminal()
+            && task
+                .instructions
+                .iter()
+                .any(|instruction| instruction.delivered_at.is_none())
+        {
+            return Ok(serde_json::json!({
+                "recorded": false,
+                "task_id": task.task_id,
+                "reason": "appended_instructions_pending",
+                "next_action": "Call get_pending_task with the same task_id, implement its appended instructions, then report completion again."
+            }).to_string());
+        }
         let mut redacted = 0;
         let mut sanitized = serde_json::json!({
             "summary": args.summary,
@@ -768,7 +787,7 @@ impl AgentTools {
     }
 
     pub async fn scoped_exec(&self, args: ScopedExecArgs, cancel: CancellationToken) -> String {
-        self.bounded_mutation_text(self.scoped_exec_inner(args, cancel, false).await)
+        self.bounded_mutation_text(self.scoped_exec_inner(args, cancel, false, None).await)
             .text
     }
 
@@ -777,9 +796,10 @@ impl AgentTools {
         args: ScopedExecArgs,
         cancel: CancellationToken,
         lead_main_repo: bool,
+        task_id: Option<&str>,
     ) -> ToolResult<ToolText> {
         let _operation = self.mutation.lock().await;
-        self.check_mutation_with_lead(lead_main_repo)?;
+        self.check_mutation_with_lead(lead_main_repo, task_id)?;
         // Validation failures are rejected calls, not a failed cargo check.
         self.executor
             .validate(&args.preset, args.args.as_deref().unwrap_or(&[]))?;
@@ -811,7 +831,7 @@ impl AgentTools {
     }
 
     pub async fn shell_exec(&self, args: ShellExecArgs, cancel: CancellationToken) -> String {
-        self.shell_exec_with_lead(args, cancel, false).await
+        self.shell_exec_with_lead(args, cancel, false, None).await
     }
 
     pub(super) async fn shell_exec_with_lead(
@@ -819,12 +839,14 @@ impl AgentTools {
         args: ShellExecArgs,
         cancel: CancellationToken,
         lead_main_repo: bool,
+        task_id: Option<&str>,
     ) -> String {
         if !self.allow_shell_exec {
             return "[ERROR] shell_exec is disabled in safe mode; restart with --enable-shell-exec or set allow_shell_exec = true".to_owned();
         }
         self.json_response(
-            self.shell_exec_inner(args, cancel, lead_main_repo).await,
+            self.shell_exec_inner(args, cancel, lead_main_repo, task_id)
+                .await,
             None,
         )
     }
@@ -834,12 +856,13 @@ impl AgentTools {
         args: ShellExecArgs,
         cancel: CancellationToken,
         lead_main_repo: bool,
+        task_id: Option<&str>,
     ) -> ToolResult<String> {
         let _operation = tokio::select! {
             _ = cancel.cancelled() => return Err(problem("execution was cancelled before starting")),
             operation = self.mutation.lock() => operation,
         };
-        self.check_mutation_with_lead(lead_main_repo)?;
+        self.check_mutation_with_lead(lead_main_repo, task_id)?;
         if self.confine_writes_to_root {
             let cwd =
                 crate::shell::resolve_cwd_with_sandbox(&self.sandbox, args.subpath.as_deref())?;

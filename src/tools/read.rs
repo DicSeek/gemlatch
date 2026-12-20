@@ -253,7 +253,7 @@ impl AgentTools {
             ))
         })?;
         let metadata = format!(
-            "path: {}\nmime_type: {}\ndimensions: {}x{}\nbytes: {}",
+            "path: {}\nmime_type: {}\ndimensions: {}x{}\nbytes: {}\nThis text is metadata. Inspect the separate image content before making any visual judgment.",
             resolved.display_path,
             mime_type,
             width,

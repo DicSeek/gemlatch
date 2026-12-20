@@ -169,7 +169,7 @@ fn task_reasoning_selects_task_mode_models_and_conflicts_with_web_model() {
     assert_eq!(reasoning.web_model(), "Neon");
     assert_eq!(
         gemlatch::delegate::TaskReasoning::Everyday.web_model(),
-        "Hydrogen"
+        "Helium"
     );
 
     let conflict = Cli::try_parse_from([

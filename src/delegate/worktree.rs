@@ -209,7 +209,7 @@ fn windows_cache_root(base: PathBuf) -> io::Result<PathBuf> {
     Ok(physical.to_owned())
 }
 
-fn cache_dir() -> io::Result<PathBuf> {
+pub fn cache_dir() -> io::Result<PathBuf> {
     if let Some(path) = env::var_os("GEMLATCH_WORKTREE_CACHE") {
         let path = PathBuf::from(path);
         if path.is_absolute() {

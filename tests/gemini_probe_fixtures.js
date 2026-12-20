@@ -4,8 +4,9 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'gemini_probe.js'), 'utf8');
-const { hasVisibleApprovalCard, replyFingerprint } = vm.runInNewContext(
-    `${source}\n({ hasVisibleApprovalCard, replyFingerprint })`,
+const { hasVisibleApprovalCard, exactApprovalCard, replyFingerprint } = vm.runInNewContext(
+    `${source}\n({ hasVisibleApprovalCard, exactApprovalCard, replyFingerprint })`,
+    { crypto: require("node:crypto").webcrypto },
 );
 
 class Element {
@@ -123,6 +124,22 @@ for (const [name, expected, region] of fixtures) {
     assert.equal(hasVisibleApprovalCard(node('body', {}, '', region), selectors, visible), expected, name);
 }
 
+const prompt = node('remy-confirmation-card-v2', {}, 'Let Gemini use shell exec?\nFixture worktree',
+    button("Don't allow"), button('Allow once'), button('Always allow'));
+const approvalPage = node('body', {}, '', prompt);
+const pending = exactApprovalCard(approvalPage, visible);
+assert.equal(pending.details.tool, 'shell_exec');
+assert.equal(pending.details.visible_scope, 'Fixture worktree');
+assert.deepEqual(Array.from(pending.details.options), ['deny', 'allow_once', 'always_allow']);
+assert.equal(exactApprovalCard(approvalPage, visible).details.card_id, pending.details.card_id);
+prompt.innerText = 'Let Gemini use shell exec?\nDifferent worktree';
+assert.notEqual(exactApprovalCard(approvalPage, visible).details.card_id, pending.details.card_id);
+prompt.innerText = 'Let Gemini use shell exec?\nYou said Allow once';
+assert.equal(exactApprovalCard(approvalPage, visible), null);
+assert.equal(hasVisibleApprovalCard(approvalPage, selectors, visible), false);
+prompt.innerText = "Let Gemini use shell exec?\nYou said Don't allow";
+assert.equal(hasVisibleApprovalCard(approvalPage, selectors, visible), false);
+
 const tail = 'x'.repeat(240);
 const before = `earlier text 1${tail}`;
 const after = `earlier text 2${tail}`;
@@ -146,3 +163,26 @@ assert.equal(replyNodes.length, 2);
 assert.equal(replyHelpers.readReplyText(replyNodes.at(-1)), complete);
 assert.equal(replyHelpers.collectReplyNodes({ querySelectorAll: () => [true, null, 'not a node'] }, ['message-content']).length, 0);
 console.log(`${fixtures.length} approval-card fixtures and full-reply fingerprint passed`);
+
+const generationSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'gemini_generation.js'), 'utf8');
+const hasResponseStopControl = vm.runInNewContext(generationSource + '\nhasResponseStopControl');
+const stopSelectors = [
+    'button[aria-label*="Stop"]',
+    'button[aria-label*="停止"]',
+    'button[data-test-id="stop-button"]',
+    'button.stop-button',
+];
+const generationFixtures = [
+    [true, node('button', { 'aria-label': 'Stop response' })],
+    [true, node('button', { 'aria-label': 'Stop response', disabled: '' })],
+    [true, node('button', { 'aria-label': '停止生成', 'aria-disabled': 'true' })],
+    [true, node('button', { 'data-test-id': 'stop-button' })],
+    [false, node('button', { 'aria-label': 'Stop response', class: 'invisible' })],
+    [false, node('div', { hidden: '' }, '', node('button', { 'aria-label': 'Stop response' }))],
+    [false, node('nav', {}, '', node('button', { 'aria-label': 'Stop notifications' }))],
+    [false, node('user-query', {}, '', node('button', { 'aria-label': 'Stop audio', disabled: '' }))],
+];
+for (const [expected, control] of generationFixtures) {
+    assert.equal(hasResponseStopControl(wrap(control), stopSelectors, visible), expected);
+}
+console.log(`${generationFixtures.length} response-generation fixtures passed`);

@@ -31,7 +31,7 @@ pub struct WorkspaceInfoResponse {
 }
 
 impl WorkspaceInfoResponse {
-    pub(super) fn redactor(&self) -> Result<crate::redact::Redactor, DelegateError> {
+    pub(crate) fn redactor(&self) -> Result<crate::redact::Redactor, DelegateError> {
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
         let load = || -> Result<_, Box<dyn std::error::Error>> {

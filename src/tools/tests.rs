@@ -1438,6 +1438,101 @@ mod mcp_tests {
         (directory, mcp, bus)
     }
 
+    #[tokio::test]
+    async fn late_worker_mutations_cannot_fall_back_after_gateway_restart() {
+        use crate::local_request::RequestRole;
+        use crate::task_bus::{FinalizeTaskRequest, TaskStatus};
+
+        let (directory, old_server, old_bus) = delegate_server();
+        let root = directory.path().join("root");
+        let file = root.join("main.txt");
+        fs::write(&file, "original\n").unwrap();
+        let submit = |bus: &TaskBus| {
+            bus.submit_task(
+                serde_json::from_value(serde_json::json!({"prompt":"edit main.txt"})).unwrap(),
+            )
+            .unwrap()
+        };
+        let old = submit(&old_bus);
+        old_bus.claim_pending_task(Some(&old.task_id)).unwrap();
+        old_bus
+            .finalize_task(
+                &old.task_id,
+                serde_json::from_value::<FinalizeTaskRequest>(serde_json::json!({
+                    "status":"timed_out", "abort_inflight":true
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        drop(old_server);
+        drop(old_bus);
+
+        let bus = std::sync::Arc::new(TaskBus::load(&root).unwrap());
+        let core = AgentTools::new(&root, directory.path().join("allowlist.toml"))
+            .unwrap()
+            .with_task_bus(bus.clone());
+        let server = McpServer::new(core, ExecutionGuard::new());
+        assert_eq!(
+            bus.get_task(&old.task_id).unwrap().task.status,
+            TaskStatus::TimedOut
+        );
+
+        let patch = |id: Option<&str>| {
+            let mut args = serde_json::json!({
+                "edits":[{"path":"main.txt","old_str":"original","new_str":"changed"}]
+            })
+            .as_object()
+            .unwrap()
+            .clone();
+            if let Some(id) = id {
+                args.insert("task_id".into(), serde_json::json!(id));
+            }
+            CallToolRequestParams::new("safe_patch").with_arguments(args)
+        };
+        async fn call(
+            server: &McpServer,
+            request: CallToolRequestParams,
+            role: RequestRole,
+        ) -> serde_json::Value {
+            let result = server
+                .guarded_call_as(request, CancellationToken::new(), role)
+                .await
+                .unwrap();
+            serde_json::to_value(ServerResult::from(result)).unwrap()
+        }
+        for id in [None, Some(old.task_id.as_str()), Some("t_unknown")] {
+            let result = call(&server, patch(id), RequestRole::Worker).await;
+            assert_eq!(result["isError"], true, "{result}");
+        }
+        let result = call(&server, patch(Some(&old.task_id)), RequestRole::LocalHost).await;
+        assert_eq!(result["isError"], true, "{result}");
+        for role in [RequestRole::Worker, RequestRole::LocalHost] {
+            let mut args = serde_json::Map::new();
+            args.insert("task_id".into(), serde_json::json!(old.task_id));
+            let request = CallToolRequestParams::new("workspace_snapshot").with_arguments(args);
+            let result = call(&server, request, role).await;
+            assert_eq!(result["isError"], true, "{result}");
+        }
+        let result = call(
+            &server,
+            CallToolRequestParams::new("workspace_snapshot"),
+            RequestRole::Worker,
+        )
+        .await;
+        assert_eq!(result["isError"], true, "{result}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "original\n");
+
+        let new = submit(&bus);
+        bus.claim_pending_task(Some(&new.task_id)).unwrap();
+        for id in [None, Some(old.task_id.as_str())] {
+            let result = call(&server, patch(id), RequestRole::Worker).await;
+            assert_eq!(result["isError"], true, "{result}");
+        }
+        let result = call(&server, patch(Some(&new.task_id)), RequestRole::Worker).await;
+        assert_ne!(result["isError"], true, "{result}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "changed\n");
+    }
+
     #[test]
     fn list_tools_and_get_info_respect_three_role_matrix() {
         use crate::local_request::RequestRole;

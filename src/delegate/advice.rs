@@ -407,7 +407,7 @@ fn model_tier(candidates: &[String], reasoning: Option<TaskReasoning>) -> ModelT
             .any(|needle| lower.contains(needle))
         {
             tier = ModelTier::Deep;
-        } else if ["hydrogen", "flash", "everyday"]
+        } else if ["helium", "hydrogen", "flash", "everyday"]
             .iter()
             .any(|needle| lower.contains(needle))
         {

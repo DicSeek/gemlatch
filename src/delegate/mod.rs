@@ -6,6 +6,8 @@ pub mod cdp_lease;
 mod doctor;
 pub mod merge;
 mod monitor;
+mod receipt;
+pub use receipt::{observe_interrupted_task, run_recover_receipt, verify_recovered_idle};
 mod report;
 mod review;
 mod session;
@@ -183,7 +185,7 @@ pub enum TaskReasoning {
 impl TaskReasoning {
     pub fn web_model(self) -> &'static str {
         match self {
-            Self::Auto | Self::Everyday => "Hydrogen",
+            Self::Auto | Self::Everyday => "Helium",
             Self::Deep => "Neon",
         }
     }
@@ -310,6 +312,8 @@ pub struct DelegateOptions {
     pub review_timeout_sec: u64,
     pub fail_on_review_blocker: bool,
     pub persist_session: bool,
+    #[serde(default)]
+    pub cleanup_after_sec: u64,
     pub batch_id: Option<String>,
     pub batch_index: Option<usize>,
     pub allowed_write_globs: Vec<String>,
@@ -454,6 +458,30 @@ pub async fn run_probe_cdp(cdp_port: u16, selectors_path: Option<&Path>) -> i32 
     }
 }
 
+pub async fn run_task_quota(port: u16, page: Option<(&str, &str)>) -> i32 {
+    if let Some((space, target)) = page {
+        return quota::read_visible_panel(space, target).await;
+    }
+    match get_json::<Value>(
+        port,
+        &crate::runtime_state::quota_path("quota"),
+        Duration::from_secs(4),
+    )
+    .await
+    {
+        Ok(status) => {
+            println!("{status}");
+            0
+        }
+        Err(error) => {
+            eprintln!("gemlatch task quota: {error}");
+            1
+        }
+    }
+}
+
+mod quota;
+
 pub async fn run_task_status(port: u16, task_id: Option<&str>) -> i32 {
     let path = match task_id {
         Some(id) => format!("/local/tasks/{id}"),
@@ -466,6 +494,31 @@ pub async fn run_task_status(port: u16, task_id: Option<&str>) -> i32 {
         }
         Err(err) => {
             eprintln!("gemlatch task status: {err}");
+            1
+        }
+    }
+}
+
+pub async fn run_task_append(port: u16, task_id: &str, instruction: &str) -> i32 {
+    if let Err(error) = crate::runtime_state::validate_task_id(task_id) {
+        eprintln!("gemlatch task append: {error}");
+        return 1;
+    }
+    let path = format!("/local/tasks/{task_id}/instructions");
+    match post_json::<Value>(
+        port,
+        &path,
+        &serde_json::json!(instruction),
+        Duration::from_secs(5),
+    )
+    .await
+    {
+        Ok(receipt) => {
+            println!("{receipt}");
+            0
+        }
+        Err(error) => {
+            eprintln!("gemlatch task append: {error}");
             1
         }
     }
@@ -539,6 +592,140 @@ pub async fn run_batch_status(port: u16, batch_id: Option<&str>, summary: bool) 
         Err(err) => {
             eprintln!("gemlatch task batch-status: {err}");
             1
+        }
+    }
+}
+
+pub async fn run_batch_submit(
+    port: u16,
+    cdp_port: u16,
+    batch_file: &std::path::Path,
+    idempotency_key: Option<&str>,
+    priority: i32,
+) -> i32 {
+    let manifest = match crate::budgets::read_file(batch_file, crate::budgets::TASK_INPUT_BYTES)
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).map_err(std::io::Error::from))
+    {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            eprintln!("gemlatch task batch-submit: {error}");
+            return 1;
+        }
+    };
+    let body = json!({
+        "manifest": manifest,
+        "idempotency_key": idempotency_key,
+        "quota_account": crate::runtime_state::quota_scope(),
+        "priority": priority,
+        "cdp_port": cdp_port,
+    });
+    match post_json::<Value>(
+        port,
+        "/local/batches:submit",
+        &body,
+        Duration::from_secs(30),
+    )
+    .await
+    {
+        Ok(receipt) => {
+            println!("{receipt}");
+            0
+        }
+        Err(error) => {
+            eprintln!("gemlatch task batch-submit: {error}");
+            1
+        }
+    }
+}
+
+pub async fn run_batch_control(
+    port: u16,
+    batch_id: &str,
+    action: &str,
+    priority: Option<i32>,
+) -> i32 {
+    if let Err(error) = crate::runtime_state::validate_batch_id(batch_id) {
+        eprintln!("gemlatch task batch-{action}: {error}");
+        return 1;
+    }
+    let mut body = json!({"action": action});
+    if let Some(priority) = priority {
+        body["priority"] = json!(priority);
+    }
+    let path = format!("/local/batches/{batch_id}/control");
+    match post_json::<Value>(port, &path, &body, Duration::from_secs(5)).await {
+        Ok(receipt) => {
+            println!("{receipt}");
+            0
+        }
+        Err(error) => {
+            eprintln!("gemlatch task batch-{action}: {error}");
+            1
+        }
+    }
+}
+
+pub async fn run_resume_acceptance(port: u16, task_id: &str, summary: &str) -> i32 {
+    if let Err(error) = crate::runtime_state::validate_task_id(task_id) {
+        eprintln!("gemlatch task resume-acceptance: {error}");
+        return 1;
+    }
+    let path = format!("/local/tasks/{task_id}/resume-acceptance");
+    match post_json::<Value>(port, &path, &json!(summary), Duration::from_secs(3600)).await {
+        Ok(receipt) => {
+            println!("{receipt}");
+            if receipt["acceptance"]["passed"] == true {
+                0
+            } else {
+                1
+            }
+        }
+        Err(error) => {
+            eprintln!("gemlatch task resume-acceptance: {error}");
+            1
+        }
+    }
+}
+
+pub async fn run_task_watch(port: u16, task_id: &str) -> i32 {
+    use std::io::Write;
+    if let Err(error) = crate::runtime_state::validate_task_id(task_id) {
+        eprintln!("gemlatch task watch: {error}");
+        return 1;
+    }
+    let mut after_seq = 0;
+    let mut previous = Value::Null;
+    loop {
+        let path = format!("/local/tasks/{task_id}/wait?after_seq={after_seq}&timeout_ms=2000");
+        let snapshot = match get_json::<Value>(port, &path, Duration::from_secs(5)).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                eprintln!("gemlatch task watch: {error}");
+                return 1;
+            }
+        };
+        let task = &snapshot["task"];
+        after_seq = snapshot["seq"].as_u64().unwrap_or(after_seq);
+        let event = json!({
+            "task_id": task_id,
+            "seq": after_seq,
+            "status": task["status"],
+            "activity": snapshot["activity"],
+            "dispatch_phase": task["dispatch_phase"],
+            "browser": task["browser_observation"],
+            "worker_claimed": snapshot["worker_claimed"],
+            "acceptance_passed": snapshot["acceptance_passed"],
+            "progress": snapshot["progress"],
+            "delegate_report": snapshot["delegate_report"],
+        });
+        if event != previous {
+            if writeln!(std::io::stdout().lock(), "{event}").is_err() {
+                return 1;
+            }
+            previous = event;
+        }
+        if snapshot["activity"] == "terminal" {
+            return 0;
         }
     }
 }
@@ -673,6 +860,9 @@ pub fn emit_error_json(err: &DelegateError) -> String {
 
 pub async fn run_delegate(opts: DelegateOptions) -> i32 {
     let format = opts.format;
+    let cleanup_after_sec = opts.cleanup_after_sec;
+    let cleanup_port = opts.port;
+    let cleanup_cdp_port = opts.cdp_port;
     let minimum = if opts.detach { 112 } else { 40 };
     if opts.max_stdout_bytes < minimum {
         eprintln!("--max-stdout-bytes must be at least {minimum} including the newline");
@@ -684,13 +874,47 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
     } else {
         Box::pin(execute_delegate_internal(opts)).await.map(Some)
     };
+    // Hand the ego task space back to the user once this delegate's terminal
+    // state is known (detached dispatchers return Ok(None); their worker
+    // schedules the release instead). No-op unless the driver is ego.
     match result {
-        Ok(Some(report)) => {
+        Ok(Some(mut report)) => {
+            watchdog::cleanup_finished_ego_page(cleanup_port, &mut report).await;
+            if cleanup_after_sec > 0
+                && report.status == crate::task_bus::TaskStatus::Completed
+                && let Some(chat_url) = report.chat_url.as_deref()
+                && let Some(chat_id) = crate::chat_cleanup::parse_chat_id_from_url(chat_url)
+            {
+                let (session_file, log_file) =
+                    crate::chat_cleanup::workspace_cleanup_paths(report.report_path.as_deref());
+                let session_mtime_secs = session_file
+                    .as_deref()
+                    .and_then(crate::chat_cleanup::file_mtime_secs);
+                let schedule = crate::chat_cleanup::CleanupSchedule {
+                    chat_id: &chat_id,
+                    target_id: report.target_id.as_deref(),
+                    delay_sec: cleanup_after_sec,
+                    cdp_port: cleanup_cdp_port,
+                    port: cleanup_port,
+                    session_file: session_file.as_deref(),
+                    session_mtime_secs,
+                    log_file: log_file.as_deref(),
+                };
+                let _ = crate::chat_cleanup::schedule_cleanup(&schedule);
+            }
+            crate::ego_release::maybe_schedule_after_delegate(
+                cleanup_port,
+                cleanup_cdp_port,
+                report.report_path.as_deref(),
+            )
+            .await;
             emit_report(&report, format, max_stdout_bytes);
             report.exit_code
         }
         Ok(None) => EXIT_COMPLETED,
         Err(err) => {
+            crate::ego_release::maybe_schedule_after_delegate(cleanup_port, cleanup_cdp_port, None)
+                .await;
             eprintln!("gemlatch delegate: {}", err.message);
             if format == OutputFormat::Json {
                 let detail = emit_error_json(&err);

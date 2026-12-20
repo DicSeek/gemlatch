@@ -1,0 +1,193 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+const runner = new URL("../src/ego_runner.js", import.meta.url).href;
+
+const chat = "https://gemini.google.com/app/test";
+const finished = { url: chat, last_user_task_id: "t_abcd", input_ready: true, input_empty: true, reply_count: 1 };
+
+function run({ state = "finish", labels = ["p1"], ownership = "agent", failure = null,
+  tabs = labels.map(label => ({ label, targetId: label, openedBy: "agent", url: chat })),
+  probe = finished, refreshedProbe = probe, extraArgs = {}, absent = false, navigationFailure = false } = {}) {
+  const directory = mkdtempSync(join(tmpdir(), "gemlatch-ego-release-"));
+  try {
+    const config = join(directory, "config.json");
+    const out = join(directory, "output.json");
+    const calls = join(directory, "calls.json");
+    writeFileSync(config, JSON.stringify({ state, out, args: { targetId: "p1", taskId: "t_abcd", url: chat, probe: "mock", ...extraArgs } }));
+    const script = `
+      import { appendFileSync } from "node:fs";
+      globalThis.GEMLATCH_STATE = ${JSON.stringify(config)};
+      let absent = ${absent};
+      let reloaded = false;
+      const tabs = ${JSON.stringify(tabs)};
+      globalThis.listTaskSpaces = async () => absent ? [] : [
+        { name: "GemLatch", ownership: ${JSON.stringify(ownership)} },
+      ];
+      const record = (value) => appendFileSync(${JSON.stringify(calls)}, JSON.stringify(value) + "\\n");
+      globalThis.useTaskSpace = async () => ({
+        tabs: async () => tabs,
+        page: (label) => {
+          record({ page: label });
+          return {
+            evaluate: async () => reloaded ? (${JSON.stringify(refreshedProbe)}) : (${JSON.stringify(probe)}),
+            reload: async () => { reloaded = true; record({ reload: label }); },
+            goto: async (url) => {
+              record({ goto: label });
+              if (${navigationFailure}) throw new Error("navigation failed");
+              tabs.find(tab => tab.label === label).url = url;
+            },
+            close: async () => {
+              record({ close: label });
+              const index = tabs.findIndex(tab => tab.label === label);
+              if (index >= 0) tabs.splice(index, 1);
+            },
+          };
+        },
+        newPage: async () => {
+          record({ page: "new" });
+          return {};
+        },
+        finish: async ({ keep }) => {
+          record(keep);
+          const failure = ${JSON.stringify(failure)};
+          if (failure && keep.length > 0) throw new Error(failure);
+        },
+      });
+      globalThis.createTaskSpace = async () => {
+        absent = false;
+        return useTaskSpace();
+      };
+      await import(${JSON.stringify(runner)});
+    `;
+    writeFileSync(calls, "");
+    const result = spawnSync(process.execPath, ["--input-type=module", "--eval", script], {
+      encoding: "utf8",
+      timeout: 5_000,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.stderr, "");
+    return {
+      status: result.status,
+      response: JSON.parse(readFileSync(out, "utf8")),
+      calls: readFileSync(calls, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse),
+    };
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+test("hands back the working page", () => {
+  assert.deepEqual(run(), {
+    status: 0,
+    response: { ok: true, value: { released: true, keep: ["p1"] } },
+    calls: [["p1"]],
+  });
+});
+
+test("reports a failed keep without issuing a destructive finish", () => {
+  assert.deepEqual(run({ failure: "page label unavailable" }), {
+    status: 2,
+    response: { ok: false, error: "page label unavailable" },
+    calls: [["p1"]],
+  });
+});
+
+test("reports takeover during handback without issuing another finish", () => {
+  assert.deepEqual(run({ failure: "USER_IN_CONTROL" }), {
+    status: 0,
+    response: { ok: true, value: { released: false, reason: "user_in_control" } },
+    calls: [["p1"]],
+  });
+});
+
+test("leaves a user-controlled space untouched", () => {
+  assert.deepEqual(run({ ownership: "agentDelegatedToUser" }), {
+    status: 0,
+    response: { ok: true, value: { released: false, reason: "user_in_control" } },
+    calls: [],
+  });
+});
+
+test("ping observes without making a page and finish keeps relabeled tabs", () => {
+  const labels = ["p2"];
+  assert.deepEqual(run({ state: "ping", labels }), {
+    status: 0,
+    response: { ok: true, value: "pong" },
+    calls: [],
+  });
+  assert.deepEqual(run({ labels }), {
+    status: 0,
+    response: { ok: true, value: { released: true, keep: ["p2"] } },
+    calls: [["p2"]],
+  });
+});
+
+test("closes only the completed task in a space with other task and user pages", () => {
+  const tabs = [
+    { label: "p4", targetId: "p1", openedBy: "agent", url: chat },
+    { label: "p2", targetId: "p2", openedBy: "agent", url: chat },
+    { label: "p3", targetId: "p3", openedBy: "unknown", url: chat },
+  ];
+  const result = run({ state: "closeFinished", tabs });
+  assert.deepEqual(result.calls, [{ page: "p4" }, { close: "p4" }]);
+  assert.equal(result.response.value.closed, true);
+  assert.equal(result.response.value.remainingTabs, 2);
+});
+
+test("manual close, takeover, reused conversation and generation preserve pages", () => {
+  for (const options of [
+    { labels: [] }, { ownership: "agentDelegatedToUser" },
+    { probe: { ...finished, last_user_task_id: "t_ffff" } },
+    { probe: { ...finished, generating: true } },
+    { probe: { ...finished, input_empty: false } },
+    { probe: { ...finished, captcha_required: true } },
+    { probe: { ...finished, approval_card_visible: true } },
+    { tabs: [{ label: "p1", targetId: "p1", url: chat, openedBy: "unknown" }] },
+  ]) {
+    const result = run({ state: "closeFinished", ...options });
+    assert.equal(result.response.value.closed, false);
+    assert.ok(result.calls.every(call => !call.close));
+  }
+});
+
+test("new space reuses its starter blank and cleans it if navigation fails", () => {
+  const tabs = [{ label: "p1", targetId: "p1", openedBy: "agent", url: "chrome://newtab/" }];
+  const result = run({ state: "open", tabs, absent: true });
+  assert.deepEqual(result.calls, [{ page: "p1" }, { goto: "p1" }]);
+  assert.equal(result.response.value.url, chat);
+  const failure = run({ state: "open", tabs, absent: true, navigationFailure: true });
+  assert.deepEqual(failure.calls, [{ page: "p1" }, { goto: "p1" }, { close: "p1" }]);
+  assert.match(failure.response.error, /navigation failed/);
+});
+
+test("quota returns the refreshed document and leaves a non-quota page unchanged", () => {
+  const result = run({
+    state: "readQuota",
+    probe: { timeOrigin: 100, lines: ["已使用 27%"] },
+    refreshedProbe: { timeOrigin: 200, lines: ["已使用 29%"] },
+  });
+  assert.deepEqual(result.calls, [{ page: "p1" }, { reload: "p1" }]);
+  assert.equal(result.response.value.refreshed, true);
+  assert.deepEqual(result.response.value.lines, ["已使用 29%"]);
+  const other = run({ state: "readQuota", probe: null });
+  assert.deepEqual(other.calls, [{ page: "p1" }]);
+  assert.equal(other.response.value, null);
+});
+
+
+test("late reply inspection never closes and changed reply is preserved", () => {
+  const probe = { ...finished, last_reply: "preserved" };
+  const inspect = run({ state: "closeFinished", probe, extraArgs: { inspectOnly: true } });
+  assert.deepEqual(inspect.response.value, { closed: false, reason: "reply_ready", reply: "preserved" });
+  assert.deepEqual(inspect.calls, [{ page: "p1" }]);
+  const changed = run({ state: "closeFinished", probe, extraArgs: { expectedReply: "older" } });
+  assert.equal(changed.response.value.reason, "reply_changed");
+  assert.deepEqual(changed.calls, [{ page: "p1" }]);
+  const matched = run({ state: "closeFinished", probe, extraArgs: { expectedReply: "preserved" } });
+  assert.equal(matched.response.value.closed, true);
+});
