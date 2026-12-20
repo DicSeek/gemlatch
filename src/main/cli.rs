@@ -372,7 +372,7 @@ pub(super) struct DelegateArgs {
     /// Required Gemini Web model name(s), comma-separated or repeatable (e.g. "Hydrogen,Pro"; or GEMLATCH_WEB_MODEL env). Fails closed if none match.
     #[arg(long = "web-model")]
     pub(super) web_models: Vec<String>,
-    /// Reasoning level for Gemini Web Task mode (auto, everyday=Hydrogen, deep=Neon).
+    /// Task reasoning preset (auto, everyday requests Hydrogen, deep requests Neon). For Helium, use --web-model Helium.
     #[arg(long = "task-reasoning", value_enum, conflicts_with = "web_models")]
     pub(super) task_reasoning: Option<TaskReasoning>,
     /// Start a fresh Gemini Web chat (default).
@@ -467,7 +467,7 @@ pub(super) struct DelegateBatchArgs {
     /// Default candidate Gemini Web model(s), comma-separated or repeatable (or GEMLATCH_WEB_MODEL env).
     #[arg(long = "web-model")]
     pub(super) web_models: Vec<String>,
-    /// Default reasoning level for Gemini Web Task mode (auto, everyday=Hydrogen, deep=Neon).
+    /// Default Task reasoning preset. For Helium, use --web-model Helium or a manifest web_model.
     #[arg(long = "task-reasoning", value_enum, conflicts_with = "web_models")]
     pub(super) task_reasoning: Option<TaskReasoning>,
     /// Stop queue on general task failure (blocking errors always abort).
@@ -489,6 +489,11 @@ pub(super) struct DelegateBatchArgs {
 
 #[derive(Subcommand)]
 pub(super) enum TaskAction {
+    /// Show last observed Gemini quota information without opening the browser.
+    Quota {
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+    },
     /// Probe Chrome CDP connection, Gemini tab, login status and DOM selectors.
     ProbeCdp {
         #[arg(long, default_value_t = 9222)]

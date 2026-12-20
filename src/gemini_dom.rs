@@ -1042,6 +1042,12 @@ pub fn ui_mode_matches(observed: Option<&str>, expected: &str) -> bool {
 
 fn canonical_model_name(text: &str) -> Option<&'static str> {
     let lower = text.to_lowercase();
+    if normalized_tokens(&lower)
+        .iter()
+        .any(|token| token == "helium")
+    {
+        return Some("Helium");
+    }
     if lower.contains("更深入的分析")
         || lower.contains("更深入分析")
         || lower.contains("深入分析")
@@ -1190,6 +1196,7 @@ async fn locate_model_option_point(
             if (!needles.length && !expectedCanon) return null;
             const canonicalModel = (text) => {{
                 const t = String(text || '').toLowerCase();
+                if (/(?:^|[^\p{{L}}\p{{N}}])helium(?:$|[^\p{{L}}\p{{N}}])/u.test(t)) return 'helium';
                 if (t.includes('更深入的分析') || t.includes('更深入分析') || t.includes('深入分析') || t.includes('deeper analysis') || t.includes('neon')) return 'neon';
                 if (t.includes('日常帮助') || t.includes('everyday help') || t.includes('hydrogen')) return 'hydrogen';
                 if (t.includes('代码和复杂工作') || t.includes('code & complex work') || t.includes('carbon')) return 'carbon';
@@ -1565,25 +1572,49 @@ pub(crate) fn model_limit_retry_after_sec(label: &str, now: &jiff::ZonedDateTime
         regex::Regex::new(r"(?i)\blimit resets\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(\d{1,2}),\s*(\d{1,2}):(\d{2})\s*(AM|PM)\b")
             .expect("fixed Gemini reset label pattern")
     });
-    let captures = RESET.captures(label)?;
-    let month = [
-        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
-    ]
-    .iter()
-    .position(|month| captures[1].eq_ignore_ascii_case(month))? as i8
-        + 1;
-    let day: i8 = captures[2].parse().ok()?;
-    let hour: i8 = captures[3].parse().ok()?;
-    let minute: i8 = captures[4].parse().ok()?;
-    if !(1..=12).contains(&hour) {
-        return None;
-    }
-    let hour = (hour % 12)
-        + if captures[5].eq_ignore_ascii_case("pm") {
-            12
-        } else {
-            0
+    static RESET_ZH: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?:重置时间|额度将于)[：:\s]*(\d{1,2})月\s*(\d{1,2})日\s*(上午|下午)?\s*(\d{1,2})[:：](\d{2})")
+            .expect("fixed localized Gemini reset label pattern")
+    });
+    let (month, day, hour, minute) = if let Some(captures) = RESET_ZH.captures(label) {
+        let meridiem = captures.get(3).map(|value| value.as_str());
+        let hour: i8 = captures[4].parse().ok()?;
+        if meridiem.is_some() && !(1..=12).contains(&hour) {
+            return None;
+        }
+        let hour = match meridiem {
+            Some("上午") => hour % 12,
+            Some("下午") => hour % 12 + 12,
+            _ => hour,
         };
+        (
+            captures[1].parse().ok()?,
+            captures[2].parse().ok()?,
+            hour,
+            captures[5].parse().ok()?,
+        )
+    } else {
+        let captures = RESET.captures(label)?;
+        let month = [
+            "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+        ]
+        .iter()
+        .position(|month| captures[1].eq_ignore_ascii_case(month))? as i8
+            + 1;
+        let day: i8 = captures[2].parse().ok()?;
+        let hour: i8 = captures[3].parse().ok()?;
+        let minute: i8 = captures[4].parse().ok()?;
+        if !(1..=12).contains(&hour) {
+            return None;
+        }
+        let hour = (hour % 12)
+            + if captures[5].eq_ignore_ascii_case("pm") {
+                12
+            } else {
+                0
+            };
+        (month, day, hour, minute)
+    };
     let year = if now.month() == 12 && month == 1 {
         now.year().checked_add(1)?
     } else {
@@ -1610,22 +1641,15 @@ fn exact_quota_reset_label_gives_local_cooldown() {
         None
     );
     assert_eq!(model_limit_retry_after_sec("Limit reached", &now), None);
+    let midnight = "2026-12-31T23:58:00+08:00[Asia/Singapore]".parse().unwrap();
+    assert_eq!(
+        model_limit_retry_after_sec("用量限额重置时间：1月1日 上午12:03", &midnight),
+        Some(300)
+    );
 }
 
 pub fn clean_limit_label(label: &str) -> String {
     label.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Open the Gemini model picker, read the visible option states, and close it again.
-pub async fn inspect_model_option_states(
-    cdp: &CdpClient,
-    selectors: &DomSelectors,
-) -> Result<Vec<ModelOptionState>, DomError> {
-    let _ = cdp.bring_to_front().await;
-    let states = open_model_picker_options(cdp, selectors).await?;
-    let _ = cdp.press_key("Escape", "Escape", 27).await;
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    Ok(states)
 }
 
 /// Read-only preflight: check existing Gemini app tabs for the requested model(s) being
@@ -1666,13 +1690,19 @@ pub async fn detect_preflight_model_limit(
         }
         let Ok(Ok(states)) = tokio::time::timeout(
             Duration::from_secs(8),
-            inspect_model_option_states(&cdp, selectors),
+            list_visible_model_option_states(&cdp, selectors),
         )
         .await
         else {
             continue;
         };
         if states.is_empty() {
+            if !candidates
+                .iter()
+                .all(|candidate| web_model_matches(probe.web_model.as_deref(), candidate))
+            {
+                continue;
+            }
             // Fallback when the model picker is not mounted (for example in Task mode):
             // inspect visible quota banners on this ready tab.
             if let Ok(val) = cdp
@@ -2186,6 +2216,16 @@ mod tests {
         assert!(!ui_mode_matches(None, "task"));
 
         assert!(web_model_matches(Some("Hydrogen"), "Hydrogen"));
+        assert!(web_model_matches(Some("Everyday help / Helium"), "Helium"));
+        assert!(!web_model_matches(
+            Some("Everyday help / Helium"),
+            "Hydrogen"
+        ));
+        assert!(!web_model_matches(
+            Some("Everyday help / Hydrogen"),
+            "Helium"
+        ));
+        assert!(!web_model_matches(Some("Everyday help"), "Helium"));
         assert!(web_model_matches(
             Some("Everyday help 4 Hydrogen"),
             "hydrogen"

@@ -221,7 +221,7 @@ impl WorkspaceManager {
         Err(error(
             StatusCode::FORBIDDEN,
             "workspace_root_forbidden",
-            "cross-workspace batch submission requires --unrestricted-fs or an allowed root",
+            "workspace is outside this gateway's permitted roots. Group write tasks by worktree and send each group to a gateway already attached to that root. A configured read root permits only read-only tasks.",
         ))
     }
 
@@ -1383,7 +1383,19 @@ struct CopyResult {
 #[derive(Deserialize)]
 struct CooldownRequest {
     model: String,
-    retry_after_sec: u64,
+    retry_after_sec: Option<u64>,
+    source: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct QuotaQuery {
+    account: Option<String>,
+}
+
+impl QuotaQuery {
+    fn account(&self) -> &str {
+        self.account.as_deref().unwrap_or("default")
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1426,6 +1438,7 @@ struct BatchQuery {
 #[derive(Deserialize)]
 struct BatchSubmitRequest {
     manifest: Value,
+    quota_account: Option<String>,
     #[serde(default)]
     priority: i32,
     #[serde(default)]
@@ -1525,11 +1538,15 @@ fn spawn_batch_scheduler(
     gateway_port: u16,
     cdp_port: u16,
     log_path: &std::path::Path,
+    quota_account: Option<&str>,
 ) -> std::io::Result<std::process::Child> {
     use std::process::{Command, Stdio};
 
     let log_file = std::fs::File::create(log_path)?;
     let mut command = Command::new(std::env::current_exe()?);
+    if let Some(account) = quota_account {
+        command.env("GEMLATCH_QUOTA_ACCOUNT", account);
+    }
     command
         .args([
             "delegate-batch",
@@ -1616,6 +1633,7 @@ async fn launch_batch_scheduler(
     runtime: Arc<RuntimeState>,
     batch_id: &str,
     cdp_port: u16,
+    quota_account: Option<&str>,
 ) -> HttpResult<()> {
     if !state
         .batch_scheduler_launches
@@ -1628,28 +1646,29 @@ async fn launch_batch_scheduler(
     let log_path = runtime
         .batch_scheduler_log_path(batch_id)
         .map_err(internal)?;
-    let child = match spawn_batch_scheduler(batch_id, state.port, cdp_port, &log_path) {
-        Ok(child) => child,
-        Err(spawn_error) => {
-            state
-                .batch_scheduler_launches
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(batch_id);
-            if let Ok(Some(mut failed)) = runtime.batch_progress(batch_id) {
-                failed.status = "failed".into();
-                failed.paused_reason = Some("scheduler_spawn_failed".into());
-                failed.updated_at = gemlatch::clock::Utc::now().to_rfc3339();
-                failed.revision = failed.revision.saturating_add(1);
-                let _ = runtime.set_batch_checkpoint(&failed);
+    let child =
+        match spawn_batch_scheduler(batch_id, state.port, cdp_port, &log_path, quota_account) {
+            Ok(child) => child,
+            Err(spawn_error) => {
+                state
+                    .batch_scheduler_launches
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(batch_id);
+                if let Ok(Some(mut failed)) = runtime.batch_progress(batch_id) {
+                    failed.status = "failed".into();
+                    failed.paused_reason = Some("scheduler_spawn_failed".into());
+                    failed.updated_at = gemlatch::clock::Utc::now().to_rfc3339();
+                    failed.revision = failed.revision.saturating_add(1);
+                    let _ = runtime.set_batch_checkpoint(&failed);
+                }
+                return Err(error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "batch_scheduler_spawn_failed",
+                    spawn_error,
+                ));
             }
-            return Err(error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "batch_scheduler_spawn_failed",
-                spawn_error,
-            ));
-        }
-    };
+        };
     let monitor_runtime = runtime.clone();
     let monitor_batch_id = batch_id.to_owned();
     let scheduler_launches = state.batch_scheduler_launches.clone();
@@ -1743,9 +1762,15 @@ pub(super) async fn run_managed_batch_queue(
                     continue;
                 }
             }
-            if launch_batch_scheduler(&state, runtime.clone(), &batch.batch_id, cdp_port)
-                .await
-                .is_ok()
+            if launch_batch_scheduler(
+                &state,
+                runtime.clone(),
+                &batch.batch_id,
+                cdp_port,
+                batch.quota_account.as_deref(),
+            )
+            .await
+            .is_ok()
             {
                 occupied.push(batch.workspace_root);
             }
@@ -1801,17 +1826,23 @@ fn valid_batch_token(token: &str) -> bool {
 pub(super) fn routes() -> Router<LocalAppState> {
     Router::new()
         .route(
+            "/local/models/quota",
+            get(|State(state): State<LocalAppState>, Query(query): Query<QuotaQuery>| async move {
+                state.manager.runtime()?.quota_status(query.account()).map(Json).map_err(internal)
+            }),
+        )
+        .route(
             "/local/models/cooldowns",
-            get(|State(state): State<LocalAppState>| async move {
+            get(|State(state): State<LocalAppState>, Query(query): Query<QuotaQuery>| async move {
                 state
                     .manager
                     .runtime()?
-                    .cooldowns()
+                    .account_cooldowns(query.account())
                     .map(Json)
                     .map_err(internal)
             })
             .post(
-                |State(state): State<LocalAppState>, Json(req): Json<CooldownRequest>| async move {
+                |State(state): State<LocalAppState>, Query(query): Query<QuotaQuery>, Json(req): Json<CooldownRequest>| async move {
                     let model = state
                         .manager
                         .current_tools()
@@ -1820,7 +1851,10 @@ pub(super) fn routes() -> Router<LocalAppState> {
                     state
                         .manager
                         .runtime()?
-                        .record_cooldown(&model, req.retry_after_sec)
+                        .record_cooldown(query.account(), &model, req.retry_after_sec, match req.source.as_deref() {
+                            Some(source @ ("page_reset_label" | "page_countdown" | "page_limit_notice")) => source,
+                            _ => "cooldown",
+                        })
                         .map_err(internal)?;
                     Ok::<_, HttpError>(Json(json!({"recorded": true})))
                 },
@@ -2361,6 +2395,10 @@ pub(super) fn routes() -> Router<LocalAppState> {
                     {
                         manifest.batch_id = Some(format!("batch_idem_{}", &key_hash[..24]));
                     }
+                    let quota_account = request.quota_account.as_deref().filter(|value| !value.eq_ignore_ascii_case("default"));
+                    if quota_account.is_some_and(|value| !gemlatch::runtime_state::valid_quota_account(value)) {
+                        return Err(error(StatusCode::BAD_REQUEST, "invalid_quota_account", "invalid quota account alias"));
+                    }
                     let idempotency = if let Some(key_hash) = idempotency_key_hash {
                             let mut fingerprint = json!({
                                 "manifest": &manifest,
@@ -2370,6 +2408,9 @@ pub(super) fn routes() -> Router<LocalAppState> {
                                 "cdp_port": request.cdp_port,
                                 "workspace_root": strip_verbatim_prefix(&top_level_root),
                             });
+                            if let Some(account) = quota_account {
+                                fingerprint["quota_account"] = json!(account);
+                            }
                             if request.priority != 0 {
                                 fingerprint["priority"] = json!(request.priority);
                             }
@@ -2450,6 +2491,7 @@ pub(super) fn routes() -> Router<LocalAppState> {
                     checkpoint.origin = request.origin;
                     checkpoint.queue_priority = request.priority;
                     checkpoint.managed_cdp_port = Some(request.cdp_port.unwrap_or(9222));
+                    checkpoint.quota_account = request.quota_account.map(|value| value.to_ascii_lowercase());
                     if let Some(manifest) = checkpoint.manifest_json.as_mut() {
                         state.manager.current_tools().redactor().redact_value(manifest);
                     }
@@ -2791,6 +2833,7 @@ pub(super) fn routes() -> Router<LocalAppState> {
                         }
                         checkpoint.origin = existing.origin;
                         checkpoint.managed_cdp_port = existing.managed_cdp_port;
+                        checkpoint.quota_account = existing.quota_account;
                         checkpoint.queue_priority = existing.queue_priority;
                         checkpoint.pause_requested = existing.pause_requested;
                         checkpoint.cooldown_resume_attempted_for = existing.cooldown_resume_attempted_for;

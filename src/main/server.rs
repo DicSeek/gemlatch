@@ -520,6 +520,13 @@ pub(super) fn app_with_max_mcp_body(
                     "fs_mode": fs_mode,
                     "unrestricted_fs": unrestricted_fs,
                     "read_roots": read_roots,
+                    "worktree_cache": match gemlatch::delegate::worktree::cache_dir() {
+                        Ok(path) => json!({
+                            "root": strip_verbatim_prefix(path),
+                            "source": if std::env::var_os("GEMLATCH_WORKTREE_CACHE").is_some() { "gateway_environment" } else { "platform_default" },
+                        }),
+                        Err(error) => json!({"error": error.to_string()}),
+                    },
                     "protected_paths": protected_paths,
                     "redaction": tools.redaction_config(),
                     "redaction_key_file": (!state.manager.redaction_keys.is_empty()).then_some(&state.manager.key_file_path),

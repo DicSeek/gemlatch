@@ -380,7 +380,7 @@ pub(super) async fn filter_models(
     }
     let cooldowns = get_json::<BTreeMap<String, u64>>(
         opts.port,
-        "/local/models/cooldowns",
+        &crate::runtime_state::quota_cooldowns_path(),
         Duration::from_secs(4),
     )
     .await
@@ -423,8 +423,12 @@ pub(super) async fn ensure_observed_model_ready(
     port: u16,
     model: &str,
 ) -> Result<(), DelegateError> {
-    match get_json::<BTreeMap<String, u64>>(port, "/local/models/cooldowns", Duration::from_secs(4))
-        .await
+    match get_json::<BTreeMap<String, u64>>(
+        port,
+        &crate::runtime_state::quota_cooldowns_path(),
+        Duration::from_secs(4),
+    )
+    .await
     {
         Ok(cooldowns) => {
             model_retry(&cooldowns, model).map_or(Ok(()), |retry| Err(rate_limit_error(retry)))

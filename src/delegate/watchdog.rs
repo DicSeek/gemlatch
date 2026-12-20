@@ -76,7 +76,7 @@ enum HumanBlock {
     ApprovalCard,
     Login,
     Captcha,
-    RateLimited(u64),
+    RateLimited(Option<u64>),
 }
 
 impl HumanBlock {
@@ -88,11 +88,7 @@ impl HumanBlock {
         } else if probe.captcha_required {
             Some(Self::Captcha)
         } else if probe.rate_limited {
-            Some(Self::RateLimited(
-                probe
-                    .retry_after_sec
-                    .unwrap_or(crate::runtime_state::DEFAULT_RETRY_AFTER_SEC),
-            ))
+            Some(Self::RateLimited(probe.retry_after_sec))
         } else {
             None
         }
@@ -203,8 +199,9 @@ impl DelegatePage<'_> {
                 .unwrap_or("*");
             let _ = post_json::<Value>(
                 self.opts.port,
-                "/local/models/cooldowns",
-                &json!({"model": model, "retry_after_sec": retry}),
+                &crate::runtime_state::quota_cooldowns_path(),
+                &json!({"model": model, "retry_after_sec": retry.unwrap_or(crate::runtime_state::DEFAULT_RETRY_AFTER_SEC),
+                    "source": if retry.is_some() { "page_countdown" } else { "page_limit_notice" }}),
                 Duration::from_secs(4),
             )
             .await;
@@ -222,7 +219,8 @@ impl DelegatePage<'_> {
                 Some(reason.into()),
             )
             .await;
-            report.retry_after_sec = Some(retry);
+            report.retry_after_sec =
+                Some(retry.unwrap_or(crate::runtime_state::DEFAULT_RETRY_AFTER_SEC));
             // A terminal rate limit records an event, not a retry or an actual wait.
             report.metrics.rate_limit_events = report.metrics.rate_limit_events.saturating_add(1);
             update_persisted_full_report(&mut report);
@@ -682,9 +680,16 @@ pub(super) async fn prepare_delegate(
     // Quota preflight: if the requested model is disabled with a quota-reset label on an
     // existing Gemini tab, stop before submitting a task, opening a tab, or creating a chat.
     // Fetch the targets here (the main target list is resolved only after task submission).
-    let preflight_targets = list_targets(opts.cdp_port, Duration::from_secs(3))
+    let mut preflight_targets = list_targets(opts.cdp_port, Duration::from_secs(3))
         .await
         .unwrap_or_default();
+    if let Some(url) = opts.tab_url.as_deref() {
+        preflight_targets.retain(|target| gemini_tab_urls_match(&target.url, url));
+    } else if opts.continue_chat || std::env::var_os("GEMLATCH_QUOTA_ACCOUNT").is_some() {
+        // Alias-to-account assignment is explicit. An arbitrary open tab is
+        // not evidence for the account used by this dispatch.
+        preflight_targets.clear();
+    }
     if let Some(limit_label) = crate::gemini_dom::detect_preflight_model_limit(
         &preflight_targets,
         &selectors,
@@ -705,13 +710,20 @@ pub(super) async fn prepare_delegate(
             &limit_label,
             &jiff::ZonedDateTime::now(),
         );
-        if let (Some(retry), [model]) =
-            (error.retry_after_sec, opts.web_model_candidates.as_slice())
-        {
+        if let [model] = opts.web_model_candidates.as_slice() {
+            let source = if error.retry_after_sec.is_some() {
+                "page_reset_label"
+            } else {
+                "page_limit_notice"
+            };
+            let retry = error
+                .retry_after_sec
+                .unwrap_or(crate::runtime_state::DEFAULT_RETRY_AFTER_SEC);
+            error.retry_after_sec = Some(retry);
             let _ = post_json::<Value>(
                 opts.port,
-                "/local/models/cooldowns",
-                &json!({"model": model, "retry_after_sec": retry}),
+                &crate::runtime_state::quota_cooldowns_path(),
+                &json!({"model": model, "retry_after_sec": retry, "source": source}),
                 Duration::from_secs(2),
             )
             .await;
@@ -1568,11 +1580,31 @@ impl DelegatePage<'_> {
         }
 
         if !opts.continue_chat && !opts.web_model_candidates.is_empty() {
-            web_meta.web_model = Some(
+            let mut selected =
                 ensure_web_model_candidates(cdp, selectors, &opts.web_model_candidates)
                     .await
-                    .map_err(StartError::from_dom)?,
-            );
+                    .map_err(StartError::from_dom);
+            if let (Err(StartError::Delegate(error)), [model]) =
+                (&mut selected, opts.web_model_candidates.as_slice())
+                && error.kind == DelegateErrorKind::RateLimited
+            {
+                let source = if error.retry_after_sec.is_some() {
+                    "page_reset_label"
+                } else {
+                    "page_limit_notice"
+                };
+                let retry = *error
+                    .retry_after_sec
+                    .get_or_insert(crate::runtime_state::DEFAULT_RETRY_AFTER_SEC);
+                let _ = post_json::<Value>(
+                    opts.port,
+                    &crate::runtime_state::quota_cooldowns_path(),
+                    &json!({"model": model, "retry_after_sec": retry, "source": source}),
+                    Duration::from_secs(2),
+                )
+                .await;
+            }
+            web_meta.web_model = Some(selected?);
         }
 
         if opts.ui_mode.is_some() || !opts.web_model_candidates.is_empty() {

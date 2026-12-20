@@ -2345,7 +2345,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
         if cp.paused_reason.as_deref() == Some("rate_limited")
             && let Ok(cooldowns) = get_json::<BTreeMap<String, u64>>(
                 cli.port,
-                "/local/models/cooldowns",
+                &crate::runtime_state::quota_cooldowns_path(),
                 Duration::from_secs(4),
             )
             .await
@@ -2526,7 +2526,13 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                 &cli,
                 DelegateError::new(
                     DelegateErrorKind::WorkspaceConflict,
-                    "gateway workspace differs from the batch workspace",
+                    format!(
+                        "gateway workspace differs from the batch workspace (requested: {}; gateway: {}). Group write tasks by canonical worktree, and use a gateway already attached to each group. For independent worktrees, use separate authorized concurrent isolated delegates.",
+                        original.display(),
+                        health_canonical
+                            .as_deref()
+                            .map_or_else(|| "unknown".into(), |path| path.display().to_string()),
+                    ),
                 ),
             );
         }
@@ -2561,7 +2567,15 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                     &cli,
                     DelegateError::new(
                         DelegateErrorKind::WorkspaceConflict,
-                        "gateway workspace differs from the batch workspace",
+                        format!(
+                            "gateway workspace differs from task '{}' workspace (requested: {}; gateway: {}). Group write tasks by canonical worktree, and use a gateway already attached to each group. For independent worktrees, use separate authorized concurrent isolated delegates.",
+                            task.id,
+                            resolved.display(),
+                            health_canonical.as_deref().map_or_else(
+                                || "unknown".into(),
+                                |path| path.display().to_string()
+                            ),
+                        ),
                     ),
                 );
             }

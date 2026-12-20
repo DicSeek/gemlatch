@@ -830,6 +830,105 @@ fn cli_json(output: &std::process::Output, code: i32) -> Value {
 }
 
 #[tokio::test]
+async fn sandbox_batch_rejects_foreign_write_root_before_creating_a_task() {
+    let gw = GatewayGuard::spawn(true).await;
+    let foreign = gw._dir.path().join("foreign-worktree");
+    fs::create_dir(&foreign).unwrap();
+    let manifest = gw._dir.path().join("foreign-batch.json");
+    fs::write(
+        &manifest,
+        json!({
+            "workspace_root": foreign,
+            "tasks": [
+                {"id": "foreign-a", "prompt": "Update source", "isolate": true},
+                {"id": "foreign-b", "prompt": "Update tests", "isolate": true}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let output = run_cli(vec![
+        "delegate-batch".into(),
+        "--batch-file".into(),
+        manifest.to_string_lossy().into_owned(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--max-parallel".into(),
+        "2".into(),
+    ])
+    .await;
+    let report = cli_json(&output, 11);
+    let details = format!("{report} {}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        details.contains("Group write tasks by canonical worktree"),
+        "{details}"
+    );
+    assert!(gw.active_task_id().await.is_none());
+    let workspace: Value = get_json(gw.port, "/local/workspace", Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert_eq!(workspace["worktree_cache"]["source"], "gateway_environment");
+    assert!(
+        workspace["worktree_cache"]["root"]
+            .as_str()
+            .unwrap()
+            .ends_with("worktree-cache")
+    );
+}
+
+#[tokio::test]
+async fn quota_observations_are_shared_only_within_the_selected_account() {
+    let gw = GatewayGuard::spawn(true).await;
+    let timeout = Duration::from_secs(3);
+    let status = |account| format!("/local/models/quota?account={account}");
+    let cooldowns = |account| format!("/local/models/cooldowns?account={account}");
+    let missing: Value = get_json(gw.port, &status("other"), timeout).await.unwrap();
+    assert_eq!(missing["status"], "unknown");
+    let _: Value = gemlatch::local_http::post_json(
+        gw.port,
+        &cooldowns("primary"),
+        &json!({"model":"Neon", "retry_after_sec": 120, "source":"page_reset_label"}),
+        timeout,
+    )
+    .await
+    .unwrap();
+    let primary_path = cooldowns("primary");
+    let other_path = cooldowns("other");
+    let (first, second, separate) = tokio::join!(
+        get_json::<Value>(gw.port, &primary_path, timeout),
+        get_json::<Value>(gw.port, &primary_path, timeout),
+        get_json::<Value>(gw.port, &other_path, timeout),
+    );
+    assert!(first.unwrap()["neon"].as_u64().is_some());
+    assert!(second.unwrap()["neon"].as_u64().is_some());
+    assert_eq!(separate.unwrap(), json!({}));
+    let observed: Value = get_json(gw.port, &status("primary"), timeout)
+        .await
+        .unwrap();
+    let neon = &observed["models"]["neon"];
+    assert_eq!(neon["confidence"], "page_reported");
+    assert_eq!(neon["reset_timezone"], "UTC");
+    assert!(neon["remaining_usage"].is_null());
+    assert!(neon["observed_at"].is_string());
+
+    let _: Value = gemlatch::local_http::post_json(
+        gw.port,
+        &cooldowns("primary"),
+        &json!({"model":"Hydrogen", "retry_after_sec": 1, "source":"page_countdown"}),
+        timeout,
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(1250)).await;
+    let observed: Value = get_json(gw.port, &status("primary"), timeout)
+        .await
+        .unwrap();
+    assert_eq!(observed["models"]["hydrogen"]["status"], "expired");
+    let active: Value = get_json(gw.port, &primary_path, timeout).await.unwrap();
+    assert!(active.get("hydrogen").is_none());
+}
+
+#[tokio::test]
 async fn model_cooldown_survives_workspace_switch_and_preserves_candidate_fallback() {
     let gateway = GatewayGuard::spawn(true).await;
     let port = gateway.port.to_string();

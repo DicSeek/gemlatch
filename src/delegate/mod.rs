@@ -458,6 +458,25 @@ pub async fn run_probe_cdp(cdp_port: u16, selectors_path: Option<&Path>) -> i32 
     }
 }
 
+pub async fn run_task_quota(port: u16) -> i32 {
+    match get_json::<Value>(
+        port,
+        &crate::runtime_state::quota_path("quota"),
+        Duration::from_secs(4),
+    )
+    .await
+    {
+        Ok(status) => {
+            println!("{status}");
+            0
+        }
+        Err(error) => {
+            eprintln!("gemlatch task quota: {error}");
+            1
+        }
+    }
+}
+
 pub async fn run_task_status(port: u16, task_id: Option<&str>) -> i32 {
     let path = match task_id {
         Some(id) => format!("/local/tasks/{id}"),
@@ -591,6 +610,7 @@ pub async fn run_batch_submit(
     let body = json!({
         "manifest": manifest,
         "idempotency_key": idempotency_key,
+        "quota_account": crate::runtime_state::quota_scope(),
         "priority": priority,
         "cdp_port": cdp_port,
     });
