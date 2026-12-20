@@ -384,7 +384,7 @@ async fn probe_page_inner(
             const modeControls = findModeControls(sel.mode_button, input);
             const activeMode = modeControls.find(control => control.active
                 && (control.sameInputRegion || control.sameMain || control.fallbackPair));
-            const uiMode = activeMode ? activeMode.mode : null;
+            const uiMode = activeMode ? activeMode.mode : explicitComposerMode(input);
             const webModel = currentWebModel(document, sel.model_picker, sel.model_option, isVis);
             return {{
                 url,
@@ -1727,6 +1727,8 @@ struct AttachmentStatus {
     #[serde(default)]
     images_ready: bool,
     #[serde(default)]
+    ready_image_previews: usize,
+    #[serde(default)]
     upload_error: String,
 }
 
@@ -1837,17 +1839,14 @@ async fn probe_attachment_status(
                     }}
                 }}
             }}
-            let images_ready = true;
+            const images = new Set();
             for (const node of matched) {{
-                for (const img of node.querySelectorAll('img')) {{
-                    if (!isVis(img)) continue;
-                    if (!img.complete || img.naturalWidth <= 0) {{
-                        images_ready = false;
-                        break;
-                    }}
-                }}
-                if (!images_ready) break;
+                if (node.matches('img')) images.add(node);
+                for (const img of node.querySelectorAll('img')) images.add(img);
             }}
+            const visibleImages = [...images].filter(isVis);
+            const ready_image_previews = visibleImages.filter(img => img.complete && img.naturalWidth > 0).length;
+            const images_ready = ready_image_previews === visibleImages.length;
             let upload_error = '';
             const quota = Array.from(document.querySelectorAll('freemium-file-upload-quota-exceeded-disclaimer')).find(isVis);
             if (quota) {{
@@ -1868,6 +1867,7 @@ async fn probe_attachment_status(
                 preview_count: matched.length,
                 loading,
                 images_ready,
+                ready_image_previews,
                 upload_error,
             }};
         }})()"#
@@ -1920,7 +1920,8 @@ pub(crate) async fn attach_files_bound(
 
     check_attachment_target(cdp, selectors, expected_url).await?;
     cdp.bring_to_front().await?;
-    let baseline_preview_count = probe_attachment_status(cdp, selectors).await?.preview_count;
+    let baseline = probe_attachment_status(cdp, selectors).await?;
+    let baseline_preview_count = baseline.preview_count;
 
     let _ = cdp
         .call("Page.enable", serde_json::json!({}), Duration::from_secs(3))
@@ -2037,6 +2038,20 @@ pub(crate) async fn attach_files_bound(
     let timeout_secs = resolve_attach_timeout_secs();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
     let expected_count = baseline_preview_count + files.len();
+    let expected_images = baseline.ready_image_previews
+        + files
+            .iter()
+            .filter(|path| {
+                path.extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| {
+                        matches!(
+                            extension.to_ascii_lowercase().as_str(),
+                            "png" | "jpg" | "jpeg" | "webp" | "gif"
+                        )
+                    })
+            })
+            .count();
 
     loop {
         let status = probe_attachment_status(cdp, selectors).await?;
@@ -2046,16 +2061,22 @@ pub(crate) async fn attach_files_bound(
                 status.upload_error
             )));
         }
-        if status.preview_count >= expected_count && !status.loading && status.images_ready {
+        if status.preview_count >= expected_count
+            && !status.loading
+            && status.images_ready
+            && status.ready_image_previews >= expected_images
+        {
             return Ok(());
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(DomError::AttachmentFailed(format!(
-                "timed out after {timeout_secs}s waiting for {} attachment preview(s) (baseline={baseline_preview_count}, observed_preview_count={}, loading={}, images_ready={})",
+                "timed out after {timeout_secs}s waiting for {} attachment preview(s) (baseline={baseline_preview_count}, observed_preview_count={}, loading={}, images_ready={}, decoded_images={}/{})",
                 files.len(),
                 status.preview_count,
                 status.loading,
-                status.images_ready
+                status.images_ready,
+                status.ready_image_previews,
+                expected_images,
             )));
         }
         tokio::time::sleep(Duration::from_millis(250)).await;

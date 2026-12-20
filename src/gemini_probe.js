@@ -188,6 +188,19 @@ function isModeControlActive(el) {
     return active(el) || active(el.parentElement) || active(el.closest?.('gem-segmented-button, mat-button-toggle'));
 }
 
+function explicitComposerMode(input) {
+    for (let node = input, depth = 0; node && depth < 10; node = node.parentElement, depth++) {
+        if (node.matches?.('main,[role="main"],body,html')) break;
+        const mode = normalizeModeToken(node.getAttribute?.('data-ui-mode'))
+            || normalizeModeToken(node.getAttribute?.('data-mode'));
+        if (mode) return mode;
+        const testId = node.getAttribute?.('data-test-id');
+        if (testId === 'task-composer' || testId === 'task-mode-composer') return 'task';
+        if (testId === 'chat-composer' || testId === 'chat-mode-composer') return 'chat';
+    }
+    return null;
+}
+
 function findModeControls(selectors, input) {
     const candidates = new Map();
     for (const selector of selectors || []) {

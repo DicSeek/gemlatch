@@ -125,6 +125,41 @@ async fn find_original_message(
     Ok((page, reply, unreadable_tabs))
 }
 
+pub async fn verify_recovered_idle(
+    task_id: &str,
+    binding: &BrowserRecovery,
+    chat_url: &str,
+) -> Result<(), String> {
+    crate::ego_bridge::TASK_EGO_SPACE
+        .scope(binding.ego_space.clone(), async {
+            let (page, _, _) = tokio::time::timeout(
+                Duration::from_secs(25),
+                find_original_message(
+                    binding.cdp_port,
+                    &binding.selectors,
+                    task_id,
+                    Some(binding.ego_space.is_some()),
+                ),
+            )
+            .await
+            .map_err(|_| "timed out checking the original Gemini page")??;
+            if !super::session::gemini_tab_urls_match(&page.url, chat_url)
+                || page.generating
+                || page.approval_card_visible
+                || page.rate_limited
+                || page.captcha_required
+                || page.login_redirect
+                || page.reply_count == 0
+            {
+                return Err(
+                    "the original Gemini page still needs to finish or requires attention".into(),
+                );
+            }
+            Ok(())
+        })
+        .await
+}
+
 pub async fn observe_interrupted_task(
     bus: std::sync::Arc<TaskBus>,
     task_id: String,

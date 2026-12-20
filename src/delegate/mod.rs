@@ -7,7 +7,7 @@ mod doctor;
 pub mod merge;
 mod monitor;
 mod receipt;
-pub use receipt::{observe_interrupted_task, run_recover_receipt};
+pub use receipt::{observe_interrupted_task, run_recover_receipt, verify_recovered_idle};
 mod report;
 mod review;
 mod session;
@@ -635,6 +635,28 @@ pub async fn run_batch_control(
         }
         Err(error) => {
             eprintln!("gemlatch task batch-{action}: {error}");
+            1
+        }
+    }
+}
+
+pub async fn run_resume_acceptance(port: u16, task_id: &str, summary: &str) -> i32 {
+    if let Err(error) = crate::runtime_state::validate_task_id(task_id) {
+        eprintln!("gemlatch task resume-acceptance: {error}");
+        return 1;
+    }
+    let path = format!("/local/tasks/{task_id}/resume-acceptance");
+    match post_json::<Value>(port, &path, &json!(summary), Duration::from_secs(3600)).await {
+        Ok(receipt) => {
+            println!("{receipt}");
+            if receipt["acceptance"]["passed"] == true {
+                0
+            } else {
+                1
+            }
+        }
+        Err(error) => {
+            eprintln!("gemlatch task resume-acceptance: {error}");
             1
         }
     }

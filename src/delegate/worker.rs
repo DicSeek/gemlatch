@@ -222,10 +222,16 @@ async fn finish(prepared: PreparedDelegate) -> Result<DelegateReport, DelegateEr
         Ok(report) => report,
         Err(error) => failure_report(&id, &error),
     };
+    if report.exit_reason == "recovery_pending" {
+        return Ok(report);
+    }
     report.report_copy_pending_since = override_path
         .as_ref()
         .map(|_| crate::runtime_state::unix_now());
     let mut report = Box::pin(finish_remote(port, &report)).await?;
+    if report.exit_reason == "recovery_pending" {
+        return Ok(report);
+    }
     if let (Some(target), Some(source)) = (override_path, report.report_path.as_deref()) {
         let error = super::save_report_copy_result(std::path::Path::new(source), &target, None)
             .err()

@@ -455,6 +455,7 @@ async fn spawn_mock_chrome(
                                         mode,
                                         MockMode::NormalMcp
                                             | MockMode::EditorHydrating
+                                            | MockMode::ContinueModeUnknown
                                             | MockMode::LostSendButClaimed
                                             | MockMode::NormalTaskHydrogen
                                             | MockMode::FallbackModelPro
@@ -657,7 +658,7 @@ async fn spawn_mock_chrome(
                                     "send_enabled": !matches!(mode, MockMode::PreviousGenerating),
                                     "generating": matches!(mode, MockMode::PreviousGenerating) || (send_clicked && matches!(mode, MockMode::TimeoutGenerating)),
                                     "approval_card_visible": approval_detected,
-                                    "reply_count": reply_count,
+                                    "reply_count": if matches!(mode, MockMode::ReceiptFromOriginalMessage { .. }) { 1 } else { reply_count },
                                     "last_user_task_id": if let MockMode::ReceiptFromOriginalMessage { task_id } = &mode {
                                         let pattern = expr.lines().find_map(|line| {
                                             let (_, expression) = line.split_once("lastUserText.match(/")?;
@@ -1081,6 +1082,24 @@ async fn interrupted_worker_retains_work_until_the_original_deadline() {
     .await
     .unwrap_err();
     assert!(blocked.to_string().contains("workspace_conflict"));
+    let send_deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let state: Value = get_json(
+            gateway.port,
+            &format!("/local/tasks/{id}"),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        if state["task"]["dispatch_phase"] == "sent" {
+            break;
+        }
+        assert!(
+            Instant::now() < send_deadline,
+            "fixture worker did not send the task"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::Foundation::CloseHandle;
@@ -1555,6 +1574,97 @@ async fn task_append_is_visible_in_gateway_status() {
 }
 
 #[tokio::test]
+async fn deferred_build_resumes_original_acceptance_only_once() {
+    let gateway = GatewayGuard::spawn(true).await;
+    isolated_repo(&gateway);
+    let timeout = Duration::from_secs(5);
+    let created: Value = gemlatch::local_http::post_json(
+        gateway.port,
+        "/local/tasks",
+        &json!({"prompt": "complete the fixture build", "managed": {},
+                "acceptance_commands": ["preset:git_readonly status --short"]}),
+        timeout,
+    )
+    .await
+    .unwrap();
+    let id = created["task_id"].as_str().unwrap();
+    let path = format!("/local/tasks/{id}");
+    let (cdp, events) = spawn_mock_chrome(
+        gateway.port,
+        gateway.key.clone(),
+        MockMode::ReceiptFromOriginalMessage { task_id: id.into() },
+    )
+    .await;
+    let post = |suffix: &str, value: Value| {
+        let endpoint = format!("{path}/{suffix}");
+        async move {
+            gemlatch::local_http::post_json::<Value>(gateway.port, &endpoint, &value, timeout)
+                .await
+                .unwrap()
+        }
+    };
+    post("worker", json!({"pid": std::process::id()})).await;
+    post("dispatch", json!("preparing")).await;
+    post(
+        "browser-recovery",
+        json!({
+            "cdp_port": cdp,
+            "ego_space": null,
+            "selectors": gemlatch::gemini_dom::DomSelectors::default(),
+        }),
+    )
+    .await;
+    post("dispatch", json!("sending")).await;
+    post("dispatch", json!("sent")).await;
+    let call = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "get_pending_task", "arguments": {"task_id": id}},
+    });
+    mcp_post(gateway.port, &gateway.key, &call.to_string()).await;
+    let deferred = post("defer", json!({"pid": std::process::id()})).await;
+    assert_eq!(deferred["status"], "recovery_pending");
+    let late_worker_report = gemlatch::delegate::DelegateReport {
+        task_id: id.into(),
+        status: gemlatch::task_bus::TaskStatus::TimedOut,
+        ..Default::default()
+    };
+    let ignored = post("finish", serde_json::to_value(late_worker_report).unwrap()).await;
+    assert_eq!(ignored["exit_reason"], "recovery_pending");
+    let until = Instant::now() + Duration::from_secs(12);
+    loop {
+        let task: Value = get_json(gateway.port, &path, timeout).await.unwrap();
+        if task["task"]["recovered_chat_url"].is_string() {
+            assert_eq!(task["task"]["task_id"], id);
+            assert_eq!(task["task"]["acceptance_attempts"], 0);
+            break;
+        }
+        assert!(Instant::now() < until, "{task}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    for _ in 0..2 {
+        let result = post(
+            "resume-acceptance",
+            json!("The original browser finished the fixture build."),
+        )
+        .await;
+        assert_eq!(result["acceptance"]["attempt"], 1, "{result}");
+        assert_eq!(result["acceptance"]["passed"], true, "{result}");
+    }
+    let task: Value = get_json(gateway.port, &path, timeout).await.unwrap();
+    assert_eq!(
+        task["task"]["acceptance_history"].as_array().unwrap().len(),
+        1
+    );
+    assert!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|event| !event.contains("mock send click"))
+    );
+}
+
+#[tokio::test]
 async fn recover_receipt_finds_the_original_message_without_sending() {
     let gateway = GatewayGuard::spawn(true).await;
     let timeout = Duration::from_secs(3);
@@ -1755,7 +1865,7 @@ async fn delegate_continue_requires_task_mode_evidence_even_with_neon() {
         MockMode::ContinueModeUnknown,
     )
     .await;
-    let out = run_cli(vec![
+    let args = vec![
         "delegate".into(),
         "--prompt".into(),
         "Continue exact chat".into(),
@@ -1767,8 +1877,8 @@ async fn delegate_continue_requires_task_mode_evidence_even_with_neon() {
         "https://gemini.google.com/app/session123".into(),
         "--task-reasoning".into(),
         "deep".into(),
-    ])
-    .await;
+    ];
+    let out = run_cli(args.clone()).await;
     assert_eq!(
         out.status.code(),
         Some(13),
@@ -1779,6 +1889,54 @@ async fn delegate_continue_requires_task_mode_evidence_even_with_neon() {
     assert_eq!(error["send_phase"], "not_sent");
     assert!(String::from_utf8_lossy(&out.stderr).contains("no matching saved mode"));
     assert!(requests.lock().unwrap().is_empty());
+
+    let sessions = gateway
+        ._dir
+        .path()
+        .join("root/.mcp-trash/delegate-sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let saved = |url: &str, mode: &str, updated_at: &str| {
+        json!({
+            "target_id": "old-target",
+            "chat_url": url,
+            "ui_mode": mode,
+            "web_model": "Neon",
+            "updated_at": updated_at,
+        })
+    };
+    fs::write(
+        sessions.join("t_1111.json"),
+        saved(
+            "https://gemini.google.com/app/session123",
+            "task",
+            "2026-12-18T01:00:00Z",
+        )
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        sessions.join("t_2222.json"),
+        saved(
+            "https://gemini.google.com/app/another",
+            "chat",
+            "2026-12-18T02:00:00Z",
+        )
+        .to_string(),
+    )
+    .unwrap();
+    let out = run_cli(args).await;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["ui_mode"], "task");
+    assert_eq!(
+        report["chat_url"],
+        "https://gemini.google.com/app/session123"
+    );
 }
 
 #[tokio::test]
@@ -3900,11 +4058,14 @@ async fn delegate_attach_validates_policy_uploads_before_send_and_fails_closed_o
                                         "web_model": null
                                     })
                                 } else if expr.contains("previewSelectors") {
-                                    if files_count == 0 || stall_preview {
-                                        json!({ "preview_count": 0, "loading": false, "images_ready": true, "upload_error": "" })
-                                    } else {
-                                        json!({ "preview_count": files_count, "loading": false, "images_ready": true, "upload_error": "" })
-                                    }
+                                    let decoded = if stall_preview { 0 } else { files_count };
+                                    json!({
+                                        "preview_count": files_count,
+                                        "loading": false,
+                                        "images_ready": true,
+                                        "ready_image_previews": decoded,
+                                        "upload_error": ""
+                                    })
                                 } else if expr.contains("r.width > 10 && r.height > 10") {
                                     Value::Null
                                 } else {
@@ -3966,7 +4127,7 @@ async fn delegate_attach_validates_policy_uploads_before_send_and_fails_closed_o
         );
     }
 
-    // 3. Stalled preview readiness fails with exit code 12, cancels task, and sends zero prompts.
+    // 3. A metadata tile without decoded PNG pixels must never send the prompt.
     let (cdp_port_fail, events_fail) = spawn_attach_e2e_chrome(gw.port, gw.key.clone(), true).await;
     let out_fail = tokio::task::spawn_blocking(move || {
         Command::new(env!("CARGO_BIN_EXE_gemlatch"))
@@ -3979,7 +4140,7 @@ async fn delegate_attach_validates_policy_uploads_before_send_and_fails_closed_o
                 "--prompt",
                 "Should not be sent",
                 "--attach",
-                "notes.txt",
+                "@shots/pic.png",
                 "--format",
                 "json",
             ])

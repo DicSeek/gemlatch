@@ -684,6 +684,28 @@ pub(super) fn load_session_for_task(root: &Path, task_id: &str) -> Option<Delega
     is_gemini_host_url(&session.chat_url).then_some(session)
 }
 
+pub(super) fn load_session_for_chat(root: &Path, url: &str) -> Option<DelegateSession> {
+    if !is_specific_gemini_chat_url(url) {
+        return None;
+    }
+    let matches_chat = |session: &DelegateSession| gemini_tab_urls_match(&session.chat_url, url);
+    let current = load_session(root).filter(matches_chat);
+    let history = fs::read_dir(root.join(TASK_SESSIONS_DIR_REL))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let task_id = name.to_str()?.strip_suffix(".json")?;
+            load_session_for_task(root, task_id)
+        })
+        .filter(matches_chat);
+    current
+        .into_iter()
+        .chain(history)
+        .max_by_key(|session| session.updated_at.parse::<jiff::Timestamp>().ok())
+}
+
 pub(super) fn save_session_for_task(
     root: &Path,
     task_id: &str,

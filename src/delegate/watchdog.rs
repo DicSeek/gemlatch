@@ -34,7 +34,7 @@ use super::session::{
     DelegateSession, FinalizeRemoteInput, HealthResponse, SubmitResponse, TaskEnvelope,
     WebSessionMeta, cancel_remote, classify_dom_error, classify_http_error, finalize_remote,
     gemini_tab_urls_match, is_fresh_gemini_app_url, is_gemini_host_url,
-    is_specific_gemini_chat_url, load_session, load_session_for_task,
+    is_specific_gemini_chat_url, load_session, load_session_for_chat, load_session_for_task,
     maybe_update_session_chat_url, named_ego_session, save_session, save_session_for_task,
     select_or_open_leased_tab,
 };
@@ -964,16 +964,17 @@ pub(super) async fn execute_prepared(
     }
 
     let session = if opts.continue_chat {
-        let loaded = match task_scoped {
-            Some(tid) => workspace_root.as_deref().and_then(|root| {
-                load_session_for_task(root, tid)
-                    .or_else(|| named_ego_session().then(|| load_session(root)).flatten())
-            }),
-            None => workspace_root.as_deref().and_then(load_session),
-        };
         match opts.tab_url.as_deref() {
-            Some(req_url) => loaded.filter(|s| gemini_tab_urls_match(&s.chat_url, req_url)),
-            None => loaded,
+            Some(req_url) => workspace_root
+                .as_deref()
+                .and_then(|root| load_session_for_chat(root, req_url)),
+            None => match task_scoped {
+                Some(tid) => workspace_root.as_deref().and_then(|root| {
+                    load_session_for_task(root, tid)
+                        .or_else(|| named_ego_session().then(|| load_session(root)).flatten())
+                }),
+                None => workspace_root.as_deref().and_then(load_session),
+            },
         }
     } else {
         None
@@ -1111,7 +1112,9 @@ pub(super) async fn execute_prepared(
     };
     let ui_hold_started = Instant::now();
     // Best-effort bring tab forward so Chrome does not throttle cold-start hydration.
-    let _ = activate_tab(opts.cdp_port, &target.id, Duration::from_secs(2)).await;
+    if !opts.continue_chat {
+        let _ = activate_tab(opts.cdp_port, &target.id, Duration::from_secs(2)).await;
+    }
     let connect_started = Instant::now();
     let cdp = match CdpClient::connect(ws_url, Duration::from_secs(5)).await {
         Ok(c) => c,
@@ -1129,7 +1132,9 @@ pub(super) async fn execute_prepared(
         }
     };
     let connect_ms = connect_started.elapsed().as_millis() as u64;
-    let _ = tokio::time::timeout(Duration::from_secs(2), cdp.bring_to_front()).await;
+    if !opts.continue_chat {
+        let _ = tokio::time::timeout(Duration::from_secs(2), cdp.bring_to_front()).await;
+    }
 
     let mut page = DelegatePage {
         opts: &opts,
@@ -1533,18 +1538,26 @@ impl DelegatePage<'_> {
         };
         // Hard fail-closed gate for UI mode (e.g. "task") and Web model candidates.
         if let Some(req_mode) = opts.ui_mode.as_deref() {
-            if opts.continue_chat && web_meta.ui_mode.is_none() {
-                let saved_mode = session.and_then(|s| s.ui_mode.as_deref());
-                if ui_mode_matches(saved_mode, req_mode) {
-                    web_meta.ui_mode = saved_mode.map(str::to_owned);
-                } else {
+            if opts.continue_chat {
+                let saved_mode = session
+                    .filter(|saved| gemini_tab_urls_match(&saved.chat_url, current_url))
+                    .and_then(|saved| saved.ui_mode.as_deref());
+                let observed = web_meta.ui_mode.as_deref().or(saved_mode);
+                if !ui_mode_matches(observed, req_mode) {
                     return Err(StartError::Delegate(DelegateError::new(
                         DelegateErrorKind::GateMismatch,
-                        format!(
-                            "cannot verify required --ui-mode '{req_mode}' on --continue tab: the page exposes no active mode and there is no matching saved mode for this conversation; verify the original tab shows the requested mode before retrying"
-                        ),
+                        if observed.is_none() {
+                            format!(
+                                "cannot verify required --ui-mode '{req_mode}' on the original conversation: no active mode and no matching saved mode"
+                            )
+                        } else {
+                            format!(
+                                "cannot verify required --ui-mode '{req_mode}' on the original conversation (observed: {observed:?})"
+                            )
+                        },
                     )));
                 }
+                web_meta.ui_mode = observed.map(str::to_owned);
             } else {
                 web_meta.ui_mode = Some(
                     ensure_ui_mode(cdp, selectors, req_mode)
@@ -1554,7 +1567,7 @@ impl DelegatePage<'_> {
             }
         }
 
-        if !opts.web_model_candidates.is_empty() {
+        if !opts.continue_chat && !opts.web_model_candidates.is_empty() {
             web_meta.web_model = Some(
                 ensure_web_model_candidates(cdp, selectors, &opts.web_model_candidates)
                     .await
@@ -1566,6 +1579,14 @@ impl DelegatePage<'_> {
             let verify = probe_unblocked_page(cdp, selectors)
                 .await
                 .map_err(StartError::from_dom)?;
+            if let Some(expected) = required_chat
+                && !gemini_tab_urls_match(&verify.url, expected)
+            {
+                return Err(StartError::Delegate(DelegateError::new(
+                    DelegateErrorKind::GateMismatch,
+                    "the original conversation changed during pre-send verification",
+                )));
+            }
             if let Some(req_mode) = opts.ui_mode.as_deref()
                 && (!opts.continue_chat || verify.ui_mode.is_some())
                 && !ui_mode_matches(verify.ui_mode.as_deref(), req_mode)
@@ -2555,11 +2576,50 @@ async fn watchdog_loop(
     }
 }
 
+async fn defer_managed_timeout(port: u16, task_id: &str) -> bool {
+    let timeout = Duration::from_secs(4);
+    let path = format!("/local/tasks/{task_id}");
+    post_json::<Value>(
+        port,
+        &format!("{path}/defer"),
+        &json!({"pid": std::process::id()}),
+        timeout,
+    )
+    .await
+    .is_ok()
+        || get_json::<TaskEnvelope>(port, &path, timeout)
+            .await
+            .is_ok_and(|current| {
+                current.task.worker_interrupted && !current.task.status.is_terminal()
+            })
+}
+
 async fn finish_timeout(
     page: &DelegatePage<'_>,
     env: Option<&TaskEnvelope>,
     fallback: &str,
 ) -> DelegateReport {
+    if page.opts.managed.is_some()
+        && let Some(env) = env
+        && !env.task.acceptance_commands.is_empty()
+        && env
+            .task
+            .browser_observation
+            .as_ref()
+            .is_some_and(|browser| browser.generating)
+        && defer_managed_timeout(page.opts.port, page.task_id).await
+    {
+        return DelegateReport {
+            task_id: page.task_id.to_owned(),
+            chat_url: Some(page.current_url.clone()),
+            status: TaskStatus::TimedOut,
+            exit_code: super::EXIT_TIMED_OUT,
+            exit_reason: "recovery_pending".into(),
+            summary: "Gemini is still generating. The gateway kept the original task and workspace for recovery.".into(),
+            send_phase: page.web_meta.send_phase.clone(),
+            ..Default::default()
+        };
+    }
     let reason = "Delegation exceeded its execution or bounded acceptance deadline";
     let blockers = [reason.to_owned()];
     let (confirmation, reply) = tokio::join!(

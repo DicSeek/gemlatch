@@ -700,9 +700,17 @@ async fn run_main() {
                     reference,
                     actual,
                     output,
+                    native_only,
                 } => {
                     match visual::review(
-                        port, &task_id, &allowlist, &preset, &reference, &actual, &output,
+                        port,
+                        &task_id,
+                        &allowlist,
+                        &preset,
+                        &reference,
+                        &actual,
+                        &output,
+                        native_only,
                     )
                     .await
                     {
@@ -761,6 +769,11 @@ async fn run_main() {
                     )
                     .await
                 }
+                TaskAction::ResumeAcceptance {
+                    task_id,
+                    port,
+                    summary,
+                } => gemlatch::delegate::run_resume_acceptance(port, &task_id, &summary).await,
                 TaskAction::RecoverReceipt {
                     port,
                     cdp_port,

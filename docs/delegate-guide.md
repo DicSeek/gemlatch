@@ -167,7 +167,7 @@ Summary: all active checks passed (port=3006, cdp_port=9222, skip_cdp=false).
 - **匹配语义**：
   - `--ui-mode`：忽略大小写的精确匹配（如 `task` / `chat`）。模式探测和切换共用同一套控件发现逻辑：优先使用 `selectors.toml` 的 `mode_button`，并兼容可见按钮、ARIA button/tab/menuitem 等语义控件；名称从精确文本、`aria-label`、`title`、显式 mode data 属性识别。控件必须位于输入区所属主区域，且可见、可操作、未禁用。当前状态由控件自身的 `aria-pressed`、`aria-selected`、`aria-current` 或明确的选中 class token 判断。发现 Task 按钮本身不会被当作已经处于 Task。
   - `--web-model`：支持逗号分隔或重复传参的候选模型列表（如 `"Pro,Thinking"`），按优先级依次匹配；按非字母数字分词，选择菜单项时优先精确匹配，再回退子集包含匹配。
-- **执行链路**：`ensure_ui_mode`（`--continue` 续接时若 DOM 切换栏不可见，可回退校验 `delegate-session.json` 中已保存的 `ui_mode`） → `ensure_web_model` → 发送前 `probe_page` 二次复核。
+- **执行链路**：新会话通过页面控件确认模式与模型。续接时只读取原页面。如果页面未显示模式，`--continue --tab-url` 会从当前工作区查找该会话地址最近保存的模式，包括任务级会话记录。页面显示的模式优先，Neon 模型标签本身无法证明 Task 模式。发送前再次核对会话地址、模式和模型。
 - **手动会话接管（`--tab-url <URL>`）**：当 Gemini Web 更新 `@` 提及菜单导致自动新开对话失败时，可在浏览器中手动打开目标会话并激活 `@<AppName>`，再传入 `--continue --tab-url "https://gemini.google.com/app/<id>"` 直接接管该标签页：
   - 仅接受严格的 `gemini.google.com` 源（origin）URL，且仅附着到当前浏览器驱动中**已经打开并匹配**的标签页（CDP 标签页或 ego TaskSpace 暴露的页面）；
   - 接管成功后会将目标 URL 持久化到 `delegate-session.json`，后续 `--continue` 可直接续接；
@@ -430,3 +430,8 @@ Agent 可运行 `gemlatch task status <task-id>` 查看任务详情，或运行 
 视觉验收可由 Agent 把参考图和截图保存在任务工作目录。用 `gemlatch task compare-images --reference reference.png --actual actual.png --output comparison.png` 生成并排图，或加 `--overlay 50` 生成叠图。命令输出逐像素变化数与产物路径。Agent 可以用原任务的 `task append` 指定这些路径，交给启用了 `read_image` 的 Gemini 对照，也可以在新任务中用 `delegate --attach` 随提示附图。
 
 若要把本地构建、截屏和对照一次交接给 Gemini，运行 `gemlatch task visual-check <task-id> --allowlist allowlist.toml --preset build --preset capture --reference design.png --actual capture.png --output comparison.png`。预设按给定顺序在原任务工作目录运行。截图与对照输出路径须为新路径。命令会把三张图的工作区相对路径追加到原任务。机器可接着用 `task watch` 读取最终验收结果。
+
+### 原任务续验与图片证据
+
+- 带验收命令的托管任务如果超时后 Gemini 仍在生成，会显示 `recovery_pending`，网关延长原任务工作区保留时间并继续观察原对话。原会话可继续调用 `report_task_done` 触发原验收。Agent 已确认原对话完成且空闲时，也可用 `gemlatch task resume-acceptance <task-id> --summary "原对话的完成证据"` 补验第一轮。重复调用会返回已保存的第一轮结果。工作区已释放的旧任务无法走此续验路径。
+- 视觉确认优先使用 `task visual-check --native-only` 生成对照产物和 `native_attachments`，由 Agent 在获准的视觉评审中把这些路径传给 `delegate --attach`。图片附件需要等可见预览解码才发送。MCP 客户端只显示路径、尺寸或字节数时，Agent 应报告未看到像素。

@@ -85,6 +85,7 @@ pub(super) async fn review(
     reference: &Path,
     actual: &Path,
     output: &Path,
+    native_only: bool,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     use gemlatch::exec::AllowlistExecutor;
     use gemlatch::local_http::{get_json, post_json};
@@ -96,7 +97,7 @@ pub(super) async fn review(
     let task_path = format!("/local/tasks/{task_id}");
     let timeout = Duration::from_secs(5);
     let health = get_json::<serde_json::Value>(port, "/health", timeout).await?;
-    if health["read_image"] != true {
+    if !native_only && health["read_image"] != true {
         return Err("the gateway must enable read_image for visual review".into());
     }
     let snapshot = get_json::<serde_json::Value>(port, &task_path, timeout).await?;
@@ -137,8 +138,17 @@ pub(super) async fn review(
     let comparison_path = sandbox.resolve_for_write(output)?;
     let comparison = compare(&reference_path, &actual_path, &comparison_path, None)?;
     let images = json!({"reference": reference, "actual": actual, "comparison": output});
+    if native_only {
+        return Ok(json!({
+            "task_id": task_id,
+            "steps": steps,
+            "images": images,
+            "comparison": comparison,
+            "native_attachments": [reference_path, actual_path, comparison_path],
+        }));
+    }
     let instruction = format!(
-        "Visual acceptance for the current task. Use read_image on these workspace-relative paths: {images}. Compare the running UI against the reference, fix any differences, and report the visual verdict and any remaining differences in the final task report."
+        "Visual acceptance for the current task. Use read_image on these workspace-relative paths: {images}. Verify that all three returned images expose visible pixels. If only metadata is visible, report that visual review requires native PNG attachments. Compare the running UI against the reference, fix any differences, and report the visual verdict and any remaining differences in the final task report."
     );
     let receipt = post_json::<serde_json::Value>(
         port,

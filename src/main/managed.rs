@@ -997,7 +997,12 @@ impl WorkspaceManager {
         let snapshot = bus
             .as_ref()
             .and_then(|bus| bus.get_task(&lease.task_id).ok());
-        let worker_gone = lease.orphaned()
+        let released_worker = lease.worker_pid.is_none()
+            && snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.task.worker_interrupted);
+        let worker_gone = released_worker
+            || lease.orphaned()
             || lease.worker_pid.is_some_and(|pid| {
                 !worker_may_be_alive(
                     pid,
@@ -1791,6 +1796,12 @@ pub(super) fn routes() -> Router<LocalAppState> {
                         .lease_for(&id)
                         .map_err(internal)?
                         .ok_or_else(|| workspace_conflict("task lease is no longer active"))?;
+                    if lease.worker_pid.is_none()
+                        && state.server.task_bus().and_then(|bus| bus.get_task(&id).ok())
+                            .is_some_and(|snapshot| snapshot.task.worker_interrupted)
+                    {
+                        return Err(workspace_conflict("browser monitoring has been handed back to the gateway"));
+                    }
                     if req.pid == 0 || lease.worker_pid.is_some_and(|pid| pid != req.pid) {
                         return Err(workspace_conflict("task already has a worker"));
                     }
@@ -1825,6 +1836,105 @@ pub(super) fn routes() -> Router<LocalAppState> {
                     Ok(Json(json!({"task_id": id, "worker_pid": req.pid})))
                 },
             ),
+        )
+        .route(
+            "/local/tasks/{id}/defer",
+            post(|State(state): State<LocalAppState>, AxumPath(id): AxumPath<String>, Json(request): Json<WorkerRequest>| async move {
+                let _switch = state.manager.switch_lock.lock().await;
+                let runtime = state.manager.runtime()?;
+                let mut lease = runtime.lease_for(&id).map_err(internal)?
+                    .ok_or_else(|| workspace_conflict("task has no managed lease"))?;
+                let bus = state.server.task_bus().ok_or_else(|| internal("task bus unavailable"))?;
+                let task = bus.get_task(&id).map_err(internal)?.task;
+                if task.worker_interrupted && lease.worker_pid.is_none() && !task.status.is_terminal() {
+                    return Ok(Json(json!({"task_id": id, "status": "recovery_pending"})));
+                }
+                if lease.worker_pid != Some(request.pid) || task.status.is_terminal()
+                    || task.browser_recovery.is_none() || task.acceptance_commands.is_empty()
+                    || !matches!(task.dispatch_phase, Some(gemlatch::task_bus::DispatchPhase::Sent | gemlatch::task_bus::DispatchPhase::SendStateUnknown))
+                {
+                    return Err(workspace_conflict("cannot defer this worker or dispatch state"));
+                }
+                let legacy = WorkspaceManager::is_legacy_lease(runtime, &id).map_err(internal)?;
+                lease.expires_at = lease.expires_at.max(gemlatch::clock::Utc::now() + gemlatch::clock::TimeDelta::seconds(30 * 60));
+                // Extend the original worker's lease first. If persistence fails mid-step,
+                // a retry can still relinquish it using the same PID.
+                WorkspaceManager::save_lease(runtime, &lease, legacy).map_err(internal)?;
+                if let Some(mut health) = runtime.worker_health_for(&id).map_err(internal)? {
+                    health.cancellation_unix = None;
+                    WorkspaceManager::save_worker_health(runtime, &health, legacy).map_err(internal)?;
+                }
+                bus.record_worker_interruption(&id).map_err(internal)?;
+                lease.worker_pid = None;
+                WorkspaceManager::save_lease(runtime, &lease, legacy).map_err(internal)?;
+                Ok(Json(json!({"task_id": id, "status": "recovery_pending"})))
+            }),
+        )
+        .route(
+            "/local/tasks/{id}/resume-acceptance",
+            post(|State(state): State<LocalAppState>, AxumPath(id): AxumPath<String>, Json(summary): Json<String>| async move {
+                if summary.trim().is_empty() {
+                    return Err(error(StatusCode::BAD_REQUEST, "missing_completion_evidence", "supply completion evidence from the original conversation"));
+                }
+                let (tools, bus, binding, chat_url) = {
+                    let _switch = state.manager.switch_lock.lock().await;
+                    let bus = state.server.task_bus().ok_or_else(|| internal("task bus unavailable"))?;
+                    let snapshot = bus.get_task(&id).map_err(internal)?;
+                    let task = &snapshot.task;
+                    if let Some(attempt) = task.acceptance_history.iter().find(|attempt| attempt.attempt == 1) {
+                        return Ok(Json(json!({"task_id": id, "status": task.status, "acceptance": attempt})));
+                    }
+                    if task.status.is_terminal() || !task.worker_interrupted || task.recovered_chat_url.is_none()
+                        || !task.browser_observation.as_ref().is_some_and(|browser| !browser.generating && !browser.user_in_control)
+                        || task.claimed_at.is_none() || task.acceptance_commands.is_empty()
+                        || task.acceptance_pending.is_some() || snapshot.mcp_heartbeat.in_flight_calls > 0
+                    {
+                        return Err(workspace_conflict("the original conversation must be recovered, idle and claimed before acceptance can resume"));
+                    }
+                    let runtime = state.manager.runtime()?;
+                    let lease = runtime.lease_for(&id).map_err(internal)?
+                        .ok_or_else(|| workspace_conflict("the original workspace lease is no longer available"))?;
+                    if lease.expires_at <= gemlatch::clock::Utc::now() {
+                        return Err(workspace_conflict("the original workspace lease expired"));
+                    }
+                    let tools = state.manager.task_tools.read().expect("task_tools lock")
+                        .get(&id).cloned().unwrap_or_else(|| state.manager.current_tools());
+                    if tools.root() != lease.active_root {
+                        return Err(workspace_conflict("the original workspace is unavailable"));
+                    }
+                    let binding = task.browser_recovery.clone()
+                        .ok_or_else(|| workspace_conflict("the original browser binding is unavailable"))?;
+                    let chat_url = task.recovered_chat_url.clone()
+                        .ok_or_else(|| workspace_conflict("the original chat is unavailable"))?;
+                    (tools, bus, binding, chat_url)
+                };
+                gemlatch::delegate::verify_recovered_idle(&id, &binding, &chat_url)
+                    .await.map_err(workspace_conflict)?;
+                let args = gemlatch::tools::ReportTaskDoneArgs {
+                    task_id: id.clone(),
+                    acceptance_attempt: Some(1),
+                    status: gemlatch::task_bus::ReportStatus::Completed,
+                    summary,
+                    changed_files: vec![],
+                    verification: None,
+                    blockers: vec![],
+                    questions: vec![],
+                    risk_points: vec![],
+                };
+                let guard = state.server.execution_guard().clone();
+                let call_id = format!("resume-acceptance:{id}");
+                let cancel = guard.register_task(call_id.clone(), &id).map_err(workspace_conflict)?;
+                // Keep the same attempt running if the local CLI connection drops.
+                let response = tokio::spawn(async move {
+                    let response = tools.report_task_done(args, cancel).await;
+                    guard.remove(&call_id);
+                    response
+                }).await.map_err(internal)?;
+                let task = bus.get_task(&id).map_err(internal)?.task;
+                let attempt = task.acceptance_history.iter().find(|attempt| attempt.attempt == 1)
+                    .ok_or_else(|| workspace_conflict(response))?;
+                Ok(Json(json!({"task_id": id, "status": task.status, "acceptance": attempt})))
+            }),
         )
         .route(
             "/local/tasks/{id}/recover",
@@ -1933,6 +2043,21 @@ pub(super) fn routes() -> Router<LocalAppState> {
                         .lease_for(&id)
                         .map_err(internal)?
                         .ok_or_else(|| workspace_conflict("task lease is no longer active"))?;
+                    if lease.worker_pid.is_none()
+                        && let Some(bus) = state.server.task_bus()
+                        && let Ok(snapshot) = bus.get_task(&id)
+                        && snapshot.task.worker_interrupted
+                        && !snapshot.task.status.is_terminal()
+                    {
+                        return Ok(Json(DelegateReport {
+                            task_id: id,
+                            status: TaskStatus::TimedOut,
+                            exit_code: gemlatch::delegate::EXIT_TIMED_OUT,
+                            exit_reason: "recovery_pending".into(),
+                            summary: "The gateway is keeping the original conversation and workspace for recovery.".into(),
+                            ..Default::default()
+                        }));
+                    }
                     state.manager.finish(&lease, report).await.map(Json)
                 },
             ),

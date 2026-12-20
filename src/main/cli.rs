@@ -538,6 +538,9 @@ pub(super) enum TaskAction {
         actual: PathBuf,
         #[arg(long)]
         output: PathBuf,
+        /// Prepare native attachments without appending a request to the original task.
+        #[arg(long)]
+        native_only: bool,
     },
     /// Cancel an active task.
     Cancel {
@@ -588,6 +591,15 @@ pub(super) enum TaskAction {
         batch_id: String,
         #[arg(long, allow_hyphen_values = true)]
         priority: i32,
+    },
+    /// Run or retrieve the first acceptance attempt on an idle recovered task.
+    ResumeAcceptance {
+        task_id: String,
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        /// Completion evidence from the original conversation.
+        #[arg(long)]
+        summary: String,
     },
     /// Locate the original Gemini message and confirm its receipt by task ID.
     RecoverReceipt {
