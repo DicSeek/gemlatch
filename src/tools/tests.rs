@@ -1502,6 +1502,20 @@ mod mcp_tests {
         }
         let result = call(&server, patch(Some(&old.task_id)), RequestRole::LocalHost).await;
         assert_eq!(result["isError"], true, "{result}");
+        for role in [RequestRole::Worker, RequestRole::LocalHost] {
+            let mut args = serde_json::Map::new();
+            args.insert("task_id".into(), serde_json::json!(old.task_id));
+            let request = CallToolRequestParams::new("workspace_snapshot").with_arguments(args);
+            let result = call(&server, request, role).await;
+            assert_eq!(result["isError"], true, "{result}");
+        }
+        let result = call(
+            &server,
+            CallToolRequestParams::new("workspace_snapshot"),
+            RequestRole::Worker,
+        )
+        .await;
+        assert_eq!(result["isError"], true, "{result}");
         assert_eq!(fs::read_to_string(&file).unwrap(), "original\n");
 
         let new = submit(&bus);

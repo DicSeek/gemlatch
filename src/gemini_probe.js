@@ -17,6 +17,13 @@ function hasVisibleApprovalCard(document, approvalSelectors, isVisible) {
     const allow = /^(?:allow(?: once| this time)?|always allow|(?:始终|始終|总是|總是|仅|僅|只)?(?:允许|允許)(?:一次|这一次|這一次|此次|这次|這次)?)$/u;
     const deny = /^(?:don't allow|do not allow|deny|decline|reject|不(?:允许|允許)|拒[绝絕])$/u;
 
+    const answered = region => (region.innerText || '').split('\n').some(line =>
+        /^(?:you said\s+(?:allow|don['’]t allow|do not allow|deny|always allow)|你(?:已|选择了?)\s*(?:允许|允許|拒绝|拒絕|不允许))/iu.test(line.trim()));
+    const belongsToAnsweredCard = element => {
+        const card = element.closest(cards);
+        return !!card && answered(card);
+    };
+
     function hasWaitingTitle(region) {
         if (waits.test(label(region.getAttribute('aria-label')))) return true;
         const titles = [...region.children, ...region.querySelectorAll(headings)];
@@ -26,7 +33,7 @@ function hasVisibleApprovalCard(document, approvalSelectors, isVisible) {
 
     const byRegion = new Map();
     for (const control of document.querySelectorAll(controls)) {
-        if (!visible(control) || !enabledControl(control)) continue;
+        if (!visible(control) || !enabledControl(control) || belongsToAnsweredCard(control)) continue;
         const labels = [control.innerText, control.getAttribute('aria-label')].map(label);
         const decision = labels.some(text => deny.test(text)) ? 2
             : labels.some(text => allow.test(text)) || approvalSelectors.some(q => control.matches(q)) ? 1 : 0;
@@ -42,10 +49,52 @@ function hasVisibleApprovalCard(document, approvalSelectors, isVisible) {
         if (decisions === 3 || hasWaitingTitle(region)) return true;
     }
     return Array.from(document.querySelectorAll(cards)).some(card => {
-        if (!visible(card) || card.matches(controls) || !hasWaitingTitle(card)) return false;
+        if (!visible(card) || answered(card) || card.matches(controls) || !hasWaitingTitle(card)) return false;
         const cardControls = Array.from(card.querySelectorAll(controls)).filter(visible);
         return cardControls.length === 0 || cardControls.some(enabledControl);
     });
+}
+
+function exactApprovalCard(document, isVisible) {
+    const selector = 'remy-confirmation-card-v2,dialog,[role="dialog"],[role="alertdialog"],[data-test-id*="confirmation"],[data-test-id*="approval"]';
+    const normalize = text => (text || '').normalize('NFKC').replace(/[‘’]/g, "'").trim().replace(/\s+/g, ' ').toLowerCase();
+    const choices = new Map([
+        ['allow once', 'allow_once'], ['仅允许一次', 'allow_once'], ['僅允許一次', 'allow_once'],
+        ["don't allow", 'deny'], ['do not allow', 'deny'], ['deny', 'deny'], ['不允许', 'deny'], ['拒绝', 'deny'],
+        ['always allow', 'always_allow'], ['始终允许', 'always_allow'], ['一律允許', 'always_allow'],
+    ]);
+    const ids = globalThis.__gemLatchApprovalIds ??= new WeakMap();
+    const results = [];
+    for (const card of document.querySelectorAll(selector)) {
+        if (!isVisible(card) || card.closest('user-query,[hidden],[aria-hidden="true"],[inert]')) continue;
+        const lines = (card.innerText || '').split('\n').map(line => line.trim()).filter(Boolean);
+        if (lines.some(line => /^(?:you said\b|你(?:已|选择了?))/iu.test(line))) continue;
+        const heading = lines.find(line => /^(?:let gemini use |允许 gemini 使用 )/iu.test(line));
+        const tool = heading?.match(/^(?:let gemini use |允许 gemini 使用 )([a-z][a-z0-9_ -]{0,55})[?？]?$/iu)?.[1]?.trim().replace(/[- ]+/g, '_').toLowerCase();
+        if (!tool) continue;
+        const buttons = new Map();
+        let ambiguous = false;
+        for (const button of card.querySelectorAll('button,[role="button"]')) {
+            if (!isVisible(button) || button.closest('[disabled],[aria-disabled="true"],[hidden],[aria-hidden="true"],[inert]')) continue;
+            const decision = choices.get(normalize(button.innerText)) || choices.get(normalize(button.getAttribute('aria-label')));
+            if (!decision) continue;
+            if (buttons.has(decision)) ambiguous = true;
+            buttons.set(decision, button);
+        }
+        if (ambiguous || !buttons.has('allow_once') || !buttons.has('deny')) continue;
+        const scope = lines.filter(line => line !== heading && !choices.has(normalize(line))).join(' ');
+        const options = Array.from(buttons.keys());
+        const signature = JSON.stringify([tool, scope, options]);
+        if (ids.get(card)?.signature !== signature) {
+            ids.set(card, { signature, id: globalThis.crypto.randomUUID() });
+        }
+        const result = { details: { card_id: ids.get(card).id, tool, visible_scope: scope.slice(0, 240) || null,
+            options }, buttons };
+        const sameControls = results.findIndex(item => item.buttons.get('allow_once') === buttons.get('allow_once'));
+        if (sameControls >= 0) results[sameControls] = result;
+        else results.push(result);
+    }
+    return results.length === 1 ? results[0] : null;
 }
 
 function replyFingerprint(text) {

@@ -4,8 +4,9 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'gemini_probe.js'), 'utf8');
-const { hasVisibleApprovalCard, replyFingerprint } = vm.runInNewContext(
-    `${source}\n({ hasVisibleApprovalCard, replyFingerprint })`,
+const { hasVisibleApprovalCard, exactApprovalCard, replyFingerprint } = vm.runInNewContext(
+    `${source}\n({ hasVisibleApprovalCard, exactApprovalCard, replyFingerprint })`,
+    { crypto: require("node:crypto").webcrypto },
 );
 
 class Element {
@@ -122,6 +123,22 @@ const fixtures = [
 for (const [name, expected, region] of fixtures) {
     assert.equal(hasVisibleApprovalCard(node('body', {}, '', region), selectors, visible), expected, name);
 }
+
+const prompt = node('remy-confirmation-card-v2', {}, 'Let Gemini use shell exec?\nFixture worktree',
+    button("Don't allow"), button('Allow once'), button('Always allow'));
+const approvalPage = node('body', {}, '', prompt);
+const pending = exactApprovalCard(approvalPage, visible);
+assert.equal(pending.details.tool, 'shell_exec');
+assert.equal(pending.details.visible_scope, 'Fixture worktree');
+assert.deepEqual(Array.from(pending.details.options), ['deny', 'allow_once', 'always_allow']);
+assert.equal(exactApprovalCard(approvalPage, visible).details.card_id, pending.details.card_id);
+prompt.innerText = 'Let Gemini use shell exec?\nDifferent worktree';
+assert.notEqual(exactApprovalCard(approvalPage, visible).details.card_id, pending.details.card_id);
+prompt.innerText = 'Let Gemini use shell exec?\nYou said Allow once';
+assert.equal(exactApprovalCard(approvalPage, visible), null);
+assert.equal(hasVisibleApprovalCard(approvalPage, selectors, visible), false);
+prompt.innerText = "Let Gemini use shell exec?\nYou said Don't allow";
+assert.equal(hasVisibleApprovalCard(approvalPage, selectors, visible), false);
 
 const tail = 'x'.repeat(240);
 const before = `earlier text 1${tail}`;

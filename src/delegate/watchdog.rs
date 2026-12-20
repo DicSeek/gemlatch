@@ -256,14 +256,14 @@ enum HumanBlock {
 
 impl HumanBlock {
     fn from_probe(probe: &PageProbe) -> Option<Self> {
-        if probe.approval_card_visible {
-            Some(Self::ApprovalCard)
-        } else if probe.login_redirect {
+        if probe.login_redirect {
             Some(Self::Login)
         } else if probe.captcha_required {
             Some(Self::Captcha)
         } else if probe.rate_limited {
             Some(Self::RateLimited(probe.retry_after_sec))
+        } else if probe.approval_card_visible {
+            Some(Self::ApprovalCard)
         } else {
             None
         }
@@ -1916,16 +1916,9 @@ impl DelegatePage<'_> {
                 validated_attachments.len()
             ));
         }
-        if !opts.template.is_some_and(TaskTemplate::is_read_only) {
-            trigger.push_str(&format!(
-                " Pass task_id=\"{task_id}\" on every write or command call (safe_patch, rollback_last, scoped_exec, shell_exec), even for a single task."
-            ));
-        }
-        if opts.require_task_id {
-            trigger.push_str(&format!(
-                " IMPORTANT: Concurrent swarm mode is active. Pass task_id=\"{task_id}\" in EVERY gemlatch tool call (including workspace_snapshot, code_outline, code_search, batch_read, git_diff, safe_patch, scoped_exec, shell_exec, rollback_last, read_image, and report_task_done)."
-            ));
-        }
+        trigger.push_str(&format!(
+            " Pass task_id=\"{task_id}\" on every GemLatch tool call, including read-only tools and commands."
+        ));
         let trigger = self.redactor.redact(TextKind::Source, &trigger);
         if opts
             .dispatch_paused
@@ -2321,6 +2314,15 @@ async fn watchdog_loop(
         let probe_fut = async {
             match observe_page(&mut page.cdp, page.selectors).await {
                 Ok(probe) => match HumanBlock::from_probe(&probe.value) {
+                    Some(HumanBlock::ApprovalCard)
+                        if probe.value.approval.is_some()
+                            && probe.value.last_user_task_id.as_deref() == Some(page.task_id)
+                            && !probe.value.captcha_required
+                            && !probe.value.login_redirect
+                            && !probe.value.rate_limited =>
+                    {
+                        Ok(Ok(probe))
+                    }
                     Some(block) => Err((block, probe.value)),
                     None => Ok(Ok(probe)),
                 },
@@ -2496,7 +2498,32 @@ async fn watchdog_loop(
                 generating: probe.value.generating,
                 user_in_control: false,
                 model: probe.value.web_model.clone(),
+                approval_waiting: probe.value.approval_card_visible,
+                approval: probe.value.approval.clone().and_then(|card| {
+                    (env.task.dispatch_phase == Some(crate::task_bus::DispatchPhase::Sent)
+                        && env.task.claimed_at.is_some()
+                        && probe.value.last_user_task_id.as_deref() == Some(page.task_id))
+                    .then(|| crate::task_bus::PendingApproval {
+                        card,
+                        target_id: page.web_meta.target_id.clone().unwrap_or_default(),
+                        url: probe.value.url.clone(),
+                        completed_calls: env.mcp_heartbeat.completed_calls,
+                    })
+                }),
             }),
+            Ok(_)
+                if last_browser_observation
+                    .as_ref()
+                    .is_some_and(|browser: &BrowserObservation| browser.approval_waiting) =>
+            {
+                Some(BrowserObservation {
+                    generating: false,
+                    user_in_control: false,
+                    model: page.web_meta.web_model.clone(),
+                    approval_waiting: false,
+                    approval: None,
+                })
+            }
             Err(DomError::Cdp(crate::cdp::CdpError::Ego(detail)))
                 if crate::ego_bridge::is_user_in_control_error(detail) =>
             {
@@ -2504,6 +2531,8 @@ async fn watchdog_loop(
                     generating: false,
                     user_in_control: true,
                     model: page.web_meta.web_model.clone(),
+                    approval_waiting: false,
+                    approval: None,
                 })
             }
             _ => None,
@@ -2560,6 +2589,11 @@ async fn watchdog_loop(
             stability.reset_idle();
         }
         let probe = probe.value;
+        if probe.approval_card_visible {
+            stability.reset_idle();
+            sleep_remainder(iter_started, Duration::from_millis(500)).await;
+            continue;
+        }
         let envelope = last_envelope.as_ref();
         let fallback = available_reply(&probe.last_reply_preview, saved_partial_reply.as_deref());
 
@@ -2615,15 +2649,10 @@ async fn watchdog_loop(
                 let outcome =
                     send_follow_up(&page.cdp, page.selectors, &nudge, &page.current_url).await;
                 guard.release_after_send(page.opts.launch_stagger_ms).await;
-                if let Err(DomError::ApprovalRequired {
-                    url,
-                    last_reply_preview,
-                }) = outcome
+                if let Err(DomError::ApprovalRequired { url, .. }) = outcome
                     && page.observe_chat_url(&url, None, session, last_saved_url)
                 {
-                    return Ok(page
-                        .finish_human(envelope, HumanBlock::ApprovalCard, &last_reply_preview)
-                        .await);
+                    continue;
                 }
                 baseline = ReplyBaseline::from(&probe);
                 baseline_replies = baseline.replies;
@@ -2676,6 +2705,14 @@ async fn watchdog_loop(
                 continue;
             }
             if let Some(block) = HumanBlock::from_probe(&latest) {
+                if matches!(block, HumanBlock::ApprovalCard)
+                    && latest.last_user_task_id.as_deref() == Some(page.task_id)
+                    && !latest.captcha_required
+                    && !latest.login_redirect
+                    && !latest.rate_limited
+                {
+                    continue;
+                }
                 let fallback = available_reply(&reply, saved_partial_reply.as_deref());
                 return Ok(page.finish_human(envelope, block, fallback).await);
             }
@@ -2758,18 +2795,9 @@ async fn watchdog_loop(
                     baseline_last_len = baseline.last_len;
                     stability.reset_idle();
                 }
-                Err(DomError::ApprovalRequired {
-                    url,
-                    last_reply_preview,
-                }) => {
-                    let bound = page.observe_chat_url(&url, None, session, last_saved_url);
-                    if !bound {
-                        continue;
-                    }
-                    let fallback = available_reply(&last_reply_preview, Some(reply.as_str()));
-                    return Ok(page
-                        .finish_human(envelope, HumanBlock::ApprovalCard, fallback)
-                        .await);
+                Err(DomError::ApprovalRequired { .. }) => {
+                    saved_partial_reply = Some(reply);
+                    continue;
                 }
                 Err(_) => {
                     let warning = "Gemini Web reply lacks a valid nonce-delimited result and the follow-up could not be confirmed.";
@@ -2803,17 +2831,8 @@ async fn watchdog_loop(
                 }
                 None => Err(DomError::SendFailed),
             };
-            if let Err(DomError::ApprovalRequired {
-                url,
-                last_reply_preview,
-            }) = nudge_res
-            {
-                if !page.observe_chat_url(&url, None, session, last_saved_url) {
-                    continue;
-                }
-                return Ok(page
-                    .finish_human(envelope, HumanBlock::ApprovalCard, &last_reply_preview)
-                    .await);
+            if let Err(DomError::ApprovalRequired { url, .. }) = nudge_res {
+                page.observe_chat_url(&url, None, session, last_saved_url);
             }
             continue;
         }
@@ -3283,7 +3302,7 @@ mod tests {
     }
 
     #[test]
-    fn approval_card_takes_precedence_over_other_page_states() {
+    fn login_and_verification_take_precedence_over_approval_history() {
         let probe = PageProbe {
             approval_card_visible: true,
             login_redirect: true,
@@ -3293,7 +3312,15 @@ mod tests {
         };
         assert!(matches!(
             HumanBlock::from_probe(&probe),
-            Some(HumanBlock::ApprovalCard)
+            Some(HumanBlock::Login)
+        ));
+        let probe = PageProbe {
+            login_redirect: false,
+            ..probe
+        };
+        assert!(matches!(
+            HumanBlock::from_probe(&probe),
+            Some(HumanBlock::Captcha)
         ));
     }
 

@@ -602,6 +602,26 @@ pub(super) enum TaskAction {
         #[arg(long, allow_hyphen_values = true)]
         priority: i32,
     },
+    /// Apply an explicitly authorized decision to one waiting Gemini card.
+    Approval {
+        task_id: String,
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        #[arg(
+            long,
+            conflicts_with = "deny",
+            required_unless_present = "deny",
+            value_name = "CARD_ID"
+        )]
+        allow_once: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "allow_once",
+            required_unless_present = "allow_once",
+            value_name = "CARD_ID"
+        )]
+        deny: Option<String>,
+    },
     /// Run or retrieve the first acceptance attempt on an idle recovered task.
     ResumeAcceptance {
         task_id: String,

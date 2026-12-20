@@ -274,6 +274,17 @@ async function main() {
       writeFileSync(OUT, JSON.stringify({ ok: true, value: "pong" }));
       return;
     }
+    if (state === "decideApproval") {
+      const owner = (await listTaskSpaces()).find(space => space.name === SPACE);
+      if (owner?.ownership !== "agent") throw new Error("approval requires the original agent-owned space");
+      const task = await useTaskSpace(SPACE);
+      const tab = (await task.tabs()).find(tab => tab.targetId === args.targetId);
+      if (!tab?.label || tab.url !== args.url) throw new Error("approval target or URL changed");
+      const result = await evalExpression(task.page(tab.label), args.expression, 5000);
+      if (!result.value) throw new Error("approval could not be confirmed on the original page");
+      writeFileSync(OUT, JSON.stringify({ ok: true, value: result.value }));
+      return;
+    }
     if (state === "closeFinished") {
       writeFileSync(OUT, JSON.stringify({ ok: true, value: await closeFinished(args) }));
       return;

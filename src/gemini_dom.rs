@@ -196,6 +196,14 @@ impl DomSelectors {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalCard {
+    pub card_id: String,
+    pub tool: String,
+    pub visible_scope: Option<String>,
+    pub options: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PageProbe {
     pub url: String,
@@ -217,6 +225,8 @@ pub struct PageProbe {
     pub send_enabled: bool,
     pub generating: bool,
     pub approval_card_visible: bool,
+    #[serde(default)]
+    pub approval: Option<ApprovalCard>,
     #[serde(default)]
     pub user_message_count: usize,
     #[serde(default)]
@@ -340,6 +350,34 @@ async fn probe_page_inner(
 }
 
 pub(crate) fn page_probe_script(selectors: &DomSelectors, include_reply: bool) -> String {
+    browser_probe_script(selectors, include_reply, None)
+}
+
+pub fn approval_decision_script(selectors: &DomSelectors, expected: &serde_json::Value) -> String {
+    browser_probe_script(selectors, false, Some(expected))
+}
+
+fn browser_probe_script(
+    selectors: &DomSelectors,
+    include_reply: bool,
+    decision: Option<&serde_json::Value>,
+) -> String {
+    let decision_block = decision.map_or_else(String::new, |decision| format!(
+        r#"            const decision = {decision};
+            if (decision) {{
+                if (url !== decision.url || lastUserTaskId !== decision.task_id || loginRedirect ||
+                    captcha || rateLimited || !approval || approval.details.card_id !== decision.card_id ||
+                    approval.details.tool !== decision.tool ||
+                    !['allow_once', 'deny'].includes(decision.action)) {{
+                    return {{ decision: 'target_or_card_changed' }};
+                }}
+                const button = approval.buttons.get(decision.action);
+                if (!button) return {{ decision: 'option_missing' }};
+                button.click();
+                return {{ decision: 'clicked' }};
+            }}
+"#
+    ));
     let sel_json = serde_json::to_string(selectors).unwrap_or_else(|_| "{}".into());
     let full_reply = if include_reply { "lastText" } else { "null" };
     format!(
@@ -381,7 +419,8 @@ pub(crate) fn page_probe_script(selectors: &DomSelectors, include_reply: bool) -
             const input = firstVis(sel.input);
             const sendBtn = firstVis(sel.send_button);
             const sendEnabled = !!(sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true');
-            const approvalVisible = hasVisibleApprovalCard(document, sel.approval_button || [], isVis);
+            const approval = exactApprovalCard(document, isVis);
+            const approvalVisible = !!approval || hasVisibleApprovalCard(document, sel.approval_button || [], isVis);
             // When the Chrome window is minimized or hidden, the latest `div.markdown.animate`
             // can keep `height: 0` while its `textContent` already holds the finished reply
             // (`innerText` is empty for zero-height nodes). Fall back to zero-size nodes and
@@ -394,6 +433,7 @@ pub(crate) fn page_probe_script(selectors: &DomSelectors, include_reply: bool) -
                 .filter(n => !n.parentElement?.closest('user-query,[data-test-id="user-query"]'));
             const lastUserText = userMessages.at(-1)?.innerText || '';
             const lastUserTaskId = lastUserText.match(/task_id="((?:t|task)_[a-f0-9_]+)"/i)?.[1] || null;
+            {decision_block}
             const modeControls = findModeControls(sel.mode_button, input);
             const activeMode = modeControls.find(control => control.active
                 && (control.sameInputRegion || control.sameMain || control.fallbackPair));
@@ -413,6 +453,7 @@ pub(crate) fn page_probe_script(selectors: &DomSelectors, include_reply: bool) -
                 send_enabled: sendEnabled,
                 generating: hasResponseStopControl(document, sel.stop_button, isVis),
                 approval_card_visible: approvalVisible,
+                approval: approval?.details || null,
                 user_message_count: userMessages.length,
                 last_user_task_id: lastUserTaskId,
                 reply_count: replyCount,

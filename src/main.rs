@@ -780,6 +780,43 @@ async fn run_main() {
                     )
                     .await
                 }
+                TaskAction::Approval {
+                    task_id,
+                    port,
+                    allow_once,
+                    deny,
+                } => {
+                    let (card, action) = match (allow_once, deny) {
+                        (Some(card), None) => (card, "allow_once"),
+                        (None, Some(card)) => (card, "deny"),
+                        _ => unreachable!("clap requires one approval decision"),
+                    };
+                    let request = serde_json::json!({"card_id":card,"action":action});
+                    match gemlatch::local_http::post_json::<serde_json::Value>(
+                        port,
+                        &format!("/local/tasks/{task_id}/approval"),
+                        &request,
+                        std::time::Duration::from_secs(12),
+                    )
+                    .await
+                    {
+                        Ok(receipt) => {
+                            println!("{receipt}");
+                            if matches!(
+                                receipt["approval"]["outcome"].as_str(),
+                                Some("allow_once_clicked" | "deny_clicked")
+                            ) {
+                                0
+                            } else {
+                                1
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!("gemlatch task approval: {error}");
+                            1
+                        }
+                    }
+                }
                 TaskAction::ResumeAcceptance {
                     task_id,
                     port,

@@ -194,6 +194,8 @@ pub async fn observe_interrupted_task(
                             generating: page.generating,
                             user_in_control: false,
                             model: page.web_model,
+                            approval_waiting: page.approval_card_visible,
+                            approval: None,
                         },
                     );
                     let result = snapshot

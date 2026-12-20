@@ -1823,8 +1823,191 @@ fn valid_batch_token(token: &str) -> bool {
     token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovalRequest {
+    card_id: String,
+    action: gemlatch::task_bus::ApprovalAction,
+}
+
+async fn decide_task_approval(
+    State(state): State<LocalAppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(request): Json<ApprovalRequest>,
+) -> HttpResult<Json<Value>> {
+    use gemlatch::task_bus::{ApprovalAction, DispatchPhase};
+
+    gemlatch::runtime_state::validate_task_id(&id)
+        .map_err(|_| workspace_conflict("invalid task ID"))?;
+    if request.card_id.len() != 36
+        || !request
+            .card_id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+    {
+        return Err(workspace_conflict("invalid approval card ID"));
+    }
+    let _switch = state.manager.switch_lock.lock().await;
+    let bus = state
+        .server
+        .task_bus()
+        .ok_or_else(|| internal("task bus unavailable"))?;
+    let snapshot = bus.get_task(&id).map_err(workspace_conflict)?;
+    let task = &snapshot.task;
+    if let Some(result) = task
+        .approval_decisions
+        .iter()
+        .find(|item| item.card_id == request.card_id)
+    {
+        if result.action != request.action {
+            return Err(workspace_conflict(
+                "a different decision is already recorded for this card",
+            ));
+        }
+        return Ok(Json(json!({"task_id":id,"approval":result})));
+    }
+    if task.status.is_terminal()
+        || task.worker_interrupted
+        || task.claimed_at.is_none()
+        || task.dispatch_phase != Some(DispatchPhase::Sent)
+        || task.acceptance_pending.is_some()
+    {
+        return Err(workspace_conflict(
+            "the original task is no longer eligible for approval",
+        ));
+    }
+    let approval = task
+        .browser_observation
+        .as_ref()
+        .filter(|browser| browser.approval_waiting && !browser.user_in_control)
+        .and_then(|browser| browser.approval.as_ref())
+        .filter(|approval| approval.card.card_id == request.card_id)
+        .ok_or_else(|| {
+            workspace_conflict("this approval is no longer waiting on the original page")
+        })?;
+    if snapshot.mcp_heartbeat.in_flight_calls != 0
+        || snapshot.mcp_heartbeat.acceptance_in_flight != 0
+        || snapshot.mcp_heartbeat.completed_calls != approval.completed_calls
+    {
+        return Err(workspace_conflict(
+            "tool activity changed since the approval was observed",
+        ));
+    }
+    let action = match request.action {
+        ApprovalAction::AllowOnce => "allow_once",
+        ApprovalAction::Deny => "deny",
+    };
+    if !approval.card.options.iter().any(|option| option == action) {
+        return Err(workspace_conflict(
+            "requested decision is absent from the approval card",
+        ));
+    }
+    let runtime = state.manager.runtime()?;
+    let lease = runtime
+        .lease_for(&id)
+        .map_err(internal)?
+        .filter(|lease| {
+            lease.expires_at > gemlatch::clock::Utc::now() && lease.worker_pid.is_some()
+        })
+        .ok_or_else(|| {
+            workspace_conflict("original managed workspace lease is missing or expired")
+        })?;
+    let health = runtime.worker_health_for(&id).map_err(internal)?;
+    if !lease.worker_pid.is_some_and(|pid| {
+        worker_may_be_alive(
+            pid,
+            health
+                .as_ref()
+                .and_then(|health| health.process_identity.as_deref()),
+        )
+    }) {
+        return Err(workspace_conflict(
+            "original browser worker is no longer live",
+        ));
+    }
+    let tools = state
+        .manager
+        .task_tools
+        .read()
+        .expect("task_tools lock")
+        .get(&id)
+        .cloned()
+        .unwrap_or_else(|| state.manager.current_tools());
+    if tools.root() != lease.active_root || task.execution_root.as_deref() != Some(tools.root()) {
+        return Err(workspace_conflict("original workspace binding changed"));
+    }
+    let (space, target) = approval
+        .target_id
+        .strip_prefix("ego://")
+        .and_then(|binding| binding.rsplit_once('/'))
+        .ok_or_else(|| workspace_conflict("CLI approval requires a bound ego tab"))?;
+    let binding = task
+        .browser_recovery
+        .as_ref()
+        .filter(|binding| binding.ego_space.as_deref() == Some(space))
+        .ok_or_else(|| workspace_conflict("original browser binding changed"))?;
+    if !approval
+        .url
+        .strip_prefix("https://gemini.google.com/app/")
+        .and_then(|tail| tail.split(['?', '#']).next())
+        .is_some_and(|path| {
+            !path.is_empty()
+                && path
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
+    {
+        return Err(workspace_conflict(
+            "approval is not on the original Gemini conversation URL",
+        ));
+    }
+    if !bus
+        .reserve_approval(&id, approval, request.action)
+        .map_err(workspace_conflict)?
+    {
+        return Err(workspace_conflict("the approval was already reserved"));
+    }
+    let fresh = bus.get_task(&id).map_err(workspace_conflict)?;
+    if fresh.task.status.is_terminal()
+        || fresh.mcp_heartbeat.in_flight_calls != 0
+        || fresh.mcp_heartbeat.completed_calls != approval.completed_calls
+    {
+        bus.record_approval_outcome(&id, &request.card_id, "activity_changed")
+            .map_err(internal)?;
+        return Err(workspace_conflict(
+            "task or tool activity changed before the decision",
+        ));
+    }
+    let expected = json!({"url":approval.url,"task_id":id,"card_id":request.card_id,
+                          "tool":approval.card.tool,"action":action});
+    let expression = gemlatch::gemini_dom::approval_decision_script(&binding.selectors, &expected);
+    let result = gemlatch::ego_bridge::run_state_in_space(
+        space,
+        "decideApproval",
+        json!({"targetId":target,"url":approval.url,"expression":expression}),
+        Duration::from_secs(8),
+    )
+    .await;
+    let outcome = match result
+        .as_ref()
+        .ok()
+        .and_then(|result| result["decision"].as_str())
+    {
+        Some("clicked") if request.action == ApprovalAction::AllowOnce => "allow_once_clicked",
+        Some("clicked") => "deny_clicked",
+        Some("target_or_card_changed" | "option_missing") => "approval_changed",
+        _ => "unconfirmed",
+    };
+    bus.record_approval_outcome(&id, &request.card_id, outcome)
+        .map_err(internal)?;
+    Ok(Json(json!({"task_id": id,"approval": {
+        "card_id":request.card_id,"action":request.action,"outcome":outcome
+    }})))
+}
+
 pub(super) fn routes() -> Router<LocalAppState> {
     Router::new()
+        .route("/local/tasks/{id}/approval", post(decide_task_approval))
         .route(
             "/local/models/quota",
             get(|State(state): State<LocalAppState>, Query(query): Query<QuotaQuery>| async move {

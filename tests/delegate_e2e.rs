@@ -157,6 +157,7 @@ enum MockMode {
     LoginRedirect,
     RateLimited,
     ApprovalCard,
+    OneTimeApproval(Arc<std::sync::atomic::AtomicBool>),
     TimeoutGenerating,
     PreviousGenerating,
     ContinueModeUnknown,
@@ -248,6 +249,11 @@ async fn respond_to_task(
         });
         let applied = mcp_post_resp(gw_port, key, &patch.to_string()).await;
         assert!(applied.contains("[SNAPSHOT]"), "{applied}");
+    }
+    if let MockMode::OneTimeApproval(ref allowed) = mode {
+        while !allowed.load(std::sync::atomic::Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
     let done_body = json!({
         "jsonrpc": "2.0", "id": 2, "method": "tools/call",
@@ -467,6 +473,7 @@ async fn spawn_mock_chrome(
                                             | MockMode::CrossReviewBlocker
                                             | MockMode::CrossReviewApprovalCard
                                             | MockMode::ApprovalCard
+                                            | MockMode::OneTimeApproval(_)
                                             | MockMode::NonceReply { .. }
                                     )
                                 {
@@ -548,6 +555,11 @@ async fn spawn_mock_chrome(
                                     // slow runner can observe an approval card with no reply text yet.
                                     approval_detected = true;
                                 }
+                            }
+                            if let MockMode::OneTimeApproval(ref allowed) = mode {
+                                approval_detected = send_clicked
+                                    && post_send_probes > 1
+                                    && !allowed.load(std::sync::atomic::Ordering::Acquire);
                             }
                             if expr.contains("loginRedirect") {
                                 editor_probes += 1;
@@ -658,6 +670,11 @@ async fn spawn_mock_chrome(
                                     "send_enabled": !matches!(mode, MockMode::PreviousGenerating),
                                     "generating": matches!(mode, MockMode::PreviousGenerating) || (send_clicked && matches!(mode, MockMode::TimeoutGenerating)),
                                     "approval_card_visible": approval_detected,
+                                    "approval": (approval_detected && matches!(mode, MockMode::OneTimeApproval(_))).then(|| json!({
+                                        "card_id":"5560643e-04ff-4040-b2bf-1552acc2bf93",
+                                        "tool":"shell_exec","visible_scope":"fixture only",
+                                        "options":["allow_once","deny","always_allow"]
+                                    })),
                                     "reply_count": if matches!(mode, MockMode::ReceiptFromOriginalMessage { .. }) { 1 } else { reply_count },
                                     "last_user_task_id": if let MockMode::ReceiptFromOriginalMessage { task_id } = &mode {
                                         let pattern = expr.lines().find_map(|line| {
@@ -1481,6 +1498,53 @@ async fn delegate_new_chat_continue_markdown_and_selectors_work() {
     );
     assert!(String::from_utf8_lossy(&out2.stdout).contains("## GemLatch Delegate Report"));
     assert!(!inserted.lock().unwrap().iter().any(|s| s == "@"));
+}
+
+#[tokio::test]
+async fn a_bound_approval_waits_and_finishes_on_the_original_task() {
+    let gateway = GatewayGuard::spawn(true).await;
+    let allowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (cdp_port, _) = spawn_mock_chrome(
+        gateway.port,
+        gateway.key.clone(),
+        MockMode::OneTimeApproval(allowed.clone()),
+    )
+    .await;
+    let port = gateway.port;
+    let execution = tokio::spawn(run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "Approval fixture".into(),
+        "--port".into(),
+        port.to_string(),
+        "--cdp-port".into(),
+        cdp_port.to_string(),
+        "--timeout-sec".into(),
+        "20".into(),
+    ]));
+    let end = Instant::now() + Duration::from_secs(12);
+    let id = loop {
+        if let Some(id) = gateway.active_task_id().await {
+            let task: Value = get_json(port, &format!("/local/tasks/{id}"), Duration::from_secs(2))
+                .await
+                .unwrap();
+            if task["activity"] == "approval_waiting" {
+                assert_eq!(
+                    task["task"]["browser_observation"]["approval"]["card"]["tool"],
+                    "shell_exec"
+                );
+                assert!(task["task"]["completed_at"].is_null());
+                break id;
+            }
+        }
+        assert!(Instant::now() < end, "waiting approval was not exposed");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    allowed.store(true, std::sync::atomic::Ordering::Release);
+    let out = execution.await.unwrap();
+    let report = cli_json(&out, 0);
+    assert_eq!(report["task_id"], id);
+    assert_eq!(report["status"], "completed");
 }
 
 #[tokio::test]

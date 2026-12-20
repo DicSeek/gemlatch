@@ -450,6 +450,75 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires a real local ego browser"]
+    async fn live_exact_approval_clicks_only_once() {
+        use crate::gemini_dom::{DomSelectors, approval_decision_script, page_probe_script};
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path().join("approval-fixture.html");
+        std::fs::write(&fixture, r#"<!doctype html><meta charset="utf-8">
+          <title>GemLatch approval fixture</title>
+          <user-query>Please work on task_id="t_aa1122"</user-query>
+          <remy-confirmation-card-v2 style="display:block">
+            <h2>Let Gemini use shell exec?</h2>
+            <div>Harmless local fixture</div>
+            <button>Don't allow</button>
+            <button id="once">Allow once</button>
+            <button>Always allow</button>
+          </remy-confirmation-card-v2>
+          <script>
+            let count = 0;
+            document.querySelector('#once').onclick = () => {
+              document.body.dataset.clicks = String(++count);
+              document.querySelector('remy-confirmation-card-v2').innerHTML = '<p>You said Allow once</p>';
+            };
+          </script>"#).unwrap();
+        let url = file_url(&fixture);
+        let space = format!("GemLatch approval fixture {}", std::process::id());
+        let timeout = Duration::from_secs(8);
+        let test = async {
+            let tab = run_state_in_space(&space, "open", json!({"url":url}), timeout).await?;
+            let target = tab["targetId"].as_str().ok_or("QA target missing")?;
+            let selectors = DomSelectors::default();
+            let observation = run_state_in_space(&space, "eval", json!({
+                "targetId":target,"expr":page_probe_script(&selectors, false)
+            }), timeout).await?;
+            let probe = &observation["value"];
+            let card_id = probe["approval"]["card_id"].as_str().ok_or("approval card missing")?;
+            let decision = |task_id: &str, action: &str| approval_decision_script(&selectors,
+                &json!({"url":url,"task_id":task_id,"card_id":card_id,"tool":"shell_exec","action":action}));
+            for (task_id, action, expected) in [
+                ("t_bb0000", "allow_once", "target_or_card_changed"),
+                ("t_aa1122", "always_allow", "target_or_card_changed"),
+                ("t_aa1122", "allow_once", "clicked"),
+                ("t_aa1122", "allow_once", "target_or_card_changed"),
+            ] {
+                let result = run_state_in_space(&space, "decideApproval", json!({
+                    "targetId":target,"url":url,"expression":decision(task_id, action)
+                }), timeout).await?;
+                if result["decision"] != expected {
+                    return Err(format!("unexpected approval receipt: {result}"));
+                }
+            }
+            let result = run_state_in_space(&space, "eval", json!({
+                "targetId":target,"expr":"document.body.dataset.clicks"
+            }), timeout).await?;
+            if result["value"] != "1" { return Err(format!("unexpected click count: {result}")); }
+            Ok::<(), String>(())
+        }.await;
+        if let Some(exe) = find_ego_browser_cli() {
+            let name = serde_json::to_string(&space).unwrap();
+            let cleanup = format!(
+                "const s=(await listTaskSpaces()).find(x=>x.name==={name}); if(s?.ownership===\"agent\") await (await useTaskSpace(s.name)).finish({{keep:[]}});"
+            );
+            let mut command = tokio::process::Command::new(exe);
+            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+            let _ = command.args(["nodejs", "-e", &cleanup]).output().await;
+        }
+        test.unwrap();
+    }
+
     #[test]
     fn file_url_encodes_spaces_and_keeps_drive_colon() {
         let url = file_url(Path::new(

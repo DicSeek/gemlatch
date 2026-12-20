@@ -230,6 +230,32 @@ pub struct BrowserObservation {
     pub generating: bool,
     pub user_in_control: bool,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approval_waiting: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<PendingApproval>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingApproval {
+    pub card: crate::gemini_dom::ApprovalCard,
+    pub target_id: String,
+    pub url: String,
+    pub completed_calls: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalAction {
+    AllowOnce,
+    Deny,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalDecision {
+    pub card_id: String,
+    pub action: ApprovalAction,
+    pub outcome: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -255,6 +281,8 @@ pub struct TaskRecord {
     pub recovered_chat_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser_observation: Option<BrowserObservation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approval_decisions: Vec<ApprovalDecision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_root: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -455,6 +483,9 @@ impl TaskSnapshot {
         if let Some(browser) = &self.task.browser_observation {
             if browser.user_in_control {
                 return "user_in_control";
+            }
+            if browser.approval_waiting {
+                return "approval_waiting";
             }
             if browser.generating {
                 return "generating";
@@ -999,6 +1030,7 @@ impl TaskBus {
             browser_recovery: None,
             recovered_chat_url: None,
             browser_observation: None,
+            approval_decisions: Vec::new(),
             execution_root: Some(sandbox.root().to_path_buf()),
             instructions: Vec::new(),
             prompt_redactions,
@@ -1120,6 +1152,7 @@ impl TaskBus {
             record.seq = guard.seq.saturating_add(1);
             record.dispatch_phase = guard.data.tasks[index].dispatch_phase;
             record.browser_observation = guard.data.tasks[index].browser_observation.clone();
+            record.approval_decisions = guard.data.tasks[index].approval_decisions.clone();
             next.tasks[index] = record;
             let seq = guard.seq.saturating_add(1);
             drop(guard);
@@ -1464,14 +1497,7 @@ impl TaskBus {
             return self.archived(task_id).map(|record| (record, false));
         };
         let current = next_data.tasks[index].status;
-        // A browser confirmation card can be observed concurrently with an MCP report.
-        let approval_override = req.approval_card
-            && req.status == TaskStatus::NeedsHuman
-            && !matches!(
-                current,
-                TaskStatus::NeedsHuman | TaskStatus::Cancelled | TaskStatus::TimedOut
-            );
-        if current.is_terminal() && !approval_override {
+        if current.is_terminal() {
             return Ok((next_data.tasks[index].clone(), false));
         }
         let timestamp = now();
@@ -1874,12 +1900,78 @@ impl TaskBus {
         observation.model = observation.model.map(|model| {
             truncate_utf8(&self.redactor().redact(TextKind::Source, &model), 128, "…")
         });
+        if let Some(approval) = &mut observation.approval {
+            approval.card.visible_scope = approval.card.visible_scope.as_deref().map(|scope| {
+                truncate_utf8(&self.redactor().redact(TextKind::Source, scope), 240, "…")
+            });
+        }
         self.update_task_observation(task_id, |task| {
             if task.status.is_terminal() || task.browser_observation.as_ref() == Some(&observation)
             {
                 return Ok(false);
             }
             task.browser_observation = Some(observation);
+            Ok(true)
+        })
+    }
+
+    pub fn reserve_approval(
+        &self,
+        task_id: &str,
+        pending: &PendingApproval,
+        action: ApprovalAction,
+    ) -> Result<bool, TaskBusError> {
+        let mut reserved = false;
+        self.update_task_observation(task_id, |task| {
+            if task
+                .approval_decisions
+                .iter()
+                .any(|decision| decision.card_id == pending.card.card_id)
+            {
+                return Ok(false);
+            }
+            if task.status.is_terminal()
+                || task.claimed_at.is_none()
+                || task.worker_interrupted
+                || task.acceptance_pending.is_some()
+                || task.dispatch_phase != Some(DispatchPhase::Sent)
+                || task.approval_decisions.len() >= 32
+                || task
+                    .browser_observation
+                    .as_ref()
+                    .and_then(|browser| browser.approval.as_ref())
+                    != Some(pending)
+            {
+                return Err(TaskBusError::Conflict(
+                    "approval no longer belongs to an active task".into(),
+                ));
+            }
+            task.approval_decisions.push(ApprovalDecision {
+                card_id: pending.card.card_id.clone(),
+                action,
+                outcome: "reserved".into(),
+            });
+            reserved = true;
+            Ok(true)
+        })?;
+        Ok(reserved)
+    }
+
+    pub fn record_approval_outcome(
+        &self,
+        task_id: &str,
+        card_id: &str,
+        outcome: &str,
+    ) -> Result<(), TaskBusError> {
+        self.update_task_observation(task_id, |task| {
+            let Some(decision) = task
+                .approval_decisions
+                .iter_mut()
+                .find(|decision| decision.card_id == card_id && decision.outcome == "reserved")
+            else {
+                return Ok(false);
+            };
+            decision.outcome = outcome.to_owned();
             Ok(true)
         })
     }
@@ -2327,7 +2419,77 @@ mod tests {
     }
 
     #[test]
-    fn detected_approval_card_overrides_a_concurrent_completion() {
+    fn one_time_approval_survives_restart_and_cannot_reopen_terminal_task() {
+        let temp = tempdir().unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+        let id = bus.submit_task(sample_req("Build", false)).unwrap().task_id;
+        for phase in [
+            DispatchPhase::Preparing,
+            DispatchPhase::Sending,
+            DispatchPhase::Sent,
+        ] {
+            bus.record_dispatch_phase(&id, phase).unwrap();
+        }
+        bus.claim_pending_task(Some(&id)).unwrap();
+        let pending = PendingApproval {
+            card: crate::gemini_dom::ApprovalCard {
+                card_id: "5560643e-04ff-4040-b2bf-1552acc2bf93".into(),
+                tool: "shell_exec".into(),
+                visible_scope: Some("fixture".into()),
+                options: vec!["allow_once".into(), "deny".into(), "always_allow".into()],
+            },
+            target_id: "ego://fixture/target".into(),
+            url: "https://gemini.google.com/app/fixture".into(),
+            completed_calls: 0,
+        };
+        bus.record_browser_observation(
+            &id,
+            BrowserObservation {
+                generating: false,
+                user_in_control: false,
+                model: None,
+                approval_waiting: true,
+                approval: Some(pending.clone()),
+            },
+        )
+        .unwrap();
+        assert_eq!(bus.get_task(&id).unwrap().activity(), "approval_waiting");
+        assert!(
+            bus.reserve_approval(&id, &pending, ApprovalAction::AllowOnce)
+                .unwrap()
+        );
+        drop(bus);
+        let bus = TaskBus::load(temp.path()).unwrap();
+        assert!(
+            !bus.reserve_approval(&id, &pending, ApprovalAction::AllowOnce)
+                .unwrap()
+        );
+        assert!(
+            !bus.reserve_approval(&id, &pending, ApprovalAction::Deny)
+                .unwrap()
+        );
+        assert_eq!(
+            bus.get_task(&id).unwrap().task.approval_decisions[0].outcome,
+            "reserved"
+        );
+        bus.record_approval_outcome(&id, &pending.card.card_id, "allow_once_clicked")
+            .unwrap();
+        bus.finalize_task(
+            &id,
+            serde_json::from_str(r#"{"status":"timed_out"}"#).unwrap(),
+        )
+        .unwrap();
+        let mut stale = pending;
+        stale.card.card_id = "new-card".into();
+        assert!(
+            bus.reserve_approval(&id, &stale, ApprovalAction::AllowOnce)
+                .is_err()
+        );
+        assert_eq!(bus.get_task(&id).unwrap().task.status, TaskStatus::TimedOut);
+    }
+
+    #[test]
+    fn approval_card_cannot_overwrite_concurrent_completion() {
         let temp = tempdir().unwrap();
         let bus = TaskBus::load(temp.path()).unwrap();
         let id = bus.submit_task(sample_req("Build", false)).unwrap().task_id;
@@ -2336,9 +2498,9 @@ mod tests {
             (r#"{"status":"needs_human"}"#, TaskStatus::Completed),
             (
                 r#"{"status":"needs_human","approval_card":true,"summary":"Allow/Deny card"}"#,
-                TaskStatus::NeedsHuman,
+                TaskStatus::Completed,
             ),
-            (r#"{"status":"completed"}"#, TaskStatus::NeedsHuman),
+            (r#"{"status":"completed"}"#, TaskStatus::Completed),
         ] {
             let finalized = bus
                 .finalize_task(&id, serde_json::from_str(request).unwrap())
@@ -2761,7 +2923,7 @@ mod tests {
             0
         );
 
-        // Non-last task finalization + approval_override works even when another task is last.
+        // Non-last task finalization works even when another task is last.
         let (done_a, changed_a) = bus
             .finalize_with_transition(
                 &task_a.task_id,
@@ -2776,8 +2938,8 @@ mod tests {
                 serde_json::from_str(r#"{"status":"needs_human","approval_card":true}"#).unwrap(),
             )
             .unwrap();
-        assert!(changed_override);
-        assert_eq!(override_a.status, TaskStatus::NeedsHuman);
+        assert!(!changed_override);
+        assert_eq!(override_a.status, TaskStatus::Completed);
 
         // Cancel remaining task B.
         let (cancelled_b, changed_b) = bus.cancel_with_transition(&task_b.task_id).unwrap();

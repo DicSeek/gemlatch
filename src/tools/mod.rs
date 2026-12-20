@@ -46,7 +46,7 @@ pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked too
 #[cfg(not(windows))]
 pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked tools for a local Rust/TypeScript workspace. Start with workspace_snapshot or code_outline, then code_search and batch_read. Follow BATCH_READ_TRUNCATION JSON remaining line ranges for continuation; read-only output defaults to 96 KiB (configurable). Use git_diff for full per-file working-tree/staged/base-ref patches. Combine edits into safe_patch with verify='cargo_check' for Rust; rollback_last only undoes snapshotted patches, NOT commands. scoped_exec remains a no-shell allowlist. shell_exec is unrestricted OS shell access (Linux/Unix: sh default, powershell via pwsh optional), not a sandbox: obtain approval, avoid secrets in commands (logged locally), and inspect exit_code/timed_out/cancelled and the retained output tail.";
 
-pub const DELEGATE_INSTRUCTIONS: &str = " Delegation mode is enabled: worker sessions call get_pending_task and report_task_done. Pass the exact active task_id on every safe_patch, rollback_last, scoped_exec and shell_exec call, including single-task mode. Local host clients may orchestrate with batch_submit, batch_status, batch_wait, and batch_cancel; batch orchestration tools are hidden from Gemini Web origins.";
+pub const DELEGATE_INSTRUCTIONS: &str = " Delegation mode is enabled: worker sessions call get_pending_task and report_task_done. Pass the exact active task_id on every tool call, including read-only tools and single-task mode. Local host clients may orchestrate with batch_submit, batch_status, batch_wait, and batch_cancel; batch orchestration tools are hidden from Gemini Web origins.";
 
 pub const WEB_LEAD_INSTRUCTIONS: &str = " You are the Web Lead orchestrator (NOT a swarm worker). Never claim tasks. Read-only code tools work directly on the main repo even while a swarm is active, or pass an active worker task_id to read-only inspect that worker's isolated worktree. Dispatch parallel or single subtasks via batch_submit (always isolated; pass workspace_root to target another repo without switching the gateway root). Use batch_list to discover active/recent batches, and batch_wait with wake_on=\"terminal\" (default) to avoid empty wakeups; it uses MCP Progress heartbeats for waits up to 90s when supported and otherwise falls back to 14s. Yield back to the user whenever recommended_next_action == \"yield_to_user\". Use workspace_switch only when idle if changing the default root is explicitly needed.";
 
@@ -77,7 +77,7 @@ fn inject_task_id_property(schema: &mut serde_json::Value) {
             props_obj.entry("task_id").or_insert_with(|| {
                 serde_json::json!({
                     "type": ["string", "null"],
-                    "description": "Delegated task ID for concurrent/swarm routing, for example task_id=\"task_20261215_000001_aabbcc\". Required on all delegated worker write and command calls, and on every worker call in concurrent mode."
+                    "description": "Delegated task ID for concurrent/swarm routing, for example task_id=\"task_20261215_000001_aabbcc\". Required on every delegated worker tool call, including read-only tools."
                 })
             });
         }
@@ -904,12 +904,12 @@ impl McpServer {
         let default_core = self.core();
         let bus = default_core.task_bus();
         if role == RequestRole::Worker
-            && is_mutation
+            && (is_mutation || is_read_only || is_delegate_tool)
             && bus.is_some()
             && requested_task_id.is_none()
         {
             let output = ToolOutput::failure(
-                "task_id is required for delegated worker writes and commands. Pass the exact active task ID from the trigger prompt.",
+                "task_id is required for delegated worker tools. Pass the exact active task ID from the trigger prompt.",
                 uses_json,
             );
             return Ok(output.into_result().into());
@@ -929,7 +929,7 @@ impl McpServer {
                             .cloned()
                         {
                             bound
-                        } else if explicit_required || is_mutation && bus.is_some() {
+                        } else if bus.is_some() {
                             match bus.as_ref().and_then(|b| b.get_task(tid).ok()) {
                                 None => {
                                     let out = ToolOutput::failure(
@@ -957,6 +957,14 @@ impl McpServer {
                                             &format!(
                                                 "isolated workspace for task '{tid}' is not registered or no longer active"
                                             ),
+                                            uses_json,
+                                        );
+                                        return Ok(out.into_result().into());
+                                    } else if snap.task.execution_root.as_deref()
+                                        != Some(default_core.root())
+                                    {
+                                        let out = ToolOutput::failure(
+                                            "task is bound to a different workspace",
                                             uses_json,
                                         );
                                         return Ok(out.into_result().into());
@@ -1080,19 +1088,29 @@ impl McpServer {
                                 .cloned()
                             {
                                 (bound, true, false)
-                            } else if explicit_required {
+                            } else if bus.is_some() {
                                 let msg = match bus.as_ref().and_then(|b| b.get_task(tid).ok()) {
                                     None => format!("unknown task_id '{tid}'"),
                                     Some(snap) if snap.task.status.is_terminal() => format!(
                                         "task '{tid}' is already finalized with status {:?}",
                                         snap.task.status
                                     ),
+                                    Some(snap)
+                                        if snap.task.isolation_branch.is_none()
+                                            && snap.task.execution_root.as_deref()
+                                                == Some(default_core.root()) =>
+                                    {
+                                        String::new()
+                                    }
                                     Some(_) => format!(
                                         "isolated workspace for task '{tid}' is not registered or no longer active"
                                     ),
                                 };
-                                let out = ToolOutput::failure(&msg, uses_json);
-                                return Ok(out.into_result().into());
+                                if !msg.is_empty() {
+                                    let out = ToolOutput::failure(&msg, uses_json);
+                                    return Ok(out.into_result().into());
+                                }
+                                (default_core, true, false)
                             } else {
                                 (default_core, true, false)
                             }
