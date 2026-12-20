@@ -32,6 +32,7 @@ strip = true
 lto = "thin"
 
 [dependencies]
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 axum = "0.8.9"
 base64 = "0.23.1"
 jiff = "1.0.3"

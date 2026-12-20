@@ -148,6 +148,7 @@ enum MockMode {
     FallbackModelAlreadyActiveHydrogen,
     RedirectToSpecificChat,
     SwitchChatToTask,
+    LocalizedModelMenu,
     CrossReviewApprove,
     CrossReviewBlocker,
     CrossReviewApprovalCard,
@@ -597,6 +598,7 @@ async fn spawn_mock_chrome(
                                         json!(if switched_to_task { "task" } else { "chat" }),
                                         json!("Hydrogen"),
                                     ),
+                                    MockMode::LocalizedModelMenu => (json!("task"), json!("氦")),
                                     MockMode::NormalTaskHydrogen => {
                                         (json!("task"), json!("Hydrogen"))
                                     }
@@ -711,6 +713,11 @@ async fn spawn_mock_chrome(
                             {
                                 match &mode {
                                     MockMode::FallbackModelPro => json!(["Neon", "Pro", "Flash"]),
+                                    MockMode::LocalizedModelMenu => json!([
+                                        {"label": "程式碼和複雜工作 Carbon", "disabled": true, "requires_upgrade": true},
+                                        {"label": "更深入的分析 Neon", "disabled": false},
+                                        {"label": "日常幫助 氦", "disabled": false}
+                                    ]),
                                     MockMode::FallbackModelCarbonDisabledNeon => json!([
                                         {"label": "Code & complex work 4 Carbon", "disabled": true},
                                         {"label": "Neon", "disabled": false},
