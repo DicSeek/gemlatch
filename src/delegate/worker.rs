@@ -9,7 +9,7 @@ use tokio::time::Instant;
 use crate::gemini_dom::web_model_matches;
 use crate::local_http::{LocalHttpError, get_json, post_json};
 use crate::runtime_state::{normalize_model, validate_task_id};
-use crate::task_bus::TaskStatus;
+use crate::task_bus::{DispatchPhase, TaskStatus};
 
 use super::report::emit_report;
 use super::session::{TaskEnvelope, classify_http_error};
@@ -169,7 +169,7 @@ pub(super) fn transient(error: &LocalHttpError) -> bool {
     )
 }
 
-async fn refresh_worker(port: u16, id: &str) -> Result<(), DelegateError> {
+async fn refresh_worker(port: u16, id: &str) -> Result<(), LocalHttpError> {
     let path = format!("/local/tasks/{id}/worker");
     let body = json!({"pid":std::process::id()});
     let mut result = post_json::<Value>(port, &path, &body, Duration::from_secs(4)).await;
@@ -180,16 +180,16 @@ async fn refresh_worker(port: u16, id: &str) -> Result<(), DelegateError> {
         tokio::time::sleep(Duration::from_millis(delay)).await;
         result = post_json(port, &path, &body, Duration::from_secs(4)).await;
     }
-    result
-        .map(drop)
-        .map_err(|e| classify_http_error(&e, "managed worker heartbeat"))
+    result.map(drop)
 }
 
 async fn monitor_worker(port: u16, id: &str) -> DelegateError {
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
-        if let Err(error) = refresh_worker(port, id).await {
-            return error;
+        if let Err(error) = refresh_worker(port, id).await
+            && !transient(&error)
+        {
+            return classify_http_error(&error, "managed worker heartbeat");
         }
         if let Ok(env) =
             get_json::<TaskEnvelope>(port, &format!("/local/tasks/{id}"), Duration::from_secs(3))
@@ -211,7 +211,41 @@ async fn finish(prepared: PreparedDelegate) -> Result<DelegateReport, DelegateEr
     let port = prepared.opts.port;
     let id = prepared.submitted.task_id.clone();
     let override_path = prepared.opts.report_path.clone();
-    refresh_worker(port, &id).await?;
+    if let Err(error) = refresh_worker(port, &id).await {
+        // Submission already returned an ID. Reconcile that task without
+        // creating a replacement or treating a heartbeat as a send receipt.
+        let snapshot =
+            get_json::<TaskEnvelope>(port, &format!("/local/tasks/{id}"), Duration::from_secs(4))
+                .await
+                .ok();
+        if let Some(report) = snapshot.as_ref().and_then(|s| s.delegate_report.clone()) {
+            return Ok(report);
+        }
+        if let Some(snapshot) = &snapshot
+            && snapshot.task.status.is_terminal()
+        {
+            return Ok(DelegateReport::from_task(&snapshot.task));
+        }
+        let send_phase = match snapshot.as_ref().and_then(|s| s.task.dispatch_phase) {
+            Some(DispatchPhase::Sent) => "sent",
+            Some(DispatchPhase::Sending | DispatchPhase::SendStateUnknown) => "send_state_unknown",
+            _ if snapshot.is_some() => "not_sent",
+            _ => "send_state_unknown",
+        };
+        return Ok(DelegateReport {
+            task_id: id.clone(),
+            status: snapshot
+                .as_ref()
+                .map_or(TaskStatus::Pending, |s| s.task.status),
+            exit_code: EXIT_TIMED_OUT,
+            exit_reason: "recovery_pending".into(),
+            send_phase: Some(send_phase.into()),
+            summary: format!(
+                "Gateway accepted task {id}, but its worker could not confirm registration ({error}). This caller did not send a browser message. Use gemlatch task status {id} or gemlatch wait {id} to check the original task before retrying."
+            ),
+            ..Default::default()
+        });
+    }
     let mut execution = Box::pin(execute_prepared(prepared));
     let outcome = tokio::select! {
         result=&mut execution=>result,

@@ -49,6 +49,7 @@ pub(super) struct WorkspaceManager {
     >,
     pub(super) current: Arc<std::sync::RwLock<Arc<AgentTools>>>,
     pub(super) task_tools: gemlatch::tools::TaskToolsRegistry,
+    pub(super) submit_lock: tokio::sync::Mutex<()>,
     pub(super) switch_lock: tokio::sync::Mutex<()>,
     pub(super) allowlist_path: PathBuf,
     pub(super) key_file_path: PathBuf,

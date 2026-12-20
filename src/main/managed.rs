@@ -235,7 +235,8 @@ impl WorkspaceManager {
         } else {
             tokio::time::Instant::now()
         };
-        let (_switch, current, bus, batch_checkpoint) = loop {
+        let (_submit, switch, current, bus, batch_checkpoint) = loop {
+            let submit = self.submit_lock.lock().await;
             let switch = self.switch_lock.lock().await;
             let current = self.current_tools();
             let bus = current.task_bus().ok_or_else(|| {
@@ -286,6 +287,7 @@ impl WorkspaceManager {
                 let active = bus.active_task_count();
                 if active >= limit {
                     drop(switch);
+                    drop(submit);
                     if !req.wait_for_global_slot || tokio::time::Instant::now() >= slot_deadline {
                         if req.wait_for_global_slot {
                             return Err((
@@ -317,7 +319,7 @@ impl WorkspaceManager {
                     continue;
                 }
             }
-            break (switch, current, bus, batch_checkpoint);
+            break (submit, switch, current, bus, batch_checkpoint);
         };
         let is_read_only = req.template.is_some_and(TaskTemplate::is_read_only);
         let effective_root = if let Some(expected) = &req.workspace_root {
@@ -459,10 +461,25 @@ impl WorkspaceManager {
                 .await
                 .map_err(|e| error(StatusCode::BAD_REQUEST, "invalid_isolation", e))?;
             runtime.set_lease_for(&lease).map_err(internal)?;
-            let mut created = false;
+            // The durable lease pins the workspace while Git checks out files.
+            // Keep admission serialized, but let existing workers renew their leases.
+            drop(switch);
+            let checkout = worktree::create(&lease, runtime).await;
+            let _switch = self.switch_lock.lock().await;
+            let created = checkout.is_ok();
             let prepared = async {
-                worktree::create(&lease, runtime).await.map_err(internal)?;
-                created = true;
+                checkout.map_err(internal)?;
+                if let Some(batch_id) = req.batch_id.as_deref() {
+                    let batch = runtime
+                        .batch_progress(batch_id)
+                        .map_err(internal)?
+                        .ok_or_else(|| workspace_conflict("batch checkpoint not found"))?;
+                    if batch.status != "running" || batch.paused_reason.is_some() {
+                        return Err(workspace_conflict(format!(
+                            "batch '{batch_id}' stopped while preparing its worktree"
+                        )));
+                    }
+                }
                 worktree::validate_checkout(&lease).map_err(internal)?;
                 if let Some(isolation) = lease.isolation.as_mut() {
                     isolation.worktree_prepare_ms =
@@ -899,6 +916,13 @@ impl WorkspaceManager {
                         };
                         observers.retain(|_, observer| !observer.is_finished());
                         for lease in leases {
+                            // The submission owns any pre-publication lease during checkout.
+                            if manager.submit_lock.try_lock().is_err()
+                                && manager.current_tools().task_bus().is_some_and(|bus|
+                                    bus.get_task(&lease.task_id).is_err())
+                            {
+                                continue;
+                            }
                             match runtime.recovery_diagnostic_for(&lease.task_id) {
                                 Ok(Some(record)) if record.next_retry_unix > unix_now() => continue,
                                 Err(error) => {
@@ -3289,6 +3313,7 @@ mod recovery_tests {
             workspace_lock: std::sync::Mutex::new(std::collections::HashMap::new()),
             current: Arc::new(std::sync::RwLock::new(Arc::new(tools))),
             task_tools: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            submit_lock: tokio::sync::Mutex::new(()),
             switch_lock: tokio::sync::Mutex::new(()),
             allowlist_path: allowlist,
             key_file_path: temp.path().join("key"),
@@ -3707,6 +3732,106 @@ mod recovery_tests {
         run_git(&["commit", "-q", "-m", "init"]);
         manager.claim_workspace(&root).unwrap();
         (temp, manager, root)
+    }
+
+    #[tokio::test]
+    async fn concurrent_checkout_does_not_block_existing_worker_heartbeat() {
+        use gemlatch::local_http::post_json;
+        use gemlatch::tools::{McpServer, ToolOptions};
+
+        let (temp, manager, root) = git_fixture();
+        let runtime = Arc::clone(manager.runtime().unwrap());
+        let request = |index| {
+            serde_json::from_value(json!({
+                "prompt": format!("isolated worker {index}"),
+                "allow_concurrent": true, "managed": {"isolate": true}
+            }))
+            .unwrap()
+        };
+        let first = manager.submit_task(request(0)).await.unwrap();
+        let first_id = first["task_id"].as_str().unwrap();
+        let hooks = runtime.hooks();
+        let hook = hooks.join("post-checkout");
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\ncd \"$(dirname \"$0\")\" || exit 1\ntouch checkout-started\nfor i in $(seq 1 150); do test -f checkout-release && exit 0; sleep 0.1; done\nexit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let server = McpServer::from_shared_with_registry(
+            manager.current.clone(),
+            manager.task_tools.clone(),
+            ExecutionGuard::new(),
+            ToolOptions {
+                allow_shell_exec: false,
+                enable_delegate: true,
+                allow_read_image: false,
+            },
+        );
+        let manager = Arc::new(manager);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let key = crate::auth::load_key(&temp.path().join("secret.key"), false).unwrap();
+        let router = crate::server::app(
+            server,
+            manager.clone(),
+            key,
+            None,
+            port,
+            CancellationToken::new(),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let submissions: Vec<_> = (1..4)
+            .map(|index| {
+                let manager = Arc::clone(&manager);
+                let req = request(index);
+                tokio::spawn(async move { manager.submit_task(req).await })
+            })
+            .collect();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !hooks.join("checkout-started").is_file() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("isolated checkout did not reach its hook");
+        let heartbeat = post_json::<Value>(
+            port,
+            &format!("/local/tasks/{first_id}/worker"),
+            &json!({"pid": std::process::id()}),
+            Duration::from_secs(2),
+        )
+        .await;
+        let root_conflict =
+            tokio::time::timeout(Duration::from_secs(2), manager.switch_root(&root)).await;
+        std::fs::write(hooks.join("checkout-release"), "").unwrap();
+        let mut ids = std::collections::HashSet::from([first_id.to_owned()]);
+        for submit in submissions {
+            let record = submit.await.unwrap().unwrap();
+            assert!(ids.insert(record["task_id"].as_str().unwrap().to_owned()));
+        }
+        for id in &ids {
+            let lease = runtime.lease_for(id).unwrap().unwrap();
+            worktree::remove(&lease, &runtime).await.unwrap();
+            worktree::discard_unsubmitted_branch(&lease, &runtime)
+                .await
+                .unwrap();
+        }
+        server.abort();
+        assert_eq!(heartbeat.unwrap()["task_id"], first_id);
+        assert_eq!(root_conflict.unwrap().unwrap_err().0, StatusCode::CONFLICT);
+        assert_eq!(ids.len(), 4);
     }
 
     #[tokio::test]

@@ -326,6 +326,7 @@ async fn run(cli: Cli) -> AppResult<()> {
         )])),
         current: shared_tools.clone(),
         task_tools: task_tools.clone(),
+        submit_lock: tokio::sync::Mutex::new(()),
         switch_lock: tokio::sync::Mutex::new(()),
         allowlist_path: allowlist,
         key_file_path: key_file,
