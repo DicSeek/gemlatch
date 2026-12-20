@@ -61,31 +61,47 @@ fn resolve_ready_timeout() -> Duration {
 #[derive(Clone, Debug)]
 pub struct EgoPageCleanup {
     lease: Arc<super::cdp_lease::CdpTargetLease>,
+    _space_guard: Arc<fs::File>,
     selectors: DomSelectors,
+    workspace_root: Option<PathBuf>,
+    keep_reason: Option<&'static str>,
 }
 
 pub(super) async fn cleanup_finished_ego_page(port: u16, report: &mut DelegateReport) {
     let Some(cleanup) = report.ego_cleanup.take() else {
         return;
     };
+    let report_path = report.report_path.as_deref().map(Path::new);
+    let log = |result| {
+        crate::ego_release::log_page_cleanup(
+            report_path,
+            cleanup.workspace_root.as_deref(),
+            &report.task_id,
+            result,
+        )
+    };
+    let keep = |reason| log(Ok(json!({"closed": false, "reason": reason})));
+    if let Some(reason) = cleanup.keep_reason {
+        keep(reason);
+        return;
+    }
+    if report.status != TaskStatus::Completed || report.exit_code != EXIT_COMPLETED {
+        keep(report.exit_reason.as_str());
+        return;
+    }
     let Some(url) = report
         .chat_url
         .as_deref()
         .filter(|url| is_specific_gemini_chat_url(url))
     else {
+        keep("conversation_unconfirmed");
         return;
     };
-    let Some(report_path) = report
-        .report_path
-        .as_deref()
-        .map(Path::new)
-        .filter(|path| path.is_file())
-    else {
+    if !report_path.is_some_and(Path::is_file) {
+        keep("report_not_saved");
         return;
-    };
-    if report.status != TaskStatus::Completed
-        || report.exit_code != EXIT_COMPLETED
-        || report.send_phase.as_deref() != Some("sent")
+    }
+    if report.send_phase.as_deref() != Some("sent")
         || report.acceptance_passed == Some(false)
         || report.report_copy_error.is_some()
         || report.report_copy_pending_since.is_some()
@@ -95,18 +111,7 @@ pub(super) async fn cleanup_finished_ego_page(port: u16, report: &mut DelegateRe
             isolation.retained_worktree.is_some() || isolation.preservation_error.is_some()
         })
     {
-        return;
-    }
-    let changes = !report.changed_files.is_empty() || !report.git_diff_stat.trim().is_empty();
-    if changes
-        && !report.isolation.as_ref().is_some_and(|isolation| {
-            isolation
-                .delivery_patch_path
-                .as_deref()
-                .or(isolation.patch_path.as_deref())
-                .is_some_and(Path::is_file)
-        })
-    {
+        keep("delivery_unverified_or_retained");
         return;
     }
     let Ok(snapshot) = get_json::<TaskEnvelope>(
@@ -116,18 +121,39 @@ pub(super) async fn cleanup_finished_ego_page(port: u16, report: &mut DelegateRe
     )
     .await
     else {
+        keep("gateway_snapshot_unavailable");
         return;
     };
     if snapshot.task.status != TaskStatus::Completed
         || snapshot.task.acceptance_pending.is_some()
         || snapshot.mcp_heartbeat.in_flight_calls != 0
         || snapshot.mcp_heartbeat.acceptance_in_flight != 0
+        || (!snapshot.task.acceptance_commands.is_empty() && report.acceptance_passed != Some(true))
         || snapshot
             .task
             .instructions
             .iter()
             .any(|instruction| instruction.delivered_at.is_none())
     {
+        keep("work_or_continuation_pending");
+        return;
+    }
+    let read_only = snapshot
+        .task
+        .template
+        .is_some_and(TaskTemplate::is_read_only);
+    let changes =
+        !report.changed_files.is_empty() || (!read_only && !report.git_diff_stat.trim().is_empty());
+    if changes
+        && !report.isolation.as_ref().is_some_and(|isolation| {
+            isolation
+                .delivery_patch_path
+                .as_deref()
+                .or(isolation.patch_path.as_deref())
+                .is_some_and(Path::is_file)
+        })
+    {
+        keep("verified_patch_missing");
         return;
     }
     let Some((space, target)) = cleanup
@@ -138,15 +164,25 @@ pub(super) async fn cleanup_finished_ego_page(port: u16, report: &mut DelegateRe
     else {
         return;
     };
-    let result = crate::ego_bridge::run_state_in_space(
-        space,
-        "closeFinished",
-        json!({"targetId": target, "taskId": report.task_id, "url": url,
-               "probe": crate::gemini_dom::page_probe_script(&cleanup.selectors, false)}),
-        Duration::from_secs(15),
-    )
-    .await;
-    crate::ego_release::log_page_cleanup(report_path, &report.task_id, result);
+    let args = json!({"targetId": target, "taskId": report.task_id, "url": url,
+                     "probe": crate::gemini_dom::page_probe_script(&cleanup.selectors, false)});
+    for attempt in 0..=5 {
+        let result = crate::ego_bridge::run_state_in_space(
+            space,
+            "closeFinished",
+            args.clone(),
+            Duration::from_secs(12),
+        )
+        .await;
+        let generating = result
+            .as_ref()
+            .is_ok_and(|value| value["reason"] == "generating");
+        if !generating || attempt == 5 {
+            log(result);
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
 }
 
 struct DelegatePage<'a> {
@@ -1132,6 +1168,25 @@ pub(super) async fn execute_prepared(
                 .with_send_phase("not_sent"));
         }
     };
+    let ego_space_guard = if let Some((space, _)) = target
+        .id
+        .strip_prefix("ego://")
+        .and_then(|address| address.rsplit_once('/'))
+    {
+        match crate::ego_release::protect_active_space(space).await {
+            Ok(guard) => Some(guard),
+            Err(error) => {
+                handle_dispatch_error(&opts, &task_id, true).await;
+                return Err(DelegateError::new(
+                    DelegateErrorKind::CdpUnavailable,
+                    error.to_string(),
+                )
+                .with_send_phase("not_sent"));
+            }
+        }
+    } else {
+        None
+    };
     let Some(ws_url) = target.web_socket_debugger_url.as_deref() else {
         if opened_new_tab {
             let _ = close_tab(opts.cdp_port, &target.id, Duration::from_secs(2)).await;
@@ -1334,6 +1389,14 @@ pub(super) async fn execute_prepared(
                 .send_phase
                 .get_or_insert_with(|| "not_sent".into());
             let report = page.finish_human(None, block, safe_preview).await;
+            if ego_space_guard.is_some() {
+                crate::ego_release::log_page_cleanup(
+                    report.report_path.as_deref().map(Path::new),
+                    page.workspace_root,
+                    &task_id,
+                    Ok(json!({"closed":false,"reason":report.exit_reason})),
+                );
+            }
             if bound
                 && matches!(block, HumanBlock::ApprovalCard)
                 && opts.persist_session
@@ -1438,17 +1501,19 @@ pub(super) async fn execute_prepared(
         update_persisted_full_report(&mut report);
     }
 
-    if opened_new_tab
-        && target_lease.target_id().starts_with("ego://")
-        && !opts.persist_session
-        && !opts.continue_chat
-        && !opts.cross_review
-        && report.status == TaskStatus::Completed
-        && report.exit_code == EXIT_COMPLETED
-    {
+    if let Some(space_guard) = ego_space_guard {
         report.ego_cleanup = Some(EgoPageCleanup {
             lease: Arc::new(target_lease),
+            _space_guard: Arc::new(space_guard),
             selectors,
+            workspace_root,
+            keep_reason: if !opened_new_tab {
+                Some("existing_or_reused_page")
+            } else if opts.continue_chat || opts.cross_review {
+                Some("continuation_or_review")
+            } else {
+                None
+            },
         });
     }
     Ok(report)

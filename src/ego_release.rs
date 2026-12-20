@@ -16,6 +16,8 @@
 //! - Never touches a space the user is controlling (`user_in_control`).
 //! - `GEMLATCH_EGO_RELEASE=0` disables scheduling and workers entirely.
 
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -28,6 +30,54 @@ pub const DEFAULT_RELEASE_DELAY_SEC: u64 = 10;
 
 const RELEASE_ATTEMPTS: u32 = 120;
 const RELEASE_RETRY_DELAY_SEC: u64 = 60;
+
+fn try_space_lock(space: &str, exclusive: bool) -> io::Result<Option<File>> {
+    #[cfg(windows)]
+    let root = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    #[cfg(not(windows))]
+    let root = std::env::temp_dir();
+    let directory =
+        crate::runtime_state::make_directory(&root.join("gemlatch").join("ego-space-locks"))?;
+    let path = directory.join(format!(
+        "{}.lock",
+        crate::read_output::sha256_hex(space.as_bytes())
+    ));
+    try_file_lock(&path, exclusive)
+}
+
+fn try_file_lock(path: &Path, exclusive: bool) -> io::Result<Option<File>> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let result = if exclusive {
+        file.try_lock()
+    } else {
+        file.try_lock_shared()
+    };
+    match result {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
+pub(crate) async fn protect_active_space(space: &str) -> io::Result<File> {
+    for _ in 0..40 {
+        if let Some(lock) = try_space_lock(space, false)? {
+            return Ok(lock);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "ego space handback is still in progress",
+    ))
+}
 
 pub struct ReleaseSchedule {
     pub delay_sec: u64,
@@ -61,11 +111,15 @@ fn append_log(log_file: Option<&Path>, message: &str) {
 }
 
 pub(crate) fn log_page_cleanup(
-    report_path: &Path,
+    report_path: Option<&Path>,
+    workspace_root: Option<&Path>,
     task_id: &str,
     result: Result<serde_json::Value, String>,
 ) {
-    let log = report_path.to_str().and_then(cleanup_log_from_report);
+    let log = report_path
+        .and_then(Path::to_str)
+        .and_then(cleanup_log_from_report)
+        .or_else(|| workspace_root.map(|root| root.join(".mcp-trash").join("cleanup.log")));
     let outcome = match result {
         Ok(value) => value.to_string(),
         Err(error) => format!("failed: {error}"),
@@ -192,13 +246,27 @@ pub async fn run_release_worker(
         append_log(log_file, "skip reason=disabled");
         return 0;
     }
-    let mut quiet = false;
+    let space = crate::ego_bridge::ego_space_name();
+    let Ok(Some(_queue_lock)) = try_space_lock(&format!("handback queue:{space}"), true) else {
+        return 0;
+    };
+    let mut release_lock = None;
     for attempt in 0..RELEASE_ATTEMPTS {
         match gateway_has_no_active_tasks(port).await {
-            Ok(true) => {
-                quiet = true;
-                break;
-            }
+            Ok(true) => match try_space_lock(&space, true) {
+                Ok(Some(lock)) if gateway_has_no_active_tasks(port).await == Ok(true) => {
+                    release_lock = Some(lock);
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    append_log(
+                        log_file,
+                        &format!("skip reason=space_lock_error detail={error}"),
+                    );
+                    return 1;
+                }
+            },
             Ok(false) => {
                 if attempt + 1 == RELEASE_ATTEMPTS {
                     append_log(log_file, "skip reason=active_task");
@@ -217,9 +285,10 @@ pub async fn run_release_worker(
         }
         tokio::time::sleep(Duration::from_secs(RELEASE_RETRY_DELAY_SEC)).await;
     }
-    if !quiet {
+    let Some(_release_lock) = release_lock else {
+        append_log(log_file, "skip reason=space_busy_after_retries");
         return 0;
-    }
+    };
     if !matches!(
         crate::ego_bridge::resolve_driver(cdp_port).await,
         crate::ego_bridge::ResolvedDriver::Ego
@@ -271,6 +340,13 @@ pub fn spawn_startup_check(port: u16) {
         if !quiet {
             return;
         }
+        let Ok(Some(_release_lock)) = try_space_lock(&crate::ego_bridge::ego_space_name(), true)
+        else {
+            return;
+        };
+        if gateway_has_no_active_tasks(port).await != Ok(true) {
+            return;
+        }
         match crate::ego_bridge::release_space().await {
             Ok(value) => {
                 let released = value
@@ -289,6 +365,22 @@ pub fn spawn_startup_check(port: u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handback_waits_for_all_parallel_page_owners() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("ego.lock");
+        let first = try_file_lock(&lock_path, false).unwrap().unwrap();
+        let second = try_file_lock(&lock_path, false).unwrap().unwrap();
+        assert!(try_file_lock(&lock_path, true).unwrap().is_none());
+        drop(first);
+        assert!(try_file_lock(&lock_path, true).unwrap().is_none());
+        drop(second);
+        let handback = try_file_lock(&lock_path, true).unwrap().unwrap();
+        assert!(try_file_lock(&lock_path, false).unwrap().is_none());
+        drop(handback);
+        assert!(try_file_lock(&lock_path, false).unwrap().is_some());
+    }
 
     #[test]
     fn cleanup_log_derived_only_from_mcp_trash_reports() {

@@ -41,7 +41,11 @@ function run({ state = "finish", labels = ["p1"], ownership = "agent", failure =
               if (${navigationFailure}) throw new Error("navigation failed");
               tabs.find(tab => tab.label === label).url = url;
             },
-            close: async () => record({ close: label }),
+            close: async () => {
+              record({ close: label });
+              const index = tabs.findIndex(tab => tab.label === label);
+              if (index >= 0) tabs.splice(index, 1);
+            },
           };
         },
         newPage: async () => {
@@ -132,6 +136,7 @@ test("closes only the completed task in a space with other task and user pages",
   const result = run({ state: "closeFinished", tabs });
   assert.deepEqual(result.calls, [{ page: "p4" }, { close: "p4" }]);
   assert.equal(result.response.value.closed, true);
+  assert.equal(result.response.value.remainingTabs, 2);
 });
 
 test("manual close, takeover, reused conversation and generation preserve pages", () => {

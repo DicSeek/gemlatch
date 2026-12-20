@@ -2885,11 +2885,24 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                         ego_space,
                         async move {
                             let item_started = Instant::now();
-                            let outcome = if is_managed {
+                            let (port, cdp_port) = (item_opts.port, item_opts.cdp_port);
+                            let mut outcome = if is_managed {
                                 Box::pin(run_managed_foreground(item_opts)).await
                             } else {
                                 Box::pin(execute_delegate_internal(item_opts)).await
                             };
+                            let report_path = if let Ok(report) = &mut outcome {
+                                super::watchdog::cleanup_finished_ego_page(port, report).await;
+                                report.report_path.as_deref()
+                            } else {
+                                None
+                            };
+                            crate::ego_release::maybe_schedule_after_delegate(
+                                port,
+                                cdp_port,
+                                report_path,
+                            )
+                            .await;
                             WorkerJoinOutput {
                                 idx,
                                 outcome,

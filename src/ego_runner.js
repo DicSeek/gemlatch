@@ -188,9 +188,13 @@ async function closeFinished(args) {
   const page = task.page(candidate.label);
   const probe = (await evalExpression(page, args.probe, 5000)).value;
   if (!probe || probe.url !== args.url || probe.last_user_task_id !== args.taskId ||
-      !probe.input_ready || !probe.input_empty || probe.generating || probe.approval_card_visible ||
-      probe.login_redirect || probe.captcha_required || probe.rate_limited || !(probe.reply_count > 0)) {
+      probe.approval_card_visible ||
+      probe.login_redirect || probe.captcha_required || probe.rate_limited) {
     return { closed: false, reason: "page_not_settled_for_task" };
+  }
+  if (probe.generating) return { closed: false, reason: "generating" };
+  if (!(probe.reply_count > 0) || !probe.input_ready || !probe.input_empty) {
+    return { closed: false, reason: "editor_not_idle" };
   }
   const current = (await task.tabs()).find((tab) => tab.targetId === args.targetId);
   const owner = (await listTaskSpaces()).find((space) => space.name === SPACE);
@@ -199,7 +203,11 @@ async function closeFinished(args) {
     return { closed: false, reason: "target_or_owner_changed" };
   }
   await page.close();
-  return { closed: true };
+  const remaining = await task.tabs();
+  if (remaining.some(tab => tab.targetId === args.targetId)) {
+    return { closed: false, reason: "close_not_confirmed", remainingTabs: remaining.length };
+  }
+  return { closed: true, remainingTabs: remaining.length };
 }
 
 function isOwnedBlank(tab) {
