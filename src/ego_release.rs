@@ -35,7 +35,9 @@ mod page_queue;
 pub mod page_slots;
 pub use page_queue::register_patch;
 use page_queue::review_pending as review_pending_pages;
-pub(crate) use page_queue::{PendingPage, defer_page, retry as retry_page_cleanup};
+pub(crate) use page_queue::{
+    PendingPage, defer_page, retry as retry_page_cleanup, terminal_approval,
+};
 
 fn coordination_root() -> PathBuf {
     #[cfg(windows)]

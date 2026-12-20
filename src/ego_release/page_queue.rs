@@ -29,6 +29,8 @@ pub(crate) struct PendingPage {
     pub(crate) report: PathBuf,
     pub(crate) workspace: Option<PathBuf>,
     pub(crate) timed_out: bool,
+    #[serde(default)]
+    pub(crate) terminal_approval: bool,
     pub(crate) patch: Option<PathBuf>,
     #[serde(default)]
     pub(crate) patch_required: bool,
@@ -282,15 +284,27 @@ async fn verify_patch(
     Ok(())
 }
 
+pub(crate) fn terminal_approval(task: &TaskRecord) -> bool {
+    task.status == TaskStatus::NeedsHuman
+        && task.error_code.as_deref() == Some("approval_card")
+        && !task
+            .browser_observation
+            .as_ref()
+            .is_some_and(|observation| observation.user_in_control)
+}
+
 fn eligible(record: &PendingPage, snapshot: &Snapshot) -> Result<(), &'static str> {
     let task = &snapshot.task;
     if task.task_id != record.task_id
         || task.status
             != if record.timed_out {
                 TaskStatus::TimedOut
+            } else if record.terminal_approval {
+                TaskStatus::NeedsHuman
             } else {
                 TaskStatus::Completed
             }
+        || (record.terminal_approval && !terminal_approval(task))
         || task.dispatch_phase != Some(crate::task_bus::DispatchPhase::Sent)
         || task
             .recovered_chat_url
@@ -307,10 +321,10 @@ fn eligible(record: &PendingPage, snapshot: &Snapshot) -> Result<(), &'static st
             .instructions
             .iter()
             .any(|instruction| instruction.delivered_at.is_none())
-        || task
-            .report
-            .as_ref()
-            .is_some_and(|report| !report.questions.is_empty() || !report.blockers.is_empty())
+        || task.report.as_ref().is_some_and(|report| {
+            !report.questions.is_empty()
+                || (!record.terminal_approval && !report.blockers.is_empty())
+        })
     {
         return Err("continuation_or_status_changed");
     }
@@ -364,7 +378,7 @@ async fn review(port: u16, record: &PendingPage) -> Result<Value, String> {
         return Ok(json!({"closed":false,"reason":reason}));
     }
     let mut args = json!({"targetId": record.target, "taskId": record.task_id,
-                          "url": record.url, "probe": record.probe});
+                          "url": record.url, "probe": record.probe, "terminalApproval": record.terminal_approval});
     if record.timed_out {
         args["inspectOnly"] = json!(true);
         let page = run_state_in_space(
@@ -577,6 +591,7 @@ mod tests {
             report: "report.json".into(),
             workspace: None,
             timed_out: true,
+            terminal_approval: false,
             patch: None,
             patch_required: false,
             patch_sha256: None,
@@ -664,6 +679,43 @@ mod tests {
         assert_eq!(eligible(&record, &snapshot), Ok(()));
         fs::write(patch, b"changed").unwrap();
         assert_eq!(eligible(&record, &snapshot), Err("verified_patch_missing"));
+    }
+
+    #[test]
+    fn only_terminal_approval_can_release_a_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = crate::task_bus::TaskBus::load(dir.path()).unwrap();
+        let task = bus
+            .submit_task(serde_json::from_value(json!({"prompt": "read"})).unwrap())
+            .unwrap();
+        let mut snapshot = Snapshot {
+            task,
+            mcp_heartbeat: McpHeartbeat::default(),
+        };
+        let mut record = fixture();
+        record.task_id = snapshot.task.task_id.clone();
+        record.timed_out = false;
+        record.terminal_approval = true;
+        record.report = dir.path().join("report.json");
+        fs::write(&record.report, "{}").unwrap();
+        snapshot.task.dispatch_phase = Some(crate::task_bus::DispatchPhase::Sent);
+        snapshot.task.error_code = Some("approval_card".into());
+        snapshot.task.status = TaskStatus::Running;
+        assert_eq!(
+            eligible(&record, &snapshot),
+            Err("continuation_or_status_changed")
+        );
+
+        snapshot.task.status = TaskStatus::NeedsHuman;
+        assert_eq!(eligible(&record, &snapshot), Ok(()));
+        snapshot.mcp_heartbeat.in_flight_calls = 1;
+        assert_eq!(eligible(&record, &snapshot), Err("calls_in_flight"));
+        snapshot.mcp_heartbeat.in_flight_calls = 0;
+        snapshot.task.error_code = Some("login_required".into());
+        assert_eq!(
+            eligible(&record, &snapshot),
+            Err("continuation_or_status_changed")
+        );
     }
 
     #[test]

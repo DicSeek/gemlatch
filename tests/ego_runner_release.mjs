@@ -158,6 +158,22 @@ test("manual close, takeover, reused conversation and generation preserve pages"
   }
 });
 
+test("terminal approval closes its exact page without clicking the card", () => {
+  const probe = { ...finished, approval_card_visible: true, reply_count: 0 };
+  const options = { state: "closeFinished", probe, extraArgs: { terminalApproval: true } };
+  assert.deepEqual(run(options).calls, [{ page: "p1" }, { close: "p1" }]);
+  for (const protection of [
+    { ownership: "agentDelegatedToUser" },
+    { probe: { ...probe, generating: true } },
+    { probe: { ...probe, input_empty: false } },
+    { probe: { ...probe, captcha_required: true } },
+  ]) {
+    const result = run({ ...options, ...protection });
+    assert.equal(result.response.value.closed, false);
+    assert.ok(result.calls.every(call => !call.close));
+  }
+});
+
 test("new space reuses its starter blank and cleans it if navigation fails", () => {
   const tabs = [{ label: "p1", targetId: "p1", openedBy: "agent", url: "chrome://newtab/" }];
   const result = run({ state: "open", tabs, absent: true });

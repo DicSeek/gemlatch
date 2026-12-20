@@ -196,12 +196,12 @@ async function closeFinished(args) {
   if (!probe || probe.url !== args.url || (probe.last_user_task_id && probe.last_user_task_id !== args.taskId)) {
     return { closed: false, reason: "task_target_mismatch" };
   }
-  if (!probe.last_user_task_id || probe.approval_card_visible ||
+  if (!probe.last_user_task_id || (probe.approval_card_visible && !args.terminalApproval) ||
       probe.login_redirect || probe.captcha_required || probe.rate_limited) {
     return { closed: false, reason: "page_not_settled_for_task" };
   }
   if (probe.generating) return { closed: false, reason: "generating" };
-  if (!(probe.reply_count > 0) || !probe.input_ready || !probe.input_empty) {
+  if ((!args.terminalApproval && !(probe.reply_count > 0)) || !probe.input_ready || !probe.input_empty) {
     return { closed: false, reason: "editor_not_idle" };
   }
   if (args.inspectOnly) {

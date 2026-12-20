@@ -103,7 +103,10 @@ pub(super) async fn cleanup_finished_ego_page(port: u16, report: &mut DelegateRe
         return;
     }
     let timed_out = report.status == TaskStatus::TimedOut && report.exit_reason == "timed_out";
-    if !timed_out && (report.status != TaskStatus::Completed || report.exit_code != EXIT_COMPLETED)
+    let needs_human = report.status == TaskStatus::NeedsHuman;
+    if !timed_out
+        && !needs_human
+        && (report.status != TaskStatus::Completed || report.exit_code != EXIT_COMPLETED)
     {
         keep(report.exit_reason.as_str());
         return;
@@ -124,8 +127,8 @@ pub(super) async fn cleanup_finished_ego_page(port: u16, report: &mut DelegateRe
         || report.acceptance_passed == Some(false)
         || report.report_copy_error.is_some()
         || report.report_copy_pending_since.is_some()
-        || (!timed_out && report.partial_output)
-        || !report.blockers.is_empty()
+        || (!timed_out && !needs_human && report.partial_output)
+        || (!needs_human && !report.blockers.is_empty())
         || !report.questions.is_empty()
         || report.isolation.as_ref().is_some_and(|isolation| {
             isolation.retained_worktree.is_some() || isolation.preservation_error.is_some()
@@ -144,7 +147,9 @@ pub(super) async fn cleanup_finished_ego_page(port: u16, report: &mut DelegateRe
         keep("gateway_snapshot_unavailable");
         return;
     };
-    if snapshot.task.status != report.status
+    let terminal_approval = crate::ego_release::terminal_approval(&snapshot.task);
+    if (needs_human && !terminal_approval)
+        || snapshot.task.status != report.status
         || snapshot.task.worker_interrupted
         || snapshot.task.acceptance_pending.is_some()
         || snapshot.mcp_heartbeat.in_flight_calls != 0
@@ -177,7 +182,7 @@ pub(super) async fn cleanup_finished_ego_page(port: u16, report: &mut DelegateRe
             })
         })
         .filter(|path| path.is_file());
-    let patch_required = changes || timed_out && !read_only;
+    let patch_required = changes || (timed_out || terminal_approval) && !read_only;
     let Some((space, target)) = cleanup
         .lease
         .target_id()
@@ -199,6 +204,7 @@ pub(super) async fn cleanup_finished_ego_page(port: u16, report: &mut DelegateRe
             report: report_path.to_path_buf(),
             workspace: cleanup.workspace_root.clone(),
             timed_out,
+            terminal_approval,
             patch: patch.cloned(),
             patch_required,
             patch_sha256: None,
@@ -226,7 +232,7 @@ pub(super) async fn cleanup_finished_ego_page(port: u16, report: &mut DelegateRe
         return;
     }
     let args = json!({"targetId": target, "taskId": report.task_id, "url": url,
-                     "probe": crate::gemini_dom::page_probe_script(&cleanup.selectors, false)});
+                     "probe": crate::gemini_dom::page_probe_script(&cleanup.selectors, false), "terminalApproval": terminal_approval});
     for attempt in 0..=5 {
         let result = crate::ego_bridge::run_state_in_space(
             space,
