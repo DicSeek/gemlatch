@@ -46,7 +46,7 @@ pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked too
 #[cfg(not(windows))]
 pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked tools for a local Rust/TypeScript workspace. Start with workspace_snapshot or code_outline, then code_search and batch_read. Follow BATCH_READ_TRUNCATION JSON remaining line ranges for continuation; read-only output defaults to 96 KiB (configurable). Use git_diff for full per-file working-tree/staged/base-ref patches. Combine edits into safe_patch with verify='cargo_check' for Rust; rollback_last only undoes snapshotted patches, NOT commands. scoped_exec remains a no-shell allowlist. shell_exec is unrestricted OS shell access (Linux/Unix: sh default, powershell via pwsh optional), not a sandbox: obtain approval, avoid secrets in commands (logged locally), and inspect exit_code/timed_out/cancelled and the retained output tail.";
 
-pub const DELEGATE_INSTRUCTIONS: &str = " Delegation mode is enabled: worker sessions call get_pending_task and report_task_done. Local host clients may orchestrate with batch_submit, batch_status, batch_wait, and batch_cancel; batch orchestration tools are hidden from Gemini Web origins.";
+pub const DELEGATE_INSTRUCTIONS: &str = " Delegation mode is enabled: worker sessions call get_pending_task and report_task_done. Pass the exact active task_id on every safe_patch, rollback_last, scoped_exec and shell_exec call, including single-task mode. Local host clients may orchestrate with batch_submit, batch_status, batch_wait, and batch_cancel; batch orchestration tools are hidden from Gemini Web origins.";
 
 pub const WEB_LEAD_INSTRUCTIONS: &str = " You are the Web Lead orchestrator (NOT a swarm worker). Never claim tasks. Read-only code tools work directly on the main repo even while a swarm is active, or pass an active worker task_id to read-only inspect that worker's isolated worktree. Dispatch parallel or single subtasks via batch_submit (always isolated; pass workspace_root to target another repo without switching the gateway root). Use batch_list to discover active/recent batches, and batch_wait with wake_on=\"terminal\" (default) to avoid empty wakeups; it uses MCP Progress heartbeats for waits up to 90s when supported and otherwise falls back to 14s. Yield back to the user whenever recommended_next_action == \"yield_to_user\". Use workspace_switch only when idle if changing the default root is explicitly needed.";
 
@@ -77,7 +77,7 @@ fn inject_task_id_property(schema: &mut serde_json::Value) {
             props_obj.entry("task_id").or_insert_with(|| {
                 serde_json::json!({
                     "type": ["string", "null"],
-                    "description": "Delegated task ID for concurrent/swarm routing, for example task_id=\"task_20261215_000001_aabbcc\". Required on every worker tool call while swarm mode is active; omit only in a single non-swarm task when get_pending_task did not require it."
+                    "description": "Delegated task ID for concurrent/swarm routing, for example task_id=\"task_20261215_000001_aabbcc\". Required on all delegated worker write and command calls, and on every worker call in concurrent mode."
                 })
             });
         }
@@ -903,6 +903,17 @@ impl McpServer {
         };
         let default_core = self.core();
         let bus = default_core.task_bus();
+        if role == RequestRole::Worker
+            && is_mutation
+            && bus.is_some()
+            && requested_task_id.is_none()
+        {
+            let output = ToolOutput::failure(
+                "task_id is required for delegated worker writes and commands. Pass the exact active task ID from the trigger prompt.",
+                uses_json,
+            );
+            return Ok(output.into_result().into());
+        }
         let registered_count = self.task_tools.read().expect("task_tools lock").len();
         let explicit_required =
             bus.as_ref().is_some_and(|b| b.requires_explicit_task_id()) || registered_count > 1;
@@ -918,7 +929,7 @@ impl McpServer {
                             .cloned()
                         {
                             bound
-                        } else if explicit_required {
+                        } else if explicit_required || is_mutation && bus.is_some() {
                             match bus.as_ref().and_then(|b| b.get_task(tid).ok()) {
                                 None => {
                                     let out = ToolOutput::failure(
@@ -1121,7 +1132,7 @@ impl McpServer {
                                 .cloned()
                             {
                                 bound
-                            } else if explicit_required {
+                            } else if explicit_required || is_mutation && bus.is_some() {
                                 match bus.as_ref().and_then(|b| b.get_task(tid).ok()) {
                                     None => {
                                         let out = ToolOutput::failure(
@@ -1193,6 +1204,11 @@ impl McpServer {
             None
         };
         let task_id = heartbeat.as_ref().and_then(|h| h.task_id.clone());
+        if is_mutation && requested_task_id.is_some() && tool_bus.is_some() && task_id.is_none() {
+            let output = ToolOutput::failure("task is no longer active", uses_json);
+            return Ok(output.into_result().into());
+        }
+        let mutation_task_id = requested_task_id.clone().filter(|_| is_mutation);
         // JSON-RPC request IDs can be reused by different stateless clients.
         let id = format!("tool-{}", self.next_call.fetch_add(1, Ordering::Relaxed));
         let cancel = client_cancel.child_token();
@@ -1243,7 +1259,7 @@ impl McpServer {
                 output = async move {
                     if matches!(request.name.as_ref(),"shell_exec"|"scoped_exec") {
                         // Supervise async commands independently of the blocking filesystem pool.
-                        return tokio::spawn(dispatch_tool(core,request,worker_cancel,lead_main_repo)).await.map_err(|_|McpError::internal_error("command worker failed",None))?;
+                        return tokio::spawn(dispatch_tool(core,request,worker_cancel,lead_main_repo,mutation_task_id)).await.map_err(|_|McpError::internal_error("command worker failed",None))?;
                     }
                     // Filesystem/AST work must not block the timer or /abort on
                     // a Tokio runtime thread. Blocking I/O cancellation remains
@@ -1253,7 +1269,7 @@ impl McpServer {
                         tokio::select! {
                             biased;
                             _ = worker_cancel.cancelled() => Ok(ToolOutput::failure("execution was cancelled", uses_json)),
-                            output = dispatch_tool(core, request, worker_cancel.clone(), lead_main_repo) => output,
+                            output = dispatch_tool(core, request, worker_cancel.clone(), lead_main_repo, mutation_task_id) => output,
                         }
                     })).await.map_err(|_| McpError::internal_error("tool worker failed", None))?
                 } => output,
@@ -1410,6 +1426,7 @@ async fn dispatch_tool(
     request: CallToolRequestParams,
     cancel: CancellationToken,
     lead_main_repo: bool,
+    mutation_task_id: Option<String>,
 ) -> Result<ToolOutput, McpError> {
     let args = request.arguments;
     Ok(match request.name.as_ref() {
@@ -1435,24 +1452,43 @@ async fn dispatch_tool(
         "read_image" => ToolOutput::blocks(core.read_image_inner(arguments(args)?, &cancel)),
         "git_diff" => text_output(core.git_diff_inner(arguments(args)?, cancel).await),
         "shell_exec" => ToolOutput::json(
-            core.shell_exec_with_lead(arguments(args)?, cancel, lead_main_repo)
-                .await,
+            core.shell_exec_with_lead(
+                arguments(args)?,
+                cancel,
+                lead_main_repo,
+                mutation_task_id.as_deref(),
+            )
+            .await,
         ),
         "safe_patch" => text_output(
             core.bounded_mutation_text(
-                core.safe_patch_inner(arguments(args)?, cancel, lead_main_repo)
-                    .await,
+                core.safe_patch_inner(
+                    arguments(args)?,
+                    cancel,
+                    lead_main_repo,
+                    mutation_task_id.as_deref(),
+                )
+                .await,
             ),
         ),
         "scoped_exec" => text_output(
             core.bounded_mutation_text(
-                core.scoped_exec_inner(arguments(args)?, cancel, lead_main_repo)
-                    .await,
+                core.scoped_exec_inner(
+                    arguments(args)?,
+                    cancel,
+                    lead_main_repo,
+                    mutation_task_id.as_deref(),
+                )
+                .await,
             ),
         ),
         "rollback_last" => ToolOutput::text(
-            core.rollback_last_with_lead(arguments(args)?, lead_main_repo)
-                .await,
+            core.rollback_last_with_lead(
+                arguments(args)?,
+                lead_main_repo,
+                mutation_task_id.as_deref(),
+            )
+            .await,
         ),
         "get_pending_task" => ToolOutput::json(core.get_pending_task(arguments(args)?)),
         "report_task_done" => {
@@ -1682,16 +1718,24 @@ impl AgentTools {
     }
 
     fn check_mutation(&self) -> ToolResult<()> {
-        self.check_mutation_with_lead(false)
+        self.check_mutation_with_lead(false, None)
     }
 
-    fn check_mutation_with_lead(&self, lead_main_repo: bool) -> ToolResult<()> {
-        self.check_mutation_for_restore_with_lead(lead_main_repo)?;
+    fn check_mutation_with_lead(
+        &self,
+        lead_main_repo: bool,
+        task_id: Option<&str>,
+    ) -> ToolResult<()> {
+        self.check_mutation_for_restore_with_lead(lead_main_repo, task_id)?;
         self.snapshots.ensure_no_pending_restore()?;
         Ok(())
     }
 
-    fn check_mutation_for_restore_with_lead(&self, lead_main_repo: bool) -> ToolResult<()> {
+    fn check_mutation_for_restore_with_lead(
+        &self,
+        lead_main_repo: bool,
+        task_id: Option<&str>,
+    ) -> ToolResult<()> {
         if self.retired.load(std::sync::atomic::Ordering::Acquire) {
             return Err(helpers::problem(
                 "workspace changed before the tool started",
@@ -1702,8 +1746,9 @@ impl AgentTools {
                 "cannot mutate main workspace while a legacy isolated worktree is active",
             ));
         }
+        let task_id = self.bound_task_id.as_deref().or(task_id);
         if let Some(bus) = &self.task_bus {
-            if lead_main_repo && self.bound_task_id.is_none() {
+            if lead_main_repo && task_id.is_none() {
                 bus.check_mutation_for_lead_main().map_err(|conflicting| {
                     helpers::problem(format!(
                         "cannot mutate main workspace while non-isolated worker task(s) are active: {}",
@@ -1711,7 +1756,14 @@ impl AgentTools {
                     ))
                 })?;
             } else {
-                match self.bound_task_id.as_deref() {
+                if self.bound_task_id.is_none()
+                    && let Some(id) = task_id
+                    && let Some(root) = bus.get_task(id)?.task.execution_root
+                    && root != self.root()
+                {
+                    return Err(helpers::problem("task is bound to a different workspace"));
+                }
+                match task_id {
                     Some(task_id) => {
                         bus.check_mutation_for_task(Some(task_id), self.isolation_branch.as_deref())
                     }
