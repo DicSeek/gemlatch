@@ -32,6 +32,7 @@ const RELEASE_ATTEMPTS: u32 = 120;
 const RELEASE_RETRY_DELAY_SEC: u64 = 60;
 
 mod page_queue;
+pub use page_queue::register_patch;
 pub(crate) use page_queue::{PendingPage, defer_page};
 
 fn coordination_root() -> PathBuf {

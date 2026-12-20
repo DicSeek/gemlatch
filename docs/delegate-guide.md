@@ -442,6 +442,8 @@ ego 新任务空间若只有一个 Agent 自建的新标签页，GemLatch 会复
 
 委派 Worker 调用 MCP 工具时需携带原任务 ID，包括只读调用。网关用它核对任务的工作区与运行状态，并阻止终态任务继续写入。
 
+如果调用方单独保存了写入任务的补丁，而关页日志显示 `verified_patch_missing`，可运行 `gemlatch task register-patch TASK_ID --patch PATCH_FILE --base-tree BASE_TREE --result-tree RESULT_TREE`。两个树 ID 是交付前后的完整 Git tree ID。GemLatch 在临时索引中重放补丁，核对结果树和原报告的变更文件，保存后由原复查队列处理。已交还用户的空间、已过期或没有待复查记录的任务继续保留现场。
+
 用 `gemlatch task batch-submit --batch-file tasks.json --idempotency-key project-run --priority 10` 提交批次。运行 `gemlatch task batch-status --summary` 查看批次与优先级。网关负责按优先级和入队时间调度等待的批次，同一工作目录一次运行一个批次。用 `gemlatch task batch-pause <batch-id>` 暂停批次的新任务派发，已运行的任务会完成当前一轮，用 `gemlatch task batch-resume <batch-id>` 重新入队，用 `gemlatch task batch-priority <batch-id> --priority 10` 调整优先级。
 
 运行中的任务可以用 `gemlatch task append <task-id> --instruction "新增要求"` 追加要求。任务状态列出每条要求的排队与交付时间。Gemini 下次读取同一个任务 ID 时会一并收到追加内容。有待交付要求时，写任务的完成报告会先提示 Gemini 读取这些要求。验收执行期间追加会返回冲突，避免已有验收结果覆盖后来添加的要求。

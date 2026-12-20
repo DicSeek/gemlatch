@@ -1,5 +1,5 @@
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use crate::ego_bridge::run_state_in_space;
 use crate::gemini_dom::{extract_nonce_result, parse_sentinel};
 use crate::redact::TextKind;
-use crate::runtime_state::{unix_now, write_json};
+use crate::runtime_state::{unix_now, write_atomic, write_json};
 use crate::task_bus::{McpHeartbeat, ReportStatus, TaskRecord, TaskStatus};
 
 use super::{coordination_root, gateway_has_no_active_tasks, log_page_cleanup, try_space_lock};
@@ -17,6 +17,7 @@ use super::{coordination_root, gateway_has_no_active_tasks, log_page_cleanup, tr
 const DEFAULT_REVIEW_SEC: u64 = 30 * 60;
 const MAX_WAIT_SEC: u64 = 24 * 60 * 60;
 const MAX_REPLY_BYTES: usize = 128 * 1024;
+const MAX_PATCH_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct PendingPage {
@@ -29,6 +30,10 @@ pub(crate) struct PendingPage {
     pub(crate) workspace: Option<PathBuf>,
     pub(crate) timed_out: bool,
     pub(crate) patch: Option<PathBuf>,
+    #[serde(default)]
+    pub(crate) patch_required: bool,
+    #[serde(default)]
+    pub(crate) patch_sha256: Option<String>,
     pub(crate) acceptance_passed: bool,
     pub(crate) reason: String,
     pub(crate) created: u64,
@@ -56,8 +61,8 @@ fn queue_dir(port: u16) -> PathBuf {
         .join(port.to_string())
 }
 
-fn record_path(directory: &Path, task: &PendingPage) -> PathBuf {
-    let key = crate::read_output::sha256_hex(task.task_id.as_bytes());
+fn record_path(directory: &Path, task_id: &str) -> PathBuf {
+    let key = crate::read_output::sha256_hex(task_id.as_bytes());
     directory.join(format!("{key}.json"))
 }
 
@@ -67,7 +72,7 @@ pub(crate) fn defer_page(port: u16, task: &PendingPage) -> io::Result<()> {
 }
 
 fn enqueue(directory: &Path, task: &PendingPage) -> io::Result<()> {
-    let path = record_path(directory, task);
+    let path = record_path(directory, &task.task_id);
     if path.exists() {
         return Ok(());
     }
@@ -99,7 +104,7 @@ fn records(directory: &Path) -> io::Result<Vec<(PathBuf, PendingPage)>> {
                 Err(error) => return Err(error),
             };
             let record: PendingPage = serde_json::from_slice(&bytes)?;
-            if record_path(directory, &record) != path {
+            if record_path(directory, &record.task_id) != path {
                 return Err(io::Error::other(
                     "ego page review record has wrong identity",
                 ));
@@ -130,6 +135,151 @@ async fn snapshot(port: u16, task_id: &str) -> Result<Snapshot, String> {
     )
     .await
     .map_err(|error| error.to_string())
+}
+
+fn read_patch(path: &Path) -> io::Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("patch must be a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_PATCH_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_PATCH_BYTES {
+        return Err(io::Error::other("patch must be between 1 byte and 8 MiB"));
+    }
+    Ok(bytes)
+}
+
+/// Register a caller-supplied delivery patch after independently replaying it.
+pub async fn register_patch(
+    port: u16,
+    task_id: &str,
+    patch: &Path,
+    base: &str,
+    result: &str,
+) -> Result<Value, String> {
+    crate::runtime_state::validate_task_id(task_id).map_err(|error| error.to_string())?;
+    if ![base, result]
+        .iter()
+        .all(|id| matches!(id.len(), 40 | 64) && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        || base.eq_ignore_ascii_case(result)
+    {
+        return Err("provide distinct full Git tree IDs for the base and result".into());
+    }
+    let path = record_path(&queue_dir(port), task_id);
+    let load = || -> Result<PendingPage, String> {
+        let bytes = fs::read(&path).map_err(|_| "no pending review for this task")?;
+        let record: PendingPage =
+            serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+        if record.task_id != task_id {
+            return Err("review record belongs to a different task".into());
+        }
+        Ok(record)
+    };
+    let initial = load()?;
+    let _lock = try_space_lock(&initial.space, true)
+        .map_err(|error| error.to_string())?
+        .ok_or("the task space is busy")?;
+    let mut record = load()?;
+    if record.space != initial.space
+        || record.target != initial.target
+        || unix_now().saturating_sub(record.created) >= MAX_WAIT_SEC
+    {
+        return Err("the original tab review has changed or expired".into());
+    }
+    let settled = snapshot(port, task_id).await?;
+    if eligible(&record, &settled) != Err("verified_patch_missing") {
+        return Err("the review is no longer waiting for a verified patch".into());
+    }
+    let root = settled
+        .task
+        .execution_root
+        .as_deref()
+        .filter(|root| Some(*root) == record.workspace.as_deref())
+        .ok_or("task workspace no longer matches the recorded workspace")?;
+    let report = settled
+        .task
+        .report
+        .as_ref()
+        .ok_or("task report is missing")?;
+    let patch_bytes = read_patch(patch).map_err(|error| error.to_string())?;
+    verify_patch(root, base, result, &patch_bytes, &report.changed_files).await?;
+    let digest = crate::read_output::sha256_hex(&patch_bytes);
+    let saved_patch = path.with_extension("patch");
+    write_atomic(&saved_patch, &patch_bytes).map_err(|error| error.to_string())?;
+    record.patch = Some(saved_patch);
+    record.patch_sha256 = Some(digest.clone());
+    record.reason = "verified_patch_registered".into();
+    write_json(&path, &record).map_err(|error| error.to_string())?;
+    Ok(json!({"task_id": task_id, "patch_sha256": digest, "queued_for_review": true}))
+}
+
+async fn verify_patch(
+    root: &Path,
+    base: &str,
+    result: &str,
+    patch_bytes: &[u8],
+    expected_files: &[String],
+) -> Result<(), String> {
+    let scratch = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let index = scratch.path().join("index");
+    let source = scratch.path().join("delivery.patch");
+    fs::write(&source, patch_bytes).map_err(|error| error.to_string())?;
+    let git = |args: &[&str]| {
+        let mut command = crate::git_diff::git(root);
+        command
+            .env("GIT_INDEX_FILE", &index)
+            .args(args)
+            .kill_on_drop(true);
+        async move {
+            let output = tokio::time::timeout(Duration::from_secs(15), command.output())
+                .await
+                .map_err(|_| "Git patch verification timed out")?
+                .map_err(|_| "could not start Git patch verification")?;
+            output
+                .status
+                .success()
+                .then_some(output.stdout)
+                .ok_or("Git could not verify the delivery patch")
+        }
+    };
+    git(&["read-tree", base]).await?;
+    git(&[
+        "apply",
+        "--cached",
+        "--binary",
+        "--",
+        source.to_str().ok_or("patch path is not UTF-8")?,
+    ])
+    .await?;
+    let replayed = git(&["write-tree"]).await?;
+    if !String::from_utf8_lossy(&replayed)
+        .trim()
+        .eq_ignore_ascii_case(result)
+    {
+        return Err("patch replay does not match the reported result tree".into());
+    }
+    let changed = git(&[
+        "diff-tree",
+        "--no-commit-id",
+        "--name-only",
+        "--no-renames",
+        "-r",
+        "-z",
+        base,
+        result,
+    ])
+    .await?;
+    let changed = std::str::from_utf8(&changed).map_err(|_| "patch paths must be UTF-8")?;
+    let mut actual: Vec<&str> = changed.split_terminator('\0').collect();
+    let mut expected: Vec<&str> = expected_files.iter().map(String::as_str).collect();
+    actual.sort_unstable();
+    expected.sort_unstable();
+    expected.dedup();
+    if actual.is_empty() || actual != expected {
+        return Err("patch paths do not match the original task report".into());
+    }
+    Ok(())
 }
 
 fn eligible(record: &PendingPage, snapshot: &Snapshot) -> Result<(), &'static str> {
@@ -170,13 +320,21 @@ fn eligible(record: &PendingPage, snapshot: &Snapshot) -> Result<(), &'static st
         return Err("calls_in_flight");
     }
     if !record.report.is_file()
-        || record
-            .patch
-            .as_deref()
-            .is_some_and(|patch| !patch.is_file())
         || (!task.acceptance_commands.is_empty() && !record.acceptance_passed)
     {
         return Err("outcome_not_preserved");
+    }
+    if (record.patch_required || record.patch.is_some())
+        && !record.patch.as_ref().is_some_and(|patch| {
+            if !patch.is_file() {
+                return false;
+            }
+            record.patch_sha256.as_ref().is_none_or(|sha| {
+                read_patch(patch).is_ok_and(|bytes| crate::read_output::sha256_hex(&bytes) == *sha)
+            })
+        })
+    {
+        return Err("verified_patch_missing");
     }
     Ok(())
 }
@@ -263,6 +421,7 @@ fn retry(reason: &str) -> bool {
             | "late_result_unconfirmed"
             | "calls_in_flight"
             | "reply_changed"
+            | "verified_patch_missing"
             | "retry_error"
     )
 }
@@ -359,6 +518,53 @@ pub(super) fn spawn_review(port: u16) {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn replay_requires_the_exact_tree_and_reported_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let git = |args: &[&str]| {
+            let mut cmd = crate::git_diff::git(root);
+            cmd.args(args);
+            async move {
+                let output = cmd.output().await.unwrap();
+                assert!(output.status.success(), "{:?}", output.stderr);
+                output.stdout
+            }
+        };
+        git(&["init", "-q"]).await;
+        let tracked = root.join("example.txt");
+        fs::write(&tracked, "before\n").unwrap();
+        git(&["add", "example.txt"]).await;
+        let base = String::from_utf8(git(&["write-tree"]).await).unwrap();
+        fs::write(&tracked, "after\n").unwrap();
+        git(&["add", "example.txt"]).await;
+        let result = String::from_utf8(git(&["write-tree"]).await).unwrap();
+        let (base, result) = (base.trim(), result.trim());
+        let patch = git(&["diff", "--binary", "--full-index", base, result]).await;
+        let original_index = fs::read(root.join(".git").join("index")).unwrap();
+        let expected = ["example.txt".to_owned()];
+
+        assert_eq!(
+            verify_patch(root, base, result, &patch, &expected).await,
+            Ok(())
+        );
+        assert!(
+            verify_patch(root, base, base, &patch, &expected)
+                .await
+                .is_err()
+        );
+        assert!(
+            verify_patch(root, base, result, &patch, &["other.txt".into()])
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fs::read(root.join(".git").join("index")).unwrap(),
+            original_index
+        );
+        assert_eq!(fs::read_to_string(tracked).unwrap(), "after\n");
+    }
+
     fn fixture() -> PendingPage {
         PendingPage {
             task_id: "t_review".into(),
@@ -370,6 +576,8 @@ mod tests {
             workspace: None,
             timed_out: true,
             patch: None,
+            patch_required: false,
+            patch_sha256: None,
             acceptance_passed: false,
             reason: "generating".into(),
             created: 0,
@@ -380,7 +588,7 @@ mod tests {
     fn pending_identity_and_reason_survive_reload() {
         let directory = tempfile::tempdir().unwrap();
         let record = fixture().stamp();
-        let path = record_path(directory.path(), &record);
+        let path = record_path(directory.path(), &record.task_id);
         enqueue(directory.path(), &record).unwrap();
         let mut duplicate = record.clone();
         duplicate.reason = "duplicate attempt".into();
@@ -417,11 +625,42 @@ mod tests {
     fn keeps_unconfirmed_timeout_and_protects_user_takeover() {
         assert!(retry("generating"));
         assert!(retry("late_result_unconfirmed"));
+        assert!(retry("verified_patch_missing"));
         assert!(!retry("space_not_agent_owned"));
         assert!(!retry("target_changed_or_unowned"));
         assert!(!retry("page_not_settled_for_task"));
         assert_eq!(review_interval(None), 1_800);
         assert_eq!(review_interval(Some("10")), 10);
+    }
+
+    #[test]
+    fn pending_write_requires_an_intact_delivery_patch() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = crate::task_bus::TaskBus::load(dir.path()).unwrap();
+        let mut task = bus
+            .submit_task(serde_json::from_value(json!({"prompt": "write"})).unwrap())
+            .unwrap();
+        let mut record = fixture().stamp();
+        record.task_id = task.task_id.clone();
+        record.timed_out = false;
+        record.patch_required = true;
+        record.report = dir.path().join("report.json");
+        fs::write(&record.report, "{}").unwrap();
+        task.status = TaskStatus::Completed;
+        task.dispatch_phase = Some(crate::task_bus::DispatchPhase::Sent);
+        let snapshot = Snapshot {
+            task,
+            mcp_heartbeat: McpHeartbeat::default(),
+        };
+
+        assert_eq!(eligible(&record, &snapshot), Err("verified_patch_missing"));
+        let patch = dir.path().join("delivery.patch");
+        fs::write(&patch, b"verified patch").unwrap();
+        record.patch = Some(patch.clone());
+        record.patch_sha256 = Some(crate::read_output::sha256_hex(b"verified patch"));
+        assert_eq!(eligible(&record, &snapshot), Ok(()));
+        fs::write(patch, b"changed").unwrap();
+        assert_eq!(eligible(&record, &snapshot), Err("verified_patch_missing"));
     }
 
     #[test]

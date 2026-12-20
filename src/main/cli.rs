@@ -611,6 +611,18 @@ pub(super) enum TaskAction {
         #[arg(long, allow_hyphen_values = true)]
         priority: i32,
     },
+    /// Verify a delivered Git patch and queue the original tab for cleanup.
+    RegisterPatch {
+        task_id: String,
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        #[arg(long)]
+        patch: PathBuf,
+        #[arg(long)]
+        base_tree: String,
+        #[arg(long)]
+        result_tree: String,
+    },
     /// Apply an explicitly authorized decision to one waiting Gemini card.
     Approval {
         task_id: String,

@@ -169,16 +169,15 @@ pub(super) async fn cleanup_finished_ego_page(port: u16, report: &mut DelegateRe
         .isolation
         .as_ref()
         .and_then(|isolation| {
-            isolation
-                .delivery_patch_path
-                .as_ref()
-                .or(isolation.patch_path.as_ref())
+            isolation.delivery_patch_path.as_ref().or_else(|| {
+                isolation
+                    .patch_path
+                    .as_ref()
+                    .filter(|_| isolation.patch_applicable)
+            })
         })
         .filter(|path| path.is_file());
-    if (changes || timed_out && !read_only) && patch.is_none() {
-        keep("verified_patch_missing");
-        return;
-    }
+    let patch_required = changes || timed_out && !read_only;
     let Some((space, target)) = cleanup
         .lease
         .target_id()
@@ -201,6 +200,8 @@ pub(super) async fn cleanup_finished_ego_page(port: u16, report: &mut DelegateRe
             workspace: cleanup.workspace_root.clone(),
             timed_out,
             patch: patch.cloned(),
+            patch_required,
+            patch_sha256: None,
             acceptance_passed: report.acceptance_passed == Some(true),
             reason: reason.to_owned(),
             created: 0,
@@ -216,6 +217,10 @@ pub(super) async fn cleanup_finished_ego_page(port: u16, report: &mut DelegateRe
             ));
         }
     };
+    if patch_required && patch.is_none() {
+        defer("verified_patch_missing");
+        return;
+    }
     if timed_out {
         defer("timed_out_pending_delivery_proof");
         return;

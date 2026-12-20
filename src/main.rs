@@ -800,6 +800,32 @@ async fn run_main() {
                     )
                     .await
                 }
+                TaskAction::RegisterPatch {
+                    task_id,
+                    port,
+                    patch,
+                    base_tree,
+                    result_tree,
+                } => {
+                    match gemlatch::ego_release::register_patch(
+                        port,
+                        &task_id,
+                        &patch,
+                        &base_tree,
+                        &result_tree,
+                    )
+                    .await
+                    {
+                        Ok(receipt) => {
+                            println!("{receipt}");
+                            0
+                        }
+                        Err(error) => {
+                            eprintln!("gemlatch task register-patch: {error}");
+                            1
+                        }
+                    }
+                }
                 TaskAction::Approval {
                     task_id,
                     port,
