@@ -31,15 +31,22 @@ pub const DEFAULT_RELEASE_DELAY_SEC: u64 = 10;
 const RELEASE_ATTEMPTS: u32 = 120;
 const RELEASE_RETRY_DELAY_SEC: u64 = 60;
 
-fn try_space_lock(space: &str, exclusive: bool) -> io::Result<Option<File>> {
+mod page_queue;
+pub(crate) use page_queue::{PendingPage, defer_page};
+
+fn coordination_root() -> PathBuf {
     #[cfg(windows)]
     let root = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     #[cfg(not(windows))]
     let root = std::env::temp_dir();
+    root.join("gemlatch")
+}
+
+fn try_space_lock(space: &str, exclusive: bool) -> io::Result<Option<File>> {
     let directory =
-        crate::runtime_state::make_directory(&root.join("gemlatch").join("ego-space-locks"))?;
+        crate::runtime_state::make_directory(&coordination_root().join("ego-space-locks"))?;
     let path = directory.join(format!(
         "{}.lock",
         crate::read_output::sha256_hex(space.as_bytes())
@@ -250,6 +257,13 @@ pub async fn run_release_worker(
     let Ok(Some(_queue_lock)) = try_space_lock(&format!("handback queue:{space}"), true) else {
         return 0;
     };
+    if page_queue::has_pending_space(port, &space).unwrap_or(false) {
+        if let Err(error) = page_queue::review_pending(port, Some(&space)).await {
+            append_log(log_file, &format!("page review failed: {error}"));
+        }
+        // The periodic reviewer hands the space back after resolving its last record.
+        return 0;
+    }
     let mut release_lock = None;
     for attempt in 0..RELEASE_ATTEMPTS {
         match gateway_has_no_active_tasks(port).await {
@@ -296,6 +310,10 @@ pub async fn run_release_worker(
         append_log(log_file, "skip reason=driver_not_ego");
         return 0;
     }
+    if page_queue::has_pending_space(port, &space).unwrap_or(true) {
+        append_log(log_file, "skip reason=page_cleanup_deferred");
+        return 0;
+    }
     match crate::ego_bridge::release_space().await {
         Ok(value) => {
             let released = value
@@ -324,42 +342,9 @@ pub async fn run_release_worker(
     }
 }
 
-/// Gateway startup self-heal: if a previous gateway crashed mid-delegate, the
-/// task space stays agent-owned forever. After startup (and managed-task
-/// recovery) has settled, release it when no task is active.
+/// Restart the durable page-review loop without opening any browser space.
 pub fn spawn_startup_check(port: u16) {
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(15)).await;
-        if !crate::ego_bridge::ego_release_enabled() {
-            return;
-        }
-        if crate::ego_bridge::driver_mode() == "cdp" || !crate::ego_bridge::ego_cli_installed() {
-            return;
-        }
-        let quiet = gateway_has_no_active_tasks(port).await == Ok(true);
-        if !quiet {
-            return;
-        }
-        let Ok(Some(_release_lock)) = try_space_lock(&crate::ego_bridge::ego_space_name(), true)
-        else {
-            return;
-        };
-        if gateway_has_no_active_tasks(port).await != Ok(true) {
-            return;
-        }
-        match crate::ego_bridge::release_space().await {
-            Ok(value) => {
-                let released = value
-                    .get("released")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
-                if released {
-                    eprintln!("ego-release: startup check released the task space");
-                }
-            }
-            Err(err) => eprintln!("ego-release: startup check skipped ({err})"),
-        }
-    });
+    page_queue::spawn_review(port);
 }
 
 #[cfg(test)]

@@ -12,13 +12,13 @@ const finished = { url: chat, last_user_task_id: "t_abcd", input_ready: true, in
 
 function run({ state = "finish", labels = ["p1"], ownership = "agent", failure = null,
   tabs = labels.map(label => ({ label, targetId: label, openedBy: "agent", url: chat })),
-  probe = finished, refreshedProbe = probe, absent = false, navigationFailure = false } = {}) {
+  probe = finished, refreshedProbe = probe, extraArgs = {}, absent = false, navigationFailure = false } = {}) {
   const directory = mkdtempSync(join(tmpdir(), "gemlatch-ego-release-"));
   try {
     const config = join(directory, "config.json");
     const out = join(directory, "output.json");
     const calls = join(directory, "calls.json");
-    writeFileSync(config, JSON.stringify({ state, out, args: { targetId: "p1", taskId: "t_abcd", url: chat, probe: "mock" } }));
+    writeFileSync(config, JSON.stringify({ state, out, args: { targetId: "p1", taskId: "t_abcd", url: chat, probe: "mock", ...extraArgs } }));
     const script = `
       import { appendFileSync } from "node:fs";
       globalThis.GEMLATCH_STATE = ${JSON.stringify(config)};
@@ -144,6 +144,9 @@ test("manual close, takeover, reused conversation and generation preserve pages"
     { labels: [] }, { ownership: "agentDelegatedToUser" },
     { probe: { ...finished, last_user_task_id: "t_ffff" } },
     { probe: { ...finished, generating: true } },
+    { probe: { ...finished, input_empty: false } },
+    { probe: { ...finished, captcha_required: true } },
+    { probe: { ...finished, approval_card_visible: true } },
     { tabs: [{ label: "p1", targetId: "p1", url: chat, openedBy: "unknown" }] },
   ]) {
     const result = run({ state: "closeFinished", ...options });
@@ -174,4 +177,17 @@ test("quota returns the refreshed document and leaves a non-quota page unchanged
   const other = run({ state: "readQuota", probe: null });
   assert.deepEqual(other.calls, [{ page: "p1" }]);
   assert.equal(other.response.value, null);
+});
+
+
+test("late reply inspection never closes and changed reply is preserved", () => {
+  const probe = { ...finished, last_reply: "preserved" };
+  const inspect = run({ state: "closeFinished", probe, extraArgs: { inspectOnly: true } });
+  assert.deepEqual(inspect.response.value, { closed: false, reason: "reply_ready", reply: "preserved" });
+  assert.deepEqual(inspect.calls, [{ page: "p1" }]);
+  const changed = run({ state: "closeFinished", probe, extraArgs: { expectedReply: "older" } });
+  assert.equal(changed.response.value.reason, "reply_changed");
+  assert.deepEqual(changed.calls, [{ page: "p1" }]);
+  const matched = run({ state: "closeFinished", probe, extraArgs: { expectedReply: "preserved" } });
+  assert.equal(matched.response.value.closed, true);
 });

@@ -85,7 +85,9 @@ pub(super) async fn cleanup_finished_ego_page(port: u16, report: &mut DelegateRe
         keep(reason);
         return;
     }
-    if report.status != TaskStatus::Completed || report.exit_code != EXIT_COMPLETED {
+    let timed_out = report.status == TaskStatus::TimedOut && report.exit_reason == "timed_out";
+    if !timed_out && (report.status != TaskStatus::Completed || report.exit_code != EXIT_COMPLETED)
+    {
         keep(report.exit_reason.as_str());
         return;
     }
@@ -105,8 +107,9 @@ pub(super) async fn cleanup_finished_ego_page(port: u16, report: &mut DelegateRe
         || report.acceptance_passed == Some(false)
         || report.report_copy_error.is_some()
         || report.report_copy_pending_since.is_some()
-        || report.partial_output
+        || (!timed_out && report.partial_output)
         || !report.blockers.is_empty()
+        || !report.questions.is_empty()
         || report.isolation.as_ref().is_some_and(|isolation| {
             isolation.retained_worktree.is_some() || isolation.preservation_error.is_some()
         })
@@ -124,7 +127,8 @@ pub(super) async fn cleanup_finished_ego_page(port: u16, report: &mut DelegateRe
         keep("gateway_snapshot_unavailable");
         return;
     };
-    if snapshot.task.status != TaskStatus::Completed
+    if snapshot.task.status != report.status
+        || snapshot.task.worker_interrupted
         || snapshot.task.acceptance_pending.is_some()
         || snapshot.mcp_heartbeat.in_flight_calls != 0
         || snapshot.mcp_heartbeat.acceptance_in_flight != 0
@@ -144,15 +148,17 @@ pub(super) async fn cleanup_finished_ego_page(port: u16, report: &mut DelegateRe
         .is_some_and(TaskTemplate::is_read_only);
     let changes =
         !report.changed_files.is_empty() || (!read_only && !report.git_diff_stat.trim().is_empty());
-    if changes
-        && !report.isolation.as_ref().is_some_and(|isolation| {
+    let patch = report
+        .isolation
+        .as_ref()
+        .and_then(|isolation| {
             isolation
                 .delivery_patch_path
-                .as_deref()
-                .or(isolation.patch_path.as_deref())
-                .is_some_and(Path::is_file)
+                .as_ref()
+                .or(isolation.patch_path.as_ref())
         })
-    {
+        .filter(|path| path.is_file());
+    if (changes || timed_out && !read_only) && patch.is_none() {
         keep("verified_patch_missing");
         return;
     }
@@ -164,6 +170,39 @@ pub(super) async fn cleanup_finished_ego_page(port: u16, report: &mut DelegateRe
     else {
         return;
     };
+    let defer = |reason: &str| {
+        let Some(report_path) = report_path else {
+            return;
+        };
+        let record = crate::ego_release::PendingPage {
+            task_id: report.task_id.clone(),
+            space: space.to_owned(),
+            target: target.to_owned(),
+            url: url.to_owned(),
+            probe: crate::gemini_dom::page_probe_script(&cleanup.selectors, timed_out),
+            report: report_path.to_path_buf(),
+            workspace: cleanup.workspace_root.clone(),
+            timed_out,
+            patch: patch.cloned(),
+            acceptance_passed: report.acceptance_passed == Some(true),
+            reason: reason.to_owned(),
+            created: 0,
+        }
+        .stamp();
+        if !crate::ego_bridge::ego_release_enabled() {
+            keep("periodic_review_disabled");
+        } else if let Err(error) = crate::ego_release::defer_page(port, &record) {
+            log(Err(format!("cannot defer page review: {error}")));
+        } else {
+            log(Ok(
+                json!({"closed":false,"reason":reason,"periodic_review":true}),
+            ));
+        }
+    };
+    if timed_out {
+        defer("timed_out_pending_delivery_proof");
+        return;
+    }
     let args = json!({"targetId": target, "taskId": report.task_id, "url": url,
                      "probe": crate::gemini_dom::page_probe_script(&cleanup.selectors, false)});
     for attempt in 0..=5 {
@@ -177,8 +216,16 @@ pub(super) async fn cleanup_finished_ego_page(port: u16, report: &mut DelegateRe
         let generating = result
             .as_ref()
             .is_ok_and(|value| value["reason"] == "generating");
-        if !generating || attempt == 5 {
-            log(result);
+        if !generating {
+            if result.is_err() {
+                defer("browser_unavailable");
+            } else {
+                log(result);
+            }
+            return;
+        }
+        if attempt == 5 {
+            defer("generating");
             return;
         }
         tokio::time::sleep(Duration::from_secs(5)).await;

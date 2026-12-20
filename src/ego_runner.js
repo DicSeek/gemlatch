@@ -178,7 +178,9 @@ async function runFinish() {
 
 async function closeFinished(args) {
   const entry = (await listTaskSpaces()).find((space) => space.name === SPACE);
-  if (!entry || entry.ownership !== "agent") return { closed: false, reason: "space_not_agent_owned" };
+  if (!entry) return { closed: false, reason: "space_absent" };
+  if (entry.ownership === "agentDelegatedToUser") return { closed: false, reason: "user_in_control" };
+  if (entry.ownership !== "agent") return { closed: false, reason: "space_not_agent_owned" };
   const task = await useTaskSpace(SPACE);
   const candidate = (await task.tabs()).find((tab) => tab.targetId === args.targetId);
   if (!candidate) return { closed: false, reason: "target_absent" };
@@ -195,6 +197,12 @@ async function closeFinished(args) {
   if (probe.generating) return { closed: false, reason: "generating" };
   if (!(probe.reply_count > 0) || !probe.input_ready || !probe.input_empty) {
     return { closed: false, reason: "editor_not_idle" };
+  }
+  if (args.inspectOnly) {
+    return { closed: false, reason: "reply_ready", reply: probe.last_reply };
+  }
+  if (args.expectedReply !== undefined && probe.last_reply !== args.expectedReply) {
+    return { closed: false, reason: "reply_changed" };
   }
   const current = (await task.tabs()).find((tab) => tab.targetId === args.targetId);
   const owner = (await listTaskSpaces()).find((space) => space.name === SPACE);
