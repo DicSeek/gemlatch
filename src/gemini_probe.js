@@ -55,15 +55,44 @@ function hasVisibleApprovalCard(document, approvalSelectors, isVisible) {
     });
 }
 
+const approvalLabel = text => (text || '').normalize('NFKC').replace(/[‘’]/g, "'")
+    .trim().replace(/\s+/g, ' ').toLowerCase();
+const approvalChoices = new Map([
+    ['allow once', 'allow_once'], ['允许一次', 'allow_once'], ['允許一次', 'allow_once'],
+    ['仅允许一次', 'allow_once'], ['僅允許一次', 'allow_once'],
+    ["don't allow", 'deny'], ['do not allow', 'deny'], ['deny', 'deny'],
+    ['不允许', 'deny'], ['不允許', 'deny'], ['拒绝', 'deny'], ['拒絕', 'deny'],
+    ['always allow', 'always_allow'], ['始终允许', 'always_allow'],
+    ['始終允許', 'always_allow'], ['一律允許', 'always_allow'],
+]);
+
+function isApprovalEcho(query) {
+    const lines = query.querySelectorAll('.query-text-line');
+    if (lines.length !== 1) return false;
+    const decision = approvalChoices.get(approvalLabel(lines[0].innerText));
+    if (!decision) return false;
+    const previous = query.closest('.conversation-container')?.previousElementSibling;
+    if (!previous?.matches('.conversation-container')) return false;
+    return Array.from(previous.querySelectorAll('remy-confirmation-card-v2,gem-banner.remy-confirmation-card-v2')).some(card => {
+        const buttons = Array.from(card.querySelectorAll('button'));
+        const decisions = buttons.map(button => approvalChoices.get(approvalLabel(button.innerText)));
+        return decisions.includes(decision) && decisions.includes('allow_once') && decisions.includes('deny')
+            && buttons.every((button, index) => !decisions[index] || button.disabled || button.getAttribute('aria-disabled') === 'true');
+    });
+}
+
+function lastTaskPromptId(userMessages) {
+    for (let index = userMessages.length - 1; index >= 0; index--) {
+        const message = userMessages[index];
+        const task = (message.innerText || '').match(/task_id="((?:t|task)_[a-f0-9_]+)"/i);
+        if (task) return task[1];
+        if (!isApprovalEcho(message)) break;
+    }
+    return null;
+}
+
 function exactApprovalCard(document, isVisible) {
     const selector = 'remy-confirmation-card-v2,dialog,[role="dialog"],[role="alertdialog"],[data-test-id*="confirmation"],[data-test-id*="approval"]';
-    const normalize = text => (text || '').normalize('NFKC').replace(/[‘’]/g, "'").trim().replace(/\s+/g, ' ').toLowerCase();
-    const choices = new Map([
-        ['allow once', 'allow_once'], ['允许一次', 'allow_once'], ['允許一次', 'allow_once'],
-        ['仅允许一次', 'allow_once'], ['僅允許一次', 'allow_once'],
-        ["don't allow", 'deny'], ['do not allow', 'deny'], ['deny', 'deny'], ['不允许', 'deny'], ['拒绝', 'deny'],
-        ['always allow', 'always_allow'], ['始终允许', 'always_allow'], ['一律允許', 'always_allow'],
-    ]);
     const ids = globalThis.__gemLatchApprovalIds ??= new WeakMap();
     const results = [];
     for (const card of document.querySelectorAll(selector)) {
@@ -79,14 +108,14 @@ function exactApprovalCard(document, isVisible) {
         let ambiguous = false;
         for (const button of card.querySelectorAll('button,[role="button"]')) {
             if (!isVisible(button) || button.closest('[disabled],[aria-disabled="true"],[hidden],[aria-hidden="true"],[inert]')) continue;
-            const decision = choices.get(normalize(button.innerText)) || choices.get(normalize(button.getAttribute('aria-label')));
+            const decision = approvalChoices.get(approvalLabel(button.innerText)) || approvalChoices.get(approvalLabel(button.getAttribute('aria-label')));
             if (!decision) continue;
             if (buttons.has(decision)) ambiguous = true;
             buttons.set(decision, button);
         }
         if (ambiguous || !buttons.has('allow_once') || !buttons.has('deny')) continue;
         const scope = lines.filter((line, index) => index !== headingIndex &&
-            !(index === 0 && app) && !choices.has(normalize(line))).join(' ');
+            !(index === 0 && app) && !approvalChoices.has(approvalLabel(line))).join(' ');
         const options = Array.from(buttons.keys());
         const signature = JSON.stringify([app, tool, scope, options]);
         if (ids.get(card)?.signature !== signature) {

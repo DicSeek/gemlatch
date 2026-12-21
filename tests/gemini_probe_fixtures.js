@@ -4,8 +4,8 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'gemini_probe.js'), 'utf8');
-const { hasVisibleApprovalCard, exactApprovalCard, replyFingerprint } = vm.runInNewContext(
-    `${source}\n({ hasVisibleApprovalCard, exactApprovalCard, replyFingerprint })`,
+const { hasVisibleApprovalCard, exactApprovalCard, replyFingerprint, lastTaskPromptId } = vm.runInNewContext(
+    `${source}\n({ hasVisibleApprovalCard, exactApprovalCard, replyFingerprint, lastTaskPromptId })`,
     { crypto: require("node:crypto").webcrypto },
 );
 
@@ -199,3 +199,19 @@ for (const [expected, control] of generationFixtures) {
     assert.equal(hasResponseStopControl(wrap(control), stopSelectors, visible), expected);
 }
 console.log(`${generationFixtures.length} response-generation fixtures passed`);
+
+const taskTurn = node('user-query', {}, 'task_id="t_abcd"');
+const allowEcho = node('user-query', {}, 'You said Always allow',
+    node('span', { class: 'query-text-line' }, 'Always allow'));
+const approvalTurn = node('div', { class: 'conversation-container' },
+    '', taskTurn, inlineV2Card({ 'aria-disabled': 'true' }));
+const echoTurn = node('div', { class: 'conversation-container' }, '', allowEcho);
+echoTurn.previousElementSibling = approvalTurn;
+assert.equal(lastTaskPromptId([taskTurn, allowEcho]), 't_abcd');
+const followup = node('user-query', {}, 'Please keep this conversation',
+    node('span', { class: 'query-text-line' }, 'Please keep this conversation'));
+node('div', { class: 'conversation-container' }, '', followup).previousElementSibling = echoTurn;
+assert.equal(lastTaskPromptId([taskTurn, allowEcho, followup]), null);
+echoTurn.previousElementSibling = node('div', { class: 'conversation-container' }, '', inlineV2Card());
+assert.equal(lastTaskPromptId([taskTurn, allowEcho]), null);
+console.log('Answered approval history fixtures passed');

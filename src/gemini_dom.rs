@@ -440,8 +440,7 @@ fn browser_probe_script(
             const replyCount = replies.length;
             const userMessages = Array.from(document.querySelectorAll('user-query,[data-test-id="user-query"]'))
                 .filter(n => !n.parentElement?.closest('user-query,[data-test-id="user-query"]'));
-            const lastUserText = userMessages.at(-1)?.innerText || '';
-            const lastUserTaskId = lastUserText.match(/task_id="((?:t|task)_[a-f0-9_]+)"/i)?.[1] || null;
+            const lastUserTaskId = lastTaskPromptId(userMessages);
             {decision_block}
             const modeControls = findModeControls(sel.mode_button, input);
             const activeMode = modeControls.find(control => control.active
