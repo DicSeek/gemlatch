@@ -164,6 +164,8 @@ test("watches a bound tab before its chat URL is known and reports page transiti
     [{ ...finished, approval_card_visible: true }, "approval_visible"],
     [{ ...finished, captcha_required: true }, "verification_required"],
     [{ ...finished, rate_limited: true }, "rate_limited"],
+    [{ ...finished, response_activity: { turn_complete: true } }, "turn_complete"],
+    [{ ...finished, response_activity: { tool_limit: true } }, "tool_limit"],
     [finished, "idle"],
   ]) {
     const result = run({ ...watch, probe });
@@ -171,6 +173,9 @@ test("watches a bound tab before its chat URL is known and reports page transiti
     assert.equal(result.response.value.chat_url, chat);
     assert.deepEqual(result.calls, [{ page: "p4" }]);
   }
+  const notification = run({ ...watch, probe: { ...finished, browser_notification: "matched" } });
+  assert.equal(notification.response.value.browser_notification, "matched");
+  assert.equal(notification.response.value.reason, "idle");
   const reused = run({ ...watch, probe: { ...finished, last_user_task_id: "t_efab" } });
   assert.deepEqual(reused.response.value, { generating: null, reason: "task_target_mismatch" });
   const otherUrl = run({ ...watch, extraArgs: { watch: true, url: chat + "-old" } });

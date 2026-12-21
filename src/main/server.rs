@@ -487,6 +487,7 @@ pub(super) fn app_with_max_mcp_body(
                     "unrestricted_fs": unrestricted_fs,
                     "active_task_id": bus.as_ref().and_then(|b| b.active_task_id()),
                     "active_task_ids": bus.as_ref().map_or_else(Vec::new, |b| b.active_task_ids()),
+                    "active_task_activity": bus.as_ref().map_or_else(Default::default, |b| b.active_task_activity()),
                     "in_flight_calls": bus.as_ref().map_or(0, |b| b.in_flight_calls()),
                 }))
             }),
@@ -563,6 +564,7 @@ pub(super) fn app_with_max_mcp_body(
                 Ok(Json(json!({
                     "active_task_id": bus.active_task_id(),
                     "active_task_ids": bus.active_task_ids(),
+                    "active_task_activity": bus.active_task_activity(),
                     "in_flight_calls": bus.in_flight_calls(),
                     "latest": bus.latest_task().map(|snapshot| bus.public_snapshot(snapshot)),
                     "ledger_summary": srv.ledger_summary(),

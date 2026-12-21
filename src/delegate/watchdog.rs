@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::clock::{DateTime, SecondsFormat, Utc};
+use crate::clock::{SecondsFormat, Utc};
 use serde_json::{Value, json};
 
 use crate::cdp::{CdpClient, CdpTarget, close_tab, list_targets};
@@ -2843,6 +2843,18 @@ async fn watchdog_loop(
         let browser_observation = match &probe_res {
             Ok(probe) if bound_probe => Some(BrowserObservation {
                 generating: probe.value.generating,
+                response_activity: (probe.value.last_user_task_id.as_deref() == Some(page.task_id)
+                    && !probe.value.login_redirect
+                    && !probe.value.rate_limited)
+                    .then(|| {
+                        let mut activity = probe.value.response_activity.clone()?;
+                        if !probe.value.input_ready || !probe.value.input_empty {
+                            activity.turn_complete = false;
+                            activity.tool_limit = false;
+                        }
+                        Some(activity)
+                    })
+                    .flatten(),
                 user_in_control: false,
                 model: probe.value.web_model.clone(),
                 approval_waiting: probe.value.approval_card_visible,
@@ -2866,6 +2878,7 @@ async fn watchdog_loop(
             {
                 Some(BrowserObservation {
                     generating: false,
+                    response_activity: None,
                     user_in_control: false,
                     model: page.web_meta.web_model.clone(),
                     approval_waiting: false,
@@ -2878,12 +2891,19 @@ async fn watchdog_loop(
             {
                 Some(BrowserObservation {
                     generating: false,
+                    response_activity: None,
                     user_in_control: true,
                     model: page.web_meta.web_model.clone(),
                     approval_waiting: false,
                     captcha_waiting: false,
                     approval: None,
                 })
+            }
+            _ if last_browser_observation
+                .as_ref()
+                .is_some_and(|browser| browser.response_activity.is_some()) =>
+            {
+                Some(BrowserObservation::default())
             }
             _ => None,
         };
@@ -2977,8 +2997,24 @@ async fn watchdog_loop(
 
         let heartbeat_active = envelope.is_some_and(|env| {
             env.mcp_heartbeat.in_flight_calls > 0
-                || (!read_only && recent_activity(&env.mcp_heartbeat, Duration::from_secs(15)))
+                || (!read_only && env.mcp_heartbeat.recent_activity(Duration::from_secs(15)))
         });
+        if !read_only
+            && probe.last_user_task_id.as_deref() == Some(page.task_id)
+            && !probe.login_redirect
+            && !probe.rate_limited
+            && !probe.generating
+            && probe
+                .response_activity
+                .as_ref()
+                .is_some_and(|activity| activity.tool_limit)
+            && envelope.is_some_and(|env| env.task.claimed_at.is_some())
+        {
+            // The same task can still receive a manual continuation before its deadline.
+            stability.reset_idle();
+            sleep_remainder(iter_started, Duration::from_millis(500)).await;
+            continue;
+        }
         // Gemini Web virtualizes the conversation and keeps at most ~10 rendered replies, so a
         // long `--continue` chat can hold `reply_count == baseline_replies` after a new reply
         // replaced the oldest one. Treat a changed last-reply fingerprint or length as a new
@@ -3417,17 +3453,6 @@ async fn sleep_remainder(started: Instant, min_interval: Duration) {
     if elapsed < min_interval {
         tokio::time::sleep(min_interval - elapsed).await;
     }
-}
-
-fn recent_activity(hb: &McpHeartbeat, window: Duration) -> bool {
-    let Some(ts) = hb.last_activity_at.as_deref() else {
-        return false;
-    };
-    let Ok(parsed) = DateTime::parse_from_rfc3339(ts) else {
-        return false;
-    };
-    let elapsed = Utc::now().signed_duration_since(parsed.with_timezone(&Utc));
-    elapsed.to_std().is_ok_and(|d| d < window)
 }
 
 fn matching_sentinel(page: &DelegatePage<'_>, reply: Option<&str>) -> Option<SentinelDone> {

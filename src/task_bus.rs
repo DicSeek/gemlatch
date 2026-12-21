@@ -235,6 +235,8 @@ pub struct BrowserRecovery {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserObservation {
     pub generating: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_activity: Option<crate::gemini_dom::ResponseActivity>,
     pub user_in_control: bool,
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -492,45 +494,79 @@ pub struct TaskSnapshot {
     pub seq: u64,
 }
 
+impl McpHeartbeat {
+    pub(crate) fn recent_activity(&self, window: Duration) -> bool {
+        self.last_activity_at
+            .as_deref()
+            .and_then(|timestamp| crate::clock::DateTime::parse_from_rfc3339(timestamp).ok())
+            .is_some_and(|timestamp| {
+                Utc::now()
+                    .signed_duration_since(timestamp.with_timezone(&Utc))
+                    .to_std()
+                    .is_ok_and(|elapsed| elapsed < window)
+            })
+    }
+}
+
 impl TaskSnapshot {
     pub fn activity(&self) -> &'static str {
-        if self.task.status.is_terminal() {
-            return "terminal";
+        task_activity(&self.task, Some(&self.mcp_heartbeat))
+    }
+}
+
+fn task_activity(task: &TaskRecord, heartbeat: Option<&McpHeartbeat>) -> &'static str {
+    if task.status.is_terminal() {
+        return "terminal";
+    }
+    if heartbeat.is_some_and(|hb| hb.acceptance_in_flight > 0) {
+        return "acceptance_running";
+    }
+    if heartbeat.is_some_and(|hb| hb.in_flight_calls > 0) {
+        return "tool_running";
+    }
+    if let Some(browser) = &task.browser_observation {
+        if browser.user_in_control {
+            return "user_in_control";
         }
-        if self.mcp_heartbeat.acceptance_in_flight > 0 {
-            return "acceptance_running";
+        if browser.approval_waiting {
+            return "approval_waiting";
         }
-        if self.mcp_heartbeat.in_flight_calls > 0 {
-            return "tool_running";
+        if browser.captcha_waiting {
+            return "captcha_waiting";
         }
-        if self.task.worker_interrupted {
-            return "interrupted";
-        }
-        if let Some(browser) = &self.task.browser_observation {
-            if browser.user_in_control {
-                return "user_in_control";
-            }
-            if browser.approval_waiting {
-                return "approval_waiting";
-            }
-            if browser.captcha_waiting {
-                return "captcha_waiting";
-            }
-            if browser.generating {
+        if let Some(page) = &browser.response_activity {
+            if page.generating() {
                 return "generating";
             }
+            if (page.turn_complete || page.tool_limit)
+                && task.dispatch_phase == Some(DispatchPhase::Sent)
+                && task.claimed_at.is_some()
+                && task
+                    .report
+                    .as_ref()
+                    .and_then(|report| report.formal_receipt)
+                    != Some(true)
+                && !heartbeat.is_some_and(|hb| hb.recent_activity(Duration::from_secs(15)))
+            {
+                return "idle_needs_continue";
+            }
+        } else if browser.generating && !task.worker_interrupted {
+            return "generating";
         }
-        if self.task.claimed_at.is_some() {
-            return "claimed";
-        }
-        match self.task.dispatch_phase {
-            Some(DispatchPhase::Preparing) => "preparing",
-            Some(DispatchPhase::Sending) => "sending",
-            Some(DispatchPhase::SendStateUnknown) => "awaiting_page_receipt",
-            Some(DispatchPhase::NotSent) => "not_sent",
-            Some(DispatchPhase::Sent) => "awaiting_claim",
-            None => "pending",
-        }
+    }
+    if task.worker_interrupted {
+        return "interrupted";
+    }
+    if task.claimed_at.is_some() {
+        return "claimed";
+    }
+    match task.dispatch_phase {
+        Some(DispatchPhase::Preparing) => "preparing",
+        Some(DispatchPhase::Sending) => "sending",
+        Some(DispatchPhase::SendStateUnknown) => "awaiting_page_receipt",
+        Some(DispatchPhase::NotSent) => "not_sent",
+        Some(DispatchPhase::Sent) => "awaiting_claim",
+        None => "pending",
     }
 }
 
@@ -1963,6 +1999,7 @@ impl TaskBus {
                 return Ok(false);
             }
             task.worker_interrupted = true;
+            task.browser_observation = None;
             if task.dispatch_phase == Some(DispatchPhase::Sending) {
                 task.dispatch_phase = Some(DispatchPhase::SendStateUnknown);
             }
@@ -2023,6 +2060,17 @@ impl TaskBus {
             }
             task.browser_observation = Some(observation);
             Ok(true)
+        })
+    }
+
+    pub(crate) fn clear_interrupted_browser_observation(
+        &self,
+        task_id: &str,
+    ) -> Result<(), TaskBusError> {
+        self.update_task_observation(task_id, |task| {
+            Ok(task.worker_interrupted
+                && !task.status.is_terminal()
+                && task.browser_observation.take().is_some())
         })
     }
 
@@ -2129,6 +2177,20 @@ impl TaskBus {
             .iter()
             .filter(|task| !task.status.is_terminal())
             .map(|task| task.task_id.clone())
+            .collect()
+    }
+
+    pub fn active_task_activity(&self) -> BTreeMap<String, &'static str> {
+        let guard = self.state.lock().expect("task bus mutex poisoned");
+        guard
+            .data
+            .tasks
+            .iter()
+            .filter(|task| !task.status.is_terminal())
+            .map(|task| {
+                let heartbeat = guard.heartbeats.get(&task.task_id);
+                (task.task_id.clone(), task_activity(task, heartbeat))
+            })
             .collect()
     }
 
@@ -2563,6 +2625,57 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_tasks_distinguish_a_finished_turn_from_tool_work() {
+        let temp = tempdir().unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+        let id = bus
+            .submit_task(sample_req("Continue original task", false))
+            .unwrap()
+            .task_id;
+        for phase in [
+            DispatchPhase::Preparing,
+            DispatchPhase::Sending,
+            DispatchPhase::Sent,
+        ] {
+            bus.record_dispatch_phase(&id, phase).unwrap();
+        }
+        bus.claim_pending_task(Some(&id)).unwrap();
+        bus.record_worker_interruption(&id).unwrap();
+        assert_eq!(bus.get_task(&id).unwrap().activity(), "interrupted");
+
+        let mut observation = BrowserObservation {
+            response_activity: Some(crate::gemini_dom::ResponseActivity {
+                sidebar_generating: Some(true),
+                turn_complete: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        bus.record_browser_observation(&id, observation.clone())
+            .unwrap();
+        assert_eq!(bus.active_task_activity()[&id], "generating");
+
+        observation
+            .response_activity
+            .as_mut()
+            .unwrap()
+            .sidebar_generating = Some(false);
+        bus.record_browser_observation(&id, observation).unwrap();
+        assert_eq!(bus.active_task_activity()[&id], "idle_needs_continue");
+        let mut snapshot = bus.get_task(&id).unwrap();
+        snapshot.mcp_heartbeat.in_flight_calls = 1;
+        assert_eq!(snapshot.activity(), "tool_running");
+        snapshot.mcp_heartbeat.in_flight_calls = 0;
+        snapshot.mcp_heartbeat.last_activity_at = Some(Utc::now().to_rfc3339());
+        assert_eq!(snapshot.activity(), "interrupted");
+        snapshot.task.status = TaskStatus::Completed;
+        assert_eq!(snapshot.activity(), "terminal");
+
+        bus.clear_interrupted_browser_observation(&id).unwrap();
+        assert_eq!(bus.active_task_activity()[&id], "interrupted");
+    }
+
+    #[test]
     fn one_time_approval_survives_restart_and_cannot_reopen_terminal_task() {
         let temp = tempdir().unwrap();
         let bus = TaskBus::load(temp.path()).unwrap();
@@ -2591,6 +2704,7 @@ mod tests {
             &id,
             BrowserObservation {
                 generating: false,
+                response_activity: None,
                 user_in_control: false,
                 model: None,
                 approval_waiting: true,

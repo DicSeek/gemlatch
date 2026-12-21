@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::cdp::{CdpClient, list_recovery_targets};
-use crate::gemini_dom::{page_probe_script, probe_page};
+use crate::gemini_dom::{DomSelectors, PageProbe, page_probe_script};
 use crate::local_http::get_json;
 use crate::runtime_state::validate_task_id;
 use crate::task_bus::BrowserRecovery;
@@ -16,14 +16,14 @@ const TAB_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const REPORT_GRACE: Duration = Duration::from_secs(15);
 
 pub async fn run_task_watch(port: u16, task_id: &str) -> i32 {
-    watch(port, task_id, false).await
+    watch(port, task_id, false, false).await
 }
 
-pub async fn run_task_watch_live(port: u16, task_id: &str) -> i32 {
-    watch(port, task_id, true).await
+pub async fn run_task_watch_live(port: u16, task_id: &str, browser_notifications: bool) -> i32 {
+    watch(port, task_id, true, browser_notifications).await
 }
 
-async fn watch(port: u16, task_id: &str, live_tab: bool) -> i32 {
+async fn watch(port: u16, task_id: &str, live_tab: bool, browser_notifications: bool) -> i32 {
     if let Err(error) = validate_task_id(task_id) {
         eprintln!("gemlatch task watch: {error}");
         return 1;
@@ -65,7 +65,13 @@ async fn watch(port: u16, task_id: &str, live_tab: bool) -> i32 {
         if live_tab {
             event["formal_receipt"] = task["report"]["formal_receipt"].clone();
             if first_terminal || Instant::now() >= next_probe {
-                tab_reading = read_original_tab(&snapshot, task_id, chat_url.as_deref()).await;
+                tab_reading = read_original_tab(
+                    &snapshot,
+                    task_id,
+                    chat_url.as_deref(),
+                    browser_notifications,
+                )
+                .await;
                 if let Some(url) = tab_reading["chat_url"].as_str() {
                     chat_url.get_or_insert_with(|| url.to_owned());
                 }
@@ -100,7 +106,12 @@ async fn watch(port: u16, task_id: &str, live_tab: bool) -> i32 {
     }
 }
 
-async fn read_original_tab(snapshot: &Value, task_id: &str, observed_url: Option<&str>) -> Value {
+async fn read_original_tab(
+    snapshot: &Value,
+    task_id: &str,
+    observed_url: Option<&str>,
+    browser_notifications: bool,
+) -> Value {
     let task = &snapshot["task"];
     let Ok(binding) = serde_json::from_value::<BrowserRecovery>(task["browser_recovery"].clone())
     else {
@@ -119,6 +130,7 @@ async fn read_original_tab(snapshot: &Value, task_id: &str, observed_url: Option
         .or_else(|| task["recovered_chat_url"].as_str())
         .or_else(|| snapshot["delegate_report"]["chat_url"].as_str())
         .filter(|url| is_specific_gemini_chat_url(url));
+    let probe = watch_probe_script(&binding.selectors, task_id, browser_notifications);
     let mut reading = if let Some(space) = binding.ego_space.as_deref() {
         let Some((target_space, raw_target)) = target
             .strip_prefix("ego://")
@@ -137,7 +149,7 @@ async fn read_original_tab(snapshot: &Value, task_id: &str, observed_url: Option
                 "taskId": task_id,
                 "url": chat_url,
                 "watch": true,
-                "probe": page_probe_script(&binding.selectors, false),
+                "probe": probe,
             }),
             TAB_PROBE_TIMEOUT,
         )
@@ -152,13 +164,38 @@ async fn read_original_tab(snapshot: &Value, task_id: &str, observed_url: Option
     } else {
         tokio::time::timeout(
             TAB_PROBE_TIMEOUT,
-            read_cdp_tab(&binding, target, task_id, chat_url),
+            read_cdp_tab(&binding, target, task_id, chat_url, &probe),
         )
         .await
         .unwrap_or_else(|_| unavailable("probe_unavailable"))
     };
     reading["target_id"] = json!(target);
     reading
+}
+
+fn watch_probe_script(
+    selectors: &DomSelectors,
+    task_id: &str,
+    browser_notifications: bool,
+) -> String {
+    let probe = page_probe_script(selectors, false);
+    if !browser_notifications {
+        return probe;
+    }
+    let helper = include_str!("../gemini_notifications.js");
+    let task_id = json!(task_id);
+    format!(
+        r#"(async () => {{
+        {helper}
+        const page = {probe};
+        if (page?.last_user_task_id === {task_id} && !page.login_redirect && !page.captcha_required) {{
+            const url = location.href;
+            const result = await readGeminiNotifications(location, navigator.serviceWorker, globalThis.Notification?.permission, {task_id});
+            if (location.href === url) page.browser_notification = result;
+        }}
+        return page;
+    }})()"#
+    )
 }
 
 fn unavailable(reason: &str) -> Value {
@@ -170,6 +207,7 @@ async fn read_cdp_tab(
     target_id: &str,
     task_id: &str,
     chat_url: Option<&str>,
+    probe: &str,
 ) -> Value {
     let Ok(targets) = list_recovery_targets(binding.cdp_port, false, TAB_PROBE_TIMEOUT).await
     else {
@@ -192,7 +230,11 @@ async fn read_cdp_tab(
     let Ok(client) = CdpClient::connect(socket, TAB_PROBE_TIMEOUT).await else {
         return unavailable("probe_unavailable");
     };
-    let Ok(page) = probe_page(&client, &binding.selectors).await else {
+    let Ok(mut raw) = client.eval_json(probe).await else {
+        return unavailable("probe_unavailable");
+    };
+    let browser_notification = raw.get_mut("browser_notification").map(Value::take);
+    let Ok(page) = serde_json::from_value::<PageProbe>(raw) else {
         return unavailable("probe_unavailable");
     };
     if !gemini_tab_urls_match(&page.url, &target.url)
@@ -212,8 +254,28 @@ async fn read_cdp_tab(
         "generating"
     } else if !page.input_ready || !page.input_empty {
         "editor_not_idle"
+    } else if page
+        .response_activity
+        .as_ref()
+        .is_some_and(|activity| activity.tool_limit)
+    {
+        "tool_limit"
+    } else if page
+        .response_activity
+        .as_ref()
+        .is_some_and(|activity| activity.turn_complete)
+    {
+        "turn_complete"
     } else {
         "idle"
     };
-    json!({ "reason": reason, "generating": page.generating, "chat_url": page.url })
+    let mut reading =
+        json!({ "reason": reason, "generating": page.generating, "chat_url": page.url });
+    if let Some(activity) = page.response_activity {
+        reading["response_activity"] = json!(activity);
+    }
+    if let Some(notification) = browser_notification {
+        reading["browser_notification"] = notification;
+    }
+    reading
 }

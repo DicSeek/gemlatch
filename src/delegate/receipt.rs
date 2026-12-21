@@ -11,7 +11,7 @@ use crate::task_bus::{
     BrowserObservation, BrowserRecovery, DispatchPhase, FinalizeTaskRequest, TaskBus, TaskStatus,
 };
 
-use super::session::{TaskEnvelope, is_specific_gemini_chat_url};
+use super::session::{TaskEnvelope, gemini_tab_urls_match, is_specific_gemini_chat_url};
 
 pub async fn run_recover_receipt(
     port: u16,
@@ -107,7 +107,7 @@ async fn find_original_message(
             continue;
         };
         if probe.last_user_task_id.as_deref() != Some(task_id)
-            || !is_specific_gemini_chat_url(&probe.url)
+            || !gemini_tab_urls_match(&probe.url, &target.url)
         {
             continue;
         }
@@ -168,6 +168,7 @@ pub async fn observe_interrupted_task(
     crate::ego_bridge::TASK_EGO_SPACE
         .scope(binding.ego_space.clone(), async {
             let mut previous_result = None;
+            let mut previous_idle = None;
             loop {
                 let Ok(snapshot) = bus.get_task(&task_id) else {
                     return;
@@ -186,12 +187,49 @@ pub async fn observe_interrupted_task(
                 )
                 .await;
                 if let Ok(Ok((page, reply, _))) = observed {
+                    if snapshot
+                        .task
+                        .recovered_chat_url
+                        .as_deref()
+                        .is_some_and(|url| !gemini_tab_urls_match(&page.url, url))
+                    {
+                        previous_idle = None;
+                        previous_result = None;
+                        let _ = bus.clear_interrupted_browser_observation(&task_id);
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        continue;
+                    }
                     let _ = bus.record_dispatch_phase(&task_id, DispatchPhase::Sent);
                     let _ = bus.record_recovered_chat(&task_id, &page.url);
+                    let mut activity = page.response_activity.clone().filter(|_| {
+                        !page.login_redirect
+                            && !page.rate_limited
+                            && !page.captcha_required
+                            && !page.approval_card_visible
+                    });
+                    if let Some(evidence) = activity.as_mut()
+                        && (!page.input_ready || !page.input_empty)
+                    {
+                        evidence.turn_complete = false;
+                        evidence.tool_limit = false;
+                    }
+                    if let Some(evidence) = activity.as_mut().filter(|evidence| {
+                        !evidence.generating() && (evidence.turn_complete || evidence.tool_limit)
+                    }) {
+                        let sample = evidence.clone();
+                        if previous_idle.as_ref() != Some(&sample) {
+                            evidence.turn_complete = false;
+                            evidence.tool_limit = false;
+                        }
+                        previous_idle = Some(sample);
+                    } else {
+                        previous_idle = None;
+                    }
                     let _ = bus.record_browser_observation(
                         &task_id,
                         BrowserObservation {
                             generating: page.generating,
+                            response_activity: activity,
                             user_in_control: false,
                             model: page.web_model.clone(),
                             approval_waiting: page.approval_card_visible,
@@ -237,7 +275,9 @@ pub async fn observe_interrupted_task(
                     }
                     previous_result = result;
                 } else {
+                    previous_idle = None;
                     previous_result = None;
+                    let _ = bus.clear_interrupted_browser_observation(&task_id);
                 }
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }

@@ -419,11 +419,15 @@ async function main() {
             };
             if (args.watch) {
               result.chat_url = probe.url;
+              if (probe.response_activity) result.response_activity = probe.response_activity;
+              if (probe.browser_notification) result.browser_notification = probe.browser_notification;
               if (probe.login_redirect) result.reason = "login_required";
               else if (probe.captcha_required) result.reason = "verification_required";
               else if (probe.rate_limited) result.reason = "rate_limited";
               else if (probe.approval_card_visible) result.reason = "approval_visible";
               else if (!probe.generating && !probe.input_ready) result.reason = "editor_not_idle";
+              else if (result.reason === "idle" && probe.response_activity?.tool_limit) result.reason = "tool_limit";
+              else if (result.reason === "idle" && probe.response_activity?.turn_complete) result.reason = "turn_complete";
             }
           }
         }

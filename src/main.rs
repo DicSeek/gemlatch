@@ -952,10 +952,16 @@ async fn run_main() {
                 TaskAction::Watch {
                     port,
                     live_tab,
+                    browser_notifications,
                     task_id,
                 } => {
                     if live_tab {
-                        gemlatch::delegate::run_task_watch_live(port, &task_id).await
+                        gemlatch::delegate::run_task_watch_live(
+                            port,
+                            &task_id,
+                            browser_notifications,
+                        )
+                        .await
                     } else {
                         gemlatch::delegate::run_task_watch(port, &task_id).await
                     }

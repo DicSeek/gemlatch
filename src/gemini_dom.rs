@@ -206,6 +206,20 @@ pub struct ApprovalCard {
     pub options: Vec<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResponseActivity {
+    pub stop_visible: bool,
+    pub sidebar_generating: Option<bool>,
+    pub turn_complete: bool,
+    pub tool_limit: bool,
+}
+
+impl ResponseActivity {
+    pub fn generating(&self) -> bool {
+        self.stop_visible || self.sidebar_generating == Some(true)
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PageProbe {
     pub url: String,
@@ -226,6 +240,8 @@ pub struct PageProbe {
     pub input_empty: bool,
     pub send_enabled: bool,
     pub generating: bool,
+    #[serde(default)]
+    pub response_activity: Option<ResponseActivity>,
     pub approval_card_visible: bool,
     #[serde(default)]
     pub approval: Option<ApprovalCard>,
@@ -450,6 +466,7 @@ fn browser_probe_script(
                 && /^\/(?:u\/\d+\/)?app\/[^/]+\/?$/.test(location.pathname);
             const uiMode = explicitMode ?? (isSavedChat && hasVisibleTaskPlan(document, isVis) ? 'task' : null);
             const webModel = currentWebModel(document, sel.model_picker, sel.model_option, isVis);
+            const response = responseActivity(document, location, sel.stop_button, isVis);
             return {{
                 url,
                 page_lang: (() => {{ const l = document.documentElement && document.documentElement.lang ? String(document.documentElement.lang).trim() : ''; return l.length > 0 ? l : null; }})(),
@@ -462,7 +479,8 @@ fn browser_probe_script(
                 input_ready: !!input,
                 input_empty: !input || (input.innerText || '').trim().length === 0,
                 send_enabled: sendEnabled,
-                generating: hasResponseStopControl(document, sel.stop_button, isVis),
+                generating: response.stop_visible || response.sidebar_generating === true,
+                response_activity: response,
                 approval_card_visible: approvalVisible,
                 approval: approval?.details || null,
                 user_message_count: userMessages.length,

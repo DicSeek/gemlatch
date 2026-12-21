@@ -728,6 +728,9 @@ pub(super) enum TaskAction {
         /// Also read the original Gemini tab without opening or focusing a page.
         #[arg(long)]
         live_tab: bool,
+        /// Read Gemini's visible service-worker notifications from the original tab.
+        #[arg(long, requires = "live_tab")]
+        browser_notifications: bool,
         task_id: String,
     },
     /// Cancel active tasks belonging to a batch and mark its checkpoint cancelled.

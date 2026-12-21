@@ -432,6 +432,10 @@ Agent 可运行 `gemlatch task status <task-id>` 查看任务详情，或运行 
 
 运行 `gemlatch task watch <task-id> --live-tab` 可同时查看原 Gemini 标签的实时状态。`live_tab` 会显示生成中、等待工具审批或人工验证、限额、空闲和标签失联。原标签通过浏览器目标 ID 与页面中的任务 ID 核对，探测不会打开、聚焦、刷新或操作标签。浏览器暂时不可读时，网关的领取、工具调用和验收状态仍会继续输出。受管任务到终态后，命令最多再等 15 秒收取交付报告。如果原页仍在生成，继续观察原页，直到生成停止或标签失联。旧任务如果没有保存浏览器目标，会显示 `target_not_bound`。运行中的任务可以用 `task append` 追补要求，继续使用原任务 ID。
 
+`/health.active_task_activity` 汇总每个在途任务的实际活动。GemLatch 读取原会话的停止按钮、侧栏对应会话的转圈标记以及 MCP 工具活动。`idle_needs_continue` 表示页面已显示 Complete 或工具次数上限，任务已领取并且暂缺正式回执。任务仍有效时，可以在原会话发送 `@你的应用名 请继续 task_id="原任务ID"，先检查已经完成的工作，只处理剩余事项，最后调用 report_task_done`。`completed_unreported` 是已经结束但缺正式回执的状态。先查看保存的结果和当前文件，再决定如何补验。浏览器状态观测不会自动续发。
+
+加上 `--browser-notifications` 可读取 Gemini 自己发出的、目前仍可由原标签读取的 Service Worker 通知。`live_tab.browser_notification=matched` 表示通知携带对应的任务 ID 或对话地址，`unlinked` 表示可见通知缺少可用于核对的标识。这个字段是辅助线索，交付仍以 `progress.formal_receipt` 和验收为准。该选项使用浏览器已有权限。浏览器未开放通知、通知已消失或网页使用其他方式发送通知时，继续以页面和网关状态为准。
+
 Google 人机验证期间，`gemlatch task watch <task-id>` 会显示 `captcha_waiting`。在原标签页手动完成验证，并让委派命令继续运行。发送前遇到验证时，GemLatch 会等原对话和编辑器准备好再发送。发送后遇到验证时，GemLatch 会核对原任务 ID 并继续等回执。等待超时会报告 `needs_human`。如果报告显示已发送或发送结果未知，先核对原对话和回执。
 
 `gemlatch task quota --port 3006` 查询最近观测，不打开 Gemini 页面，也不发送消息。使用 `GEMLATCH_QUOTA_ACCOUNT` 设置一个不含凭据的账号别名。同一账号的直接派单进程使用同一个别名，不同账号使用不同别名。`task batch-submit` 会固化提交者的别名，供网关启动和恢复该批次。未设置时使用 `default`。记录区分页面重置提示、推算冷却和已过期观测。缺少页面证据时，模型的剩余额度和总限额均为 `null`。页面日期未标时区时按派单机器的本地时区解释，结果以 UTC 输出。

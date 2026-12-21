@@ -812,11 +812,14 @@ impl WorkspaceManager {
         };
         let page_receipt =
             snapshot.task.dispatch_phase == Some(gemlatch::task_bus::DispatchPhase::Sent);
+        let activity = snapshot.activity();
         let progress = json!({
             "page_receipt": page_receipt,
             "claimed_at": snapshot.task.claimed_at,
             "first_tool_success_at": snapshot.mcp_heartbeat.first_successful_business_tool_at,
             "completed_tool_calls": snapshot.mcp_heartbeat.completed_calls,
+            "formal_receipt": snapshot.task.report.as_ref().and_then(|report| report.formal_receipt),
+            "needs_continuation": activity == "idle_needs_continue",
             "connection": if snapshot.task.status == TaskStatus::RateLimited {
                 "rate_limited"
             } else if snapshot.mcp_heartbeat.first_successful_business_tool_at.is_some() {
@@ -833,7 +836,7 @@ impl WorkspaceManager {
         Ok(json!({
             "task": snapshot.task, "mcp_heartbeat": snapshot.mcp_heartbeat,
             "seq": snapshot.seq, "ledger_summary": ledger_summary, "delegate_report": report,
-            "activity": snapshot.activity(),
+            "activity": activity,
             "progress": progress,
             "worker_claimed": snapshot.task.claimed_at.is_some(),
             "acceptance_passed": snapshot.task.report.as_ref().and_then(|report| report.acceptance_passed)

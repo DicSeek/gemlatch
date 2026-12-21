@@ -200,6 +200,24 @@ for (const [expected, control] of generationFixtures) {
 }
 console.log(`${generationFixtures.length} response-generation fixtures passed`);
 
+const readActivity = vm.runInNewContext(generationSource + '\nresponseActivity', { URL });
+const chat = new URL('https://gemini.google.com/app/current?hl=en');
+const currentChat = (...children) => node('a', { href: '/app/current?hl=zh-CN' }, '', ...children);
+const sidebar = (...children) => node('nav', {}, '', ...children);
+const activity = (...children) => readActivity(node('body', {}, '', ...children), chat, stopSelectors, visible);
+const otherChat = node('a', { href: '/app/other' }, '', node('mat-spinner'));
+assert.equal(activity(sidebar(currentChat(), otherChat)).sidebar_generating, false);
+assert.equal(activity(sidebar(currentChat(node('mat-spinner')), otherChat)).sidebar_generating, true);
+assert.equal(activity(sidebar(currentChat(node('mat-spinner', { 'aria-hidden': 'true' })), otherChat)).sidebar_generating, false);
+assert.equal(activity(sidebar(otherChat)).sidebar_generating, null);
+assert.equal(activity(node('button', { 'aria-label': 'Stop response' })).stop_visible, true);
+assert.equal(activity(node('remy-plan-pill', {}, 'Complete')).turn_complete, true);
+assert.equal(activity(node('message-content', {}, '', node('remy-plan-pill', {}, 'Complete'))).turn_complete, false);
+assert.equal(activity(node('div', { role: 'alert' }, 'Maximum number of tool calls reached')).tool_limit, true);
+assert.equal(activity(node('div', { role: 'status' }, '工具调用次数已达上限')).tool_limit, true);
+assert.equal(activity(node('div', { role: 'alert' }, 'Daily model limit reached')).tool_limit, false);
+console.log('Exact sidebar, task completion, and tool-limit fixtures passed');
+
 const taskTurn = node('user-query', {}, 'task_id="t_abcd"');
 const allowEcho = node('user-query', {}, 'You said Always allow',
     node('span', { class: 'query-text-line' }, 'Always allow'));
