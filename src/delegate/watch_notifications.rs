@@ -29,7 +29,16 @@ pub(super) enum DesktopNotification {
         received_at: jiff::Timestamp,
         title: String,
         body: String,
+        origin: NotificationOrigin,
     },
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum NotificationOrigin {
+    SiteAttribution,
+    TitleAndTaskMarker,
 }
 
 #[cfg(windows)]
@@ -100,6 +109,20 @@ fn matches_task(body: &str, marker: Option<&str>) -> bool {
     marker.is_some_and(|marker| body.trim_start().starts_with(marker))
 }
 
+#[cfg(any(windows, test))]
+fn notification_origin(
+    gemini_attribution: Option<bool>,
+    title: &str,
+    task_matches: bool,
+) -> Option<NotificationOrigin> {
+    match gemini_attribution {
+        Some(true) => Some(NotificationOrigin::SiteAttribution),
+        // Windows can omit site attribution from the notification snapshot.
+        None if title == "Gemini" && task_matches => Some(NotificationOrigin::TitleAndTaskMarker),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,5 +152,22 @@ mod tests {
             Some(marker)
         ));
         assert!(!matches_task(marker, None));
+    }
+
+    #[test]
+    fn absent_attribution_requires_the_exact_title_and_task_match() {
+        use NotificationOrigin::{SiteAttribution, TitleAndTaskMarker};
+
+        assert_eq!(
+            notification_origin(None, "Gemini", true),
+            Some(TitleAndTaskMarker)
+        );
+        assert_eq!(notification_origin(None, "Gemini", false), None);
+        assert_eq!(notification_origin(None, "Gemini update", true), None);
+        assert_eq!(notification_origin(Some(false), "Gemini", true), None);
+        assert_eq!(
+            notification_origin(Some(true), "Gemini", false),
+            Some(SiteAttribution)
+        );
     }
 }

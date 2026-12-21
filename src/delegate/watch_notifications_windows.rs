@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, Result};
 use windows_future::{AsyncStatus, IAsyncOperation};
 
-use super::{DesktopNotification, from_gemini, matches_task};
+use super::{DesktopNotification, from_gemini, matches_task, notification_origin};
 use crate::redact::{Redactor, TextKind};
 
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
@@ -146,7 +146,7 @@ fn read_gemini_notice(
         .Visual()?
         .GetBinding(&KnownNotificationBindings::ToastGeneric()?)?
         .GetTextElements()?;
-    let mut from_gemini_site = false;
+    let mut gemini_attribution = None;
     let mut lines = Vec::new();
     for element in text {
         let value = element.Text()?.to_string();
@@ -155,13 +155,10 @@ fn read_gemini_notice(
             .and_then(|hints| hints.Lookup(&HSTRING::from("placement")))
             .is_ok_and(|value| value == "attribution");
         if is_attribution {
-            from_gemini_site = from_gemini(&value);
+            gemini_attribution = Some(gemini_attribution.unwrap_or(true) && from_gemini(&value));
         } else if !value.is_empty() {
             lines.push(value);
         }
-    }
-    if !from_gemini_site {
-        return Ok(None);
     }
     let mut lines = lines.into_iter();
     let title = lines.next().unwrap_or_default();
@@ -171,9 +168,12 @@ fn read_gemini_notice(
     ) else {
         return Ok(None);
     };
-    if !created_at.is_some_and(|created_at| received_at >= created_at)
-        || !matches_task(&body, marker)
-    {
+    let task_matches = created_at.is_some_and(|created_at| received_at >= created_at)
+        && matches_task(&body, marker);
+    let Some(origin) = notification_origin(gemini_attribution, &title, task_matches) else {
+        return Ok(None);
+    };
+    if !task_matches {
         return Ok(Some(DesktopNotification::Unlinked));
     }
     let redact = Redactor::default();
@@ -183,6 +183,7 @@ fn read_gemini_notice(
         received_at,
         title: redact.redact(TextKind::Output, &title),
         body: redact.redact(TextKind::Output, &body),
+        origin,
     }))
 }
 
