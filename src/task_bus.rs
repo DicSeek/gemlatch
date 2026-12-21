@@ -178,6 +178,9 @@ pub struct TaskReport {
     #[serde(default)]
     pub acceptance_passed: Option<bool>,
     pub reported_at: String,
+    /// None denotes a legacy record whose provenance was not persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formal_receipt: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol_summary: Option<String>,
 }
@@ -1288,6 +1291,7 @@ impl TaskBus {
             acceptance_passed,
             symbol_summary,
             reported_at: timestamp,
+            formal_receipt: Some(true),
         });
         let record = task.clone();
         drop(guard);
@@ -1355,6 +1359,7 @@ impl TaskBus {
             acceptance_passed: Some(true),
             symbol_summary,
             reported_at: timestamp,
+            formal_receipt: Some(true),
         });
         let record = task.clone();
         drop(guard);
@@ -1438,6 +1443,7 @@ impl TaskBus {
                 acceptance_passed: Some(false),
                 symbol_summary,
                 reported_at: timestamp,
+                formal_receipt: Some(true),
             });
         } else if task.status != TaskStatus::Running {
             task.status = TaskStatus::Running;
@@ -1523,7 +1529,17 @@ impl TaskBus {
         let timestamp = now();
         let next_seq = guard.seq.saturating_add(1);
         let task = &mut next_data.tasks[index];
-        task.status = req.status;
+        let unclaimed_completion = task.managed
+            && task.claimed_at.is_none()
+            && matches!(
+                req.status,
+                TaskStatus::Completed | TaskStatus::CompletedUnreported
+            );
+        task.status = if unclaimed_completion {
+            TaskStatus::Failed
+        } else {
+            req.status
+        };
         task.acceptance_pending = None;
         task.updated_at = timestamp.clone();
         task.completed_at = Some(timestamp.clone());
@@ -1533,6 +1549,9 @@ impl TaskBus {
         }
         if req.error_code.is_some() {
             task.error_code = req.error_code;
+        }
+        if unclaimed_completion {
+            task.error_code = Some("task_not_claimed".into());
         }
         if req.duration_ms.is_some() {
             task.duration_ms = req.duration_ms;
@@ -1547,7 +1566,7 @@ impl TaskBus {
             || !req.questions.is_empty()
             || !req.risk_points.is_empty()
         {
-            let report_status = match req.status {
+            let report_status = match task.status {
                 TaskStatus::Completed | TaskStatus::CompletedUnreported => ReportStatus::Completed,
                 TaskStatus::NeedsInput => ReportStatus::NeedsInput,
                 _ => ReportStatus::Failed,
@@ -1563,6 +1582,7 @@ impl TaskBus {
                 acceptance_passed: None,
                 symbol_summary: None,
                 reported_at: timestamp,
+                formal_receipt: Some(false),
             });
         }
         if crate::budgets::encode_json(&task.report, crate::budgets::TASK_INPUT_BYTES).is_err() {
@@ -2247,6 +2267,35 @@ mod tests {
             wait_for_global_slot: false,
             force,
         }
+    }
+
+    #[test]
+    fn managed_web_completion_requires_a_claim_and_preserves_receipt_provenance() {
+        let temp = tempdir().unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+        let mut request = sample_req("Inspect a fixture", true);
+        request.managed = Some(Default::default());
+        request.template = Some(TaskTemplate::Recon);
+        let finalize = || {
+            serde_json::from_value(serde_json::json!({
+                "status": "completed",
+                "summary": "A result from the Web page"
+            }))
+            .unwrap()
+        };
+        let unclaimed = bus.submit_task(request.clone()).unwrap();
+        let rejected = bus.finalize_task(&unclaimed.task_id, finalize()).unwrap();
+        assert_eq!(rejected.status, TaskStatus::Failed);
+        assert_eq!(rejected.error_code.as_deref(), Some("task_not_claimed"));
+        assert_eq!(rejected.report.unwrap().formal_receipt, Some(false));
+
+        let claimed = bus.submit_task(request).unwrap();
+        bus.claim_pending_task(Some(&claimed.task_id))
+            .unwrap()
+            .unwrap();
+        let completed = bus.finalize_task(&claimed.task_id, finalize()).unwrap();
+        assert_eq!(completed.status, TaskStatus::Completed);
+        assert_eq!(completed.report.unwrap().formal_receipt, Some(false));
     }
 
     #[test]

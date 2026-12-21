@@ -575,6 +575,16 @@ impl CdpClient {
     }
 
     pub async fn bring_to_front(&self) -> Result<(), CdpError> {
+        if self.is_ego()
+            || self
+                .eval_json("document.hasFocus()")
+                .await
+                .ok()
+                .and_then(|v| v.as_bool())
+                == Some(true)
+        {
+            return Ok(());
+        }
         let _ = self
             .call("Page.bringToFront", json!({}), Duration::from_secs(5))
             .await?;

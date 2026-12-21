@@ -193,6 +193,15 @@ pub(super) struct ChatDeleteArgs {
 /// One-shot detached worker that hands the ego task space back to the user.
 #[derive(Args)]
 pub(super) struct EgoReleaseArgs {
+    /// List reservations and their last recorded task/browser state.
+    #[arg(long, conflicts_with_all = ["slot", "close_task"])]
+    pub(super) slots: bool,
+    /// Read the live state of exactly matched agent-owned slot targets.
+    #[arg(long, requires = "slots")]
+    pub(super) probe: bool,
+    /// Review and close only an eligible, recorded GemLatch-owned task page.
+    #[arg(long, value_name = "TASK_ID", conflicts_with = "slot")]
+    pub(super) close_task: Option<String>,
     /// Reconcile only this task's slot without closing or handing back any browser page.
     #[arg(long, value_name = "TASK_ID")]
     pub(super) slot: Option<String>,

@@ -254,6 +254,10 @@ pub struct BatchCheckpointItem {
     pub error: Option<String>,
     pub retry_after_sec: Option<u64>,
     pub duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_claimed_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub formal_receipt: Option<bool>,
     #[serde(default, skip_serializing_if = "crate::metrics::TaskMetrics::is_zero")]
     pub metrics: crate::metrics::TaskMetrics,
     pub updated_at: String,

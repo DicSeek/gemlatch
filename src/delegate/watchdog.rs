@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use crate::clock::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 
-use crate::cdp::{CdpClient, CdpTarget, activate_tab, close_tab, list_targets};
+use crate::cdp::{CdpClient, CdpTarget, close_tab, list_targets};
 use crate::gemini_dom::{
     DomError, DomSelectors, PageProbe, SentinelDone, attach_files_bound, ensure_ui_mode,
     ensure_web_model_candidates, extract_nonce_result, parse_sentinel, prepare_prompt,
@@ -1463,9 +1463,6 @@ pub(super) async fn execute_prepared(
     };
     let ui_hold_started = Instant::now();
     // Best-effort bring tab forward so Chrome does not throttle cold-start hydration.
-    if !opts.continue_chat {
-        let _ = activate_tab(opts.cdp_port, &target.id, Duration::from_secs(2)).await;
-    }
     let connect_started = Instant::now();
     let cdp = match CdpClient::connect(ws_url, Duration::from_secs(5)).await {
         Ok(c) => c,
@@ -1483,9 +1480,6 @@ pub(super) async fn execute_prepared(
         }
     };
     let connect_ms = connect_started.elapsed().as_millis() as u64;
-    if !opts.continue_chat {
-        let _ = tokio::time::timeout(Duration::from_secs(2), cdp.bring_to_front()).await;
-    }
 
     let mut page = DelegatePage {
         opts: &opts,
@@ -2782,6 +2776,11 @@ async fn watchdog_loop(
             continue;
         }
 
+        if envelope.is_some_and(|env| env.task.managed && env.task.claimed_at.is_none()) {
+            page.refresh_chat_url(session, last_saved_url).await;
+            return Ok(finish_with_fallback(&page, envelope, fallback).await);
+        }
+
         if instructions_pending {
             if !instruction_follow_up_attempted
                 && let Some(guard) = page.acquire_follow_up_guard().await
@@ -2960,7 +2959,10 @@ async fn watchdog_loop(
             continue;
         }
 
-        if page.opts.nudge_once && nudge_deadline.is_none() {
+        if page.opts.nudge_once
+            && nudge_deadline.is_none()
+            && envelope.is_some_and(|env| env.task.claimed_at.is_some())
+        {
             stability.reset_idle();
             nudge_deadline = Some(Instant::now() + Duration::from_secs(30));
             let nudge = format!(
@@ -3255,7 +3257,7 @@ async fn finish_with_sentinel(
 /// (the model never got a working tool window), not a completed task that
 /// merely forgot to call report_task_done. Used only to attach an actionable
 /// recovery hint to the fallback report; the status/exit code is unchanged.
-fn report_mentions_tool_unavailable(reply: Option<&str>) -> bool {
+pub(crate) fn report_mentions_tool_unavailable(reply: Option<&str>) -> bool {
     let Some(reply) = reply else {
         return false;
     };
@@ -3266,6 +3268,9 @@ fn report_mentions_tool_unavailable(reply: Option<&str>) -> bool {
         "gemlatch toolset is not available",
         "gemlatch tools are not available",
         "no access to the gemlatch tools",
+        "get_pending_task is unavailable",
+        "get_pending_task was unavailable",
+        "get_pending_task and repository tools were not accessible",
         "无法调用 gemlatch 工具",
         "无法调用工具",
         "工具不可用",
@@ -3292,7 +3297,10 @@ async fn finish_with_fallback(
         && reply
             .as_deref()
             .is_some_and(|text| text.trim_end().ends_with(['?', '？']));
-    let status = if looks_like_question {
+    let unclaimed = envelope.is_some_and(|env| env.task.managed && env.task.claimed_at.is_none());
+    let status = if unclaimed {
+        TaskStatus::Failed
+    } else if looks_like_question {
         TaskStatus::NeedsInput
     } else {
         TaskStatus::CompletedUnreported
@@ -3304,7 +3312,9 @@ async fn finish_with_fallback(
     let tool_unavailable = !looks_like_question
         && no_source_changes
         && report_mentions_tool_unavailable(reply.as_deref());
-    let fallback_summary = if looks_like_question {
+    let fallback_summary = if unclaimed {
+        "Gemini replied on the page but did not claim the task."
+    } else if looks_like_question {
         "Gemini Web asked a clarifying question; see web_reply_excerpt."
     } else if tool_unavailable {
         "Gemini Web could not access GemLatch tools; no work was delivered (see web_reply_excerpt)."
@@ -3324,9 +3334,11 @@ async fn finish_with_fallback(
     } else {
         vec![]
     };
-    let error_code = Some(super::exit_reason_for_code(super::exit_code_for_status(
-        status,
-    )));
+    let error_code = Some(if unclaimed {
+        "task_not_claimed"
+    } else {
+        super::exit_reason_for_code(super::exit_code_for_status(status))
+    });
     let confirmation = finalize_remote(
         page.opts.port,
         page.task_id,
@@ -3574,6 +3586,7 @@ mod tests {
     fn detects_explicit_tool_unavailable_replies() {
         for reply in [
             "I don't have access to the gemlatch tools (get_pending_task or report_task_done) in this session.",
+            "No result available — get_pending_task and repository tools were not accessible in the previous turn.",
             "the gemlatch toolset is not available in this session",
             "没有工具权限，无法调用工具",
             "GemLatch tools are not available; please check the integration.",

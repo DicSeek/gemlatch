@@ -81,6 +81,10 @@ pub struct FullDelegateReport {
     pub send_phase: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_claimed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_claimed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formal_receipt: Option<bool>,
     #[serde(default)]
     pub metrics: TaskMetrics,
 }
@@ -146,6 +150,10 @@ pub struct DelegateReport {
     pub send_phase: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_claimed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_claimed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formal_receipt: Option<bool>,
     #[serde(default)]
     pub metrics: TaskMetrics,
 }
@@ -176,6 +184,7 @@ impl DelegateReport {
         }
         self.status = task.status;
         self.worker_claimed = Some(task.claimed_at.is_some());
+        self.worker_claimed_at.clone_from(&task.claimed_at);
         let review_rejected = task.status == TaskStatus::Completed
             && self.review.is_some()
             && matches!(
@@ -197,6 +206,7 @@ impl DelegateReport {
         });
         self.acceptance_summary = format_acceptance_summary(&task.acceptance_history);
         if let Some(saved) = &task.report {
+            self.formal_receipt = saved.formal_receipt;
             if changed || self.summary.is_empty() {
                 self.summary.clone_from(&saved.summary);
             }
@@ -471,6 +481,10 @@ pub(super) fn assemble_and_persist_reports(
     let target_id = ctx.web_meta.target_id.as_deref().map(safe);
     let send_phase = ctx.web_meta.send_phase.as_deref().map(safe);
     let worker_claimed = ctx.envelope.map(|env| env.task.claimed_at.is_some());
+    let worker_claimed_at = ctx.envelope.and_then(|env| env.task.claimed_at.clone());
+    let formal_receipt = ctx
+        .envelope
+        .and_then(|env| env.task.report.as_ref()?.formal_receipt);
     let requested_models = ctx
         .requested_models
         .iter()
@@ -516,6 +530,8 @@ pub(super) fn assemble_and_persist_reports(
         target_id: target_id.clone(),
         send_phase: send_phase.clone(),
         worker_claimed,
+        worker_claimed_at: worker_claimed_at.clone(),
+        formal_receipt,
         metrics: metrics.clone(),
         ..Default::default()
     };
@@ -578,6 +594,8 @@ pub(super) fn assemble_and_persist_reports(
         target_id,
         send_phase,
         worker_claimed,
+        worker_claimed_at,
+        formal_receipt,
         metrics,
         ..Default::default()
     };
@@ -649,6 +667,11 @@ pub fn update_managed_full_report(path: &Path, compact: &DelegateReport) -> io::
         full.blockers.clone_from(&compact.blockers);
     }
     full.worker_claimed = compact.worker_claimed.or(full.worker_claimed);
+    if compact.worker_claimed_at.is_some() {
+        full.worker_claimed_at
+            .clone_from(&compact.worker_claimed_at);
+    }
+    full.formal_receipt = compact.formal_receipt.or(full.formal_receipt);
     full.acceptance_passed = compact.acceptance_passed;
     full.acceptance_attempts = compact.acceptance_attempts;
     full.exit_code = compact.exit_code;

@@ -130,6 +130,24 @@ test("ping makes no page and finish closes only agent-owned blanks", () => {
   });
 });
 
+test("reads generation from the exact agent target and leaves other tabs alone", () => {
+  const tabs = [
+    { label: "p2", targetId: "other", openedBy: "agent", url: chat },
+    { label: "p4", targetId: "p1", openedBy: "agent", url: chat },
+  ];
+  const probe = { ...finished, generating: true };
+  assert.deepEqual(run({ state: "inspectTaskTarget", tabs, probe }), {
+    status: 0,
+    response: { ok: true, value: { generating: true, reason: "generating" } },
+    calls: [{ page: "p4" }],
+  });
+  for (const ownership of ["user", "agentDelegatedToUser"]) {
+    const result = run({ state: "inspectTaskTarget", tabs, ownership, probe });
+    assert.equal(result.response.value.generating, null);
+    assert.deepEqual(result.calls, []);
+  }
+});
+
 test("closes only the completed task in a space with other task and user pages", () => {
   const tabs = [
     { label: "p4", targetId: "p1", openedBy: "agent", url: chat },

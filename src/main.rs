@@ -673,6 +673,35 @@ async fn run_main() {
             std::process::exit(code);
         }
         Some(Commands::EgoRelease(args)) => {
+            if args.slots {
+                match gemlatch::ego_release::page_slots::status(args.port, args.probe).await {
+                    Ok(slots) => println!("{}", serde_json::json!({ "slots": slots })),
+                    Err(error) => {
+                        eprintln!("ego slot listing failed: {error}");
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
+            if let Some(task_id) = args.close_task {
+                match gemlatch::ego_release::recover_task_page(args.port, &task_id).await {
+                    Ok(outcome) => {
+                        let absent =
+                            gemlatch::ego_release::page_slots::reconcile_slot(args.port, &task_id)
+                                .await
+                                .ok();
+                        println!(
+                            "{}",
+                            serde_json::json!({"task_id":task_id,"outcome":outcome,"slot_absent":absent})
+                        );
+                    }
+                    Err(error) => {
+                        eprintln!("ego task page review failed: {error}");
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
             if let Some(task_id) = args.slot {
                 match gemlatch::ego_release::page_slots::reconcile_slot(args.port, &task_id).await {
                     Ok(absent) => println!(

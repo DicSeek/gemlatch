@@ -449,6 +449,8 @@ fn parses_candidate_models_review_findings_and_batch_priority() {
                 send_phase: None,
                 artifact_status: None,
                 retained_worktree: None,
+                worker_claimed_at: None,
+                formal_receipt: None,
                 metrics: Default::default(),
             })
             .collect(),
@@ -923,6 +925,8 @@ fn bounded_batch_json_preserves_critical_items_ahead_of_completed() {
             send_phase: Some("sent".into()),
             artifact_status: None,
             retained_worktree: None,
+            worker_claimed_at: None,
+            formal_receipt: None,
             metrics: Default::default(),
         })
         .collect();
@@ -945,6 +949,8 @@ fn bounded_batch_json_preserves_critical_items_ahead_of_completed() {
         send_phase: Some("send_state_unknown".into()),
         artifact_status: None,
         retained_worktree: None,
+        worker_claimed_at: None,
+        formal_receipt: None,
         metrics: Default::default(),
     });
     items.push(BatchItemCompact {
@@ -966,6 +972,8 @@ fn bounded_batch_json_preserves_critical_items_ahead_of_completed() {
         send_phase: Some("sent".into()),
         artifact_status: Some("preserved".into()),
         retained_worktree: Some("/tmp/wt/task_wt".into()),
+        worker_claimed_at: None,
+        formal_receipt: None,
         metrics: Default::default(),
     });
 

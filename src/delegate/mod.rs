@@ -12,6 +12,7 @@ mod report;
 mod review;
 mod session;
 mod watchdog;
+pub(crate) use watchdog::report_mentions_tool_unavailable;
 mod worker;
 pub mod worktree;
 

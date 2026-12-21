@@ -570,6 +570,10 @@ pub struct BatchItemCompact {
     pub artifact_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_worktree: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_claimed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formal_receipt: Option<bool>,
     #[serde(default, skip_serializing_if = "TaskMetrics::is_zero")]
     pub metrics: TaskMetrics,
 }
@@ -1685,6 +1689,8 @@ fn item_from_report(
             .and_then(|i| i.retained_worktree.as_ref())
             .map(|p| strip_verbatim_prefix(p).display().to_string()),
         metrics: rep.metrics.clone(),
+        worker_claimed_at: rep.worker_claimed_at.clone(),
+        formal_receipt: rep.formal_receipt,
     }
 }
 
@@ -1717,6 +1723,8 @@ fn item_from_error(
         send_phase: err.send_phase.clone(),
         artifact_status: None,
         retained_worktree: None,
+        worker_claimed_at: None,
+        formal_receipt: None,
         metrics: TaskMetrics {
             total_ms: duration_ms,
             ..Default::default()
@@ -1744,6 +1752,8 @@ fn skipped_item(id: String, index: usize, reason: String) -> BatchItemCompact {
         send_phase: None,
         artifact_status: None,
         retained_worktree: None,
+        worker_claimed_at: None,
+        formal_receipt: None,
         metrics: TaskMetrics::default(),
     }
 }
@@ -1783,6 +1793,8 @@ fn compact_from_checkpoint_item(cp: &BatchCheckpointItem) -> BatchItemCompact {
             .as_ref()
             .map(|p| strip_verbatim_prefix(p).display().to_string()),
         metrics: cp.metrics.clone(),
+        worker_claimed_at: cp.worker_claimed_at.clone(),
+        formal_receipt: cp.formal_receipt,
     }
 }
 
@@ -1804,6 +1816,8 @@ fn update_checkpoint_item_from_compact(
     cp.target_id = compact.target_id.clone();
     cp.isolation_branch = compact.isolation_branch.clone();
     cp.commit_sha = compact.commit_sha.clone();
+    cp.worker_claimed_at.clone_from(&compact.worker_claimed_at);
+    cp.formal_receipt = compact.formal_receipt;
     cp.retained_worktree =
         retained_worktree_path.or_else(|| compact.retained_worktree.as_ref().map(PathBuf::from));
     cp.artifact_status = compact.artifact_status.clone();
@@ -2068,16 +2082,32 @@ async fn reconcile_resume_checkpoint(
             {
                 Ok(env) => {
                     if env.task.status.is_terminal() {
-                        use crate::task_bus::TaskStatus;
-                        let blocked_before_send = cp_item.send_phase == "not_sent"
-                            && matches!(cp_item.status.as_str(), "needs_human" | "rate_limited")
-                            && (matches!(
-                                env.task.status,
-                                TaskStatus::NeedsHuman | TaskStatus::RateLimited
-                            ) || (env.task.status == TaskStatus::Cancelled
-                                && env.task.claimed_at.is_none()
-                                && env.task.dispatch_phase
-                                    == Some(crate::task_bus::DispatchPhase::NotSent)))
+                        use crate::task_bus::{DispatchPhase, TaskStatus};
+                        let blocked_before_send = env.task.claimed_at.is_none()
+                            && env.mcp_heartbeat.total_calls_for_task == 0
+                            && cp_item.send_phase == "not_sent"
+                            && matches!(
+                                cp_item.status.as_str(),
+                                "preparing"
+                                    | "needs_human"
+                                    | "rate_limited"
+                                    | "cdp_unavailable"
+                                    | "workspace_conflict"
+                                    | "gateway_unreachable"
+                            )
+                            && (env.task.dispatch_phase == Some(DispatchPhase::NotSent)
+                                || (matches!(
+                                    env.task.status,
+                                    TaskStatus::NeedsHuman | TaskStatus::RateLimited
+                                ) && matches!(
+                                    env.task.dispatch_phase,
+                                    None | Some(DispatchPhase::Preparing)
+                                )))
+                            && env
+                                .task
+                                .report
+                                .as_ref()
+                                .is_none_or(|report| report.formal_receipt != Some(true))
                             && env.delegate_report.as_ref().is_none_or(|report| {
                                 report.send_phase.as_deref() == Some("not_sent")
                                     && report
@@ -2085,9 +2115,7 @@ async fn reconcile_resume_checkpoint(
                                         .as_ref()
                                         .is_none_or(|iso| iso.retained_worktree.is_none())
                             });
-                        if blocked_before_send
-                            || (was_preparing_not_sent && env.task.status == TaskStatus::Cancelled)
-                        {
+                        if blocked_before_send {
                             *cp_item = BatchCheckpointItem {
                                 id: task.id.clone(),
                                 index: task.index,
@@ -2177,6 +2205,7 @@ async fn reconcile_resume_checkpoint(
 pub(super) fn report_from_envelope(env: &TaskEnvelope) -> DelegateReport {
     if let Some(report) = env.delegate_report.as_ref() {
         let mut report = report.clone();
+        report.reconcile_task(&env.task);
         copy_heartbeat_metrics(&mut report, &env.mcp_heartbeat);
         return report;
     }

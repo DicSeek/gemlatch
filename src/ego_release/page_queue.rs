@@ -462,6 +462,47 @@ pub(crate) fn retry(reason: &str) -> bool {
     )
 }
 
+pub(super) fn pending_reason(port: u16, task_id: &str) -> io::Result<Option<String>> {
+    let path = record_path(&queue_dir(port), task_id);
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice::<PendingPage>(&bytes)?.reason)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub async fn recover_task_page(port: u16, task_id: &str) -> io::Result<Value> {
+    crate::runtime_state::validate_task_id(task_id)?;
+    let path = record_path(&queue_dir(port), task_id);
+    let read = || -> io::Result<Option<PendingPage>> {
+        match fs::read(&path) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    };
+    let Some(record) = read()? else {
+        return Ok(json!({"closed":false,"reason":"no_cleanup_record"}));
+    };
+    let Some(_lock) = try_space_lock(&record.space, true)? else {
+        return Ok(json!({"closed":false,"reason":"space_busy"}));
+    };
+    let Some(current) = read()?.filter(|item| {
+        item.task_id == task_id
+            && item.space == record.space
+            && item.target == record.target
+            && item.created == record.created
+    }) else {
+        return Ok(json!({"closed":false,"reason":"cleanup_record_changed"}));
+    };
+    let outcome = review(port, &current).await.map_err(io::Error::other)?;
+    current.log(json!({"stage":"targeted_review","outcome":outcome}));
+    if outcome["closed"] == true {
+        fs::remove_file(path)?;
+    }
+    Ok(outcome)
+}
+
 pub(super) async fn review_pending(port: u16, only_space: Option<&str>) -> io::Result<()> {
     let directory = queue_dir(port);
     let mut jobs = records(&directory)?;

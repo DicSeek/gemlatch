@@ -2993,7 +2993,11 @@ pub(super) fn routes() -> Router<LocalAppState> {
                             batch.paused_reason = Some("user_paused".into());
                         }
                     }
-                    BatchQueueControl::Resume if !active && batch.paused_reason.as_deref() == Some("user_paused") => {
+                    BatchQueueControl::Resume if !active && batch.status == "paused"
+                        && matches!(batch.paused_reason.as_deref(), Some(
+                            "user_paused" | "needs_human" | "dispatch_paused" |
+                            "cdp_unavailable" | "gateway_unreachable" | "workspace_conflict"
+                        )) => {
                         batch.pause_requested = false;
                         batch.status = "queued".into();
                         batch.paused_reason = None;
@@ -3579,6 +3583,9 @@ mod recovery_tests {
         bus.record_dispatch_phase(&lease.task_id, DispatchPhase::Sent)
             .unwrap();
         assert!(!manager.recovery_needed(&lease).unwrap());
+        bus.claim_pending_task(Some(&lease.task_id))
+            .unwrap()
+            .unwrap();
         let report = serde_json::from_value(json!({"status":"completed"})).unwrap();
         bus.finalize_task(&lease.task_id, report).unwrap();
         assert!(manager.recovery_needed(&lease).unwrap());
@@ -3602,12 +3609,11 @@ mod recovery_tests {
         let req =
             serde_json::from_value(json!({"status":"completed", "risk_points":["follow up"]}))
                 .unwrap();
-        manager
-            .current_tools()
-            .task_bus()
+        let bus = manager.current_tools().task_bus().unwrap();
+        bus.claim_pending_task(Some(&lease.task_id))
             .unwrap()
-            .finalize_task(&lease.task_id, req)
             .unwrap();
+        bus.finalize_task(&lease.task_id, req).unwrap();
         manager.recover(&lease).await.unwrap();
         let saved = manager
             .runtime()
@@ -4271,6 +4277,7 @@ mod recovery_tests {
                 .is_err()
         );
         let bus = manager.current_tools().task_bus().unwrap();
+        bus.claim_pending_task(Some(owner)).unwrap().unwrap();
         bus.finalize_task(
             owner,
             serde_json::from_value(json!({"status":"completed"})).unwrap(),
@@ -4570,6 +4577,43 @@ mod recovery_tests {
             .unwrap();
         assert_eq!(after.status, "cancelled");
         assert!(manager.task_tools.read().unwrap().is_empty());
+
+        // A browser-dispatch pause must reach the same durable scheduler queue
+        // as a user pause without rewriting item IDs or saved results.
+        let mut paused = after;
+        paused.status = "paused".into();
+        paused.paused_reason = Some("dispatch_paused".into());
+        paused.managed_cdp_port = Some(9222);
+        paused.items = vec![gemlatch::runtime_state::BatchCheckpointItem {
+            id: "delivered-fixture".into(),
+            task_id: Some("t_delivered_fixture".into()),
+            status: "completed".into(),
+            send_phase: "sent".into(),
+            exit_code: Some(0),
+            formal_receipt: Some(true),
+            ..Default::default()
+        }];
+        let before_items = serde_json::to_value(&paused.items).unwrap();
+        manager
+            .runtime()
+            .unwrap()
+            .set_batch_checkpoint(&paused)
+            .unwrap();
+        let resumed: Value = post_json(
+            port,
+            &format!("/local/batches/{batch_id}/control"),
+            &json!({"action":"resume"}),
+            timeout,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resumed["status"], "queued");
+        let queued: BatchCheckpoint =
+            get_json(port, &format!("/local/batches/{batch_id}"), timeout)
+                .await
+                .unwrap();
+        assert_eq!(serde_json::to_value(&queued.items).unwrap(), before_items);
+        assert_eq!(queued.revision, paused.revision + 1);
 
         shutdown.cancel();
         handle.abort();

@@ -11,6 +11,9 @@ use crate::task_bus::{
     TaskTemplate, result_delimiters,
 };
 
+const TOOL_UNAVAILABLE_BLOCKER: &str =
+    "Agent reported that task tools were unavailable and no work was delivered";
+
 impl AgentTools {
     pub fn get_pending_task(&self, args: GetPendingTaskArgs) -> String {
         if !self.enable_delegate {
@@ -432,7 +435,31 @@ impl AgentTools {
             .task_bus
             .as_ref()
             .ok_or_else(|| problem("delegate task bus is not enabled"))?;
-        let task = bus.get_task(&args.task_id)?.task;
+        let snapshot = bus.get_task(&args.task_id)?;
+        let task = snapshot.task;
+        let mut args = args;
+        if args.status == ReportStatus::Completed {
+            if task.managed && !task.status.is_terminal() && task.claimed_at.is_none() {
+                return Err(problem("call get_pending_task before reporting completion"));
+            }
+            let recorded_blocker = task.report.as_ref().is_some_and(|report| {
+                report
+                    .blockers
+                    .iter()
+                    .any(|blocker| blocker == TOOL_UNAVAILABLE_BLOCKER)
+            });
+            if (!task.status.is_terminal() || recorded_blocker)
+                && snapshot
+                    .mcp_heartbeat
+                    .first_successful_business_tool_at
+                    .is_none()
+                && args.changed_files.is_empty()
+                && crate::delegate::report_mentions_tool_unavailable(Some(&args.summary))
+            {
+                args.status = ReportStatus::Failed;
+                args.blockers.push(TOOL_UNAVAILABLE_BLOCKER.into());
+            }
+        }
         if args.status == ReportStatus::Completed
             && !task.status.is_terminal()
             && task

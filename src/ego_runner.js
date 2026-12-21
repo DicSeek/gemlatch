@@ -315,6 +315,28 @@ async function main() {
       writeFileSync(OUT, JSON.stringify({ ok: true, value: { gone } }));
       return;
     }
+    if (state === "inspectTaskTarget") {
+      const owner = (await listTaskSpaces()).find(space => space.name === SPACE);
+      let result = { generating: null, reason: owner ? "space_not_agent_owned" : "space_absent" };
+      if (owner?.ownership === "agent") {
+        const task = await useTaskSpace(SPACE);
+        const tab = (await task.tabs()).find(tab => tab.targetId === args.targetId);
+        result.reason = tab ? "target_changed_or_unowned" : "target_absent";
+        if (tab?.label && tab.openedBy === "agent" && tab.url === args.url) {
+          const probe = (await evalExpression(task.page(tab.label), args.probe, 5000)).value;
+          result.reason = "task_target_mismatch";
+          if (probe?.url === args.url && probe.last_user_task_id === args.taskId) {
+            result = {
+              generating: probe.generating === true,
+              reason: probe.generating ? "generating" : probe.approval_card_visible
+                ? "approval_visible" : probe.input_empty ? "idle" : "editor_not_idle",
+            };
+          }
+        }
+      }
+      writeFileSync(OUT, JSON.stringify({ ok: true, value: result }));
+      return;
+    }
     if (state === "closeFinished") {
       writeFileSync(OUT, JSON.stringify({ ok: true, value: await closeFinished(args) }));
       return;

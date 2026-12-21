@@ -60,6 +60,71 @@ pub fn count(port: u16) -> io::Result<usize> {
     slots(port).map(|slots| slots.len())
 }
 
+pub async fn status(port: u16, probe_browser: bool) -> io::Result<Vec<Value>> {
+    let mut result = Vec::new();
+    for (_, slot) in slots(port)? {
+        let task = get_json::<Value>(
+            port,
+            &format!("/local/tasks/{}", slot.task_id),
+            Duration::from_secs(3),
+        )
+        .await
+        .ok();
+        let pending = super::page_queue::pending_reason(port, &slot.task_id)?;
+        let reason = if slot.target.is_none() {
+            "target_not_bound"
+        } else if let Some(reason) = pending.as_deref() {
+            reason
+        } else if let Some(task) = task.as_ref() {
+            if !slot_task_terminal(task) {
+                "active_or_unsettled"
+            } else {
+                match task["task"]["status"].as_str() {
+                    Some("completed_unreported") => "formal_receipt_missing",
+                    Some("timed_out") => "timed_out_without_cleanup_record",
+                    Some("needs_human") => "human_action_or_review_required",
+                    _ => "terminal_slot_awaiting_review",
+                }
+            }
+        } else {
+            "task_status_unavailable"
+        };
+        let generating = task
+            .as_ref()
+            .and_then(|task| task["task"]["browser_observation"]["generating"].as_bool());
+        let browser = if probe_browser
+            && let (Some(target), Some(task)) = (slot.target.as_ref(), task.as_ref())
+            && let (Some(url), Ok(recovery)) = (
+                task["task"]["recovered_chat_url"].as_str(),
+                serde_json::from_value::<crate::task_bus::BrowserRecovery>(
+                    task["task"]["browser_recovery"].clone(),
+                ),
+            )
+            && recovery.ego_space.as_deref() == Some(slot.space.as_str())
+        {
+            Some(
+                run_state_in_space(
+                    &slot.space,
+                    "inspectTaskTarget",
+                    json!({"targetId":target,"taskId":slot.task_id,"url":url,
+                       "probe":crate::gemini_dom::page_probe_script(&recovery.selectors, false)}),
+                    Duration::from_secs(10),
+                )
+                .await
+                .unwrap_or_else(|_| json!({"generating":null,"reason":"probe_unavailable"})),
+            )
+        } else {
+            None
+        };
+        result.push(json!({
+            "task_id":slot.task_id,"space":slot.space,"target_id":slot.target,
+            "task_status":task.as_ref().and_then(|data| data["task"]["status"].as_str()),
+            "last_observed_generating":generating,"reason":reason,"current_page":browser
+        }));
+    }
+    Ok(result)
+}
+
 pub(crate) struct Reservation {
     path: PathBuf,
     slot: Slot,
@@ -282,26 +347,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn four_reserved_pages_limit_admission_until_a_slot_is_released() {
+    async fn eight_reserved_pages_refill_out_of_order_and_return_to_zero() {
         use axum::{Json, Router, routing::get};
-        let ids = ["t_11", "t_22", "t_33", "t_44", "t_55"];
-        let app =
-            Router::new()
-                .route(
-                    "/health",
-                    get(move || async move {
-                        Json(json!({"active_task_ids":ids,"max_global_workers":4}))
-                    }),
-                )
-                .route(
-                    "/local/tasks/{id}",
-                    get(|| async { Json(json!({"task":{"status":"running"}})) }),
-                );
+        let ids: [String; 16] = std::array::from_fn(|index| format!("t_{index:02x}"));
+        let eligible = ids.clone();
+        let app = Router::new()
+            .route(
+                "/health",
+                get(move || async move {
+                    Json(json!({"active_task_ids":eligible,"max_global_workers":8}))
+                }),
+            )
+            .route(
+                "/local/tasks/{id}",
+                get(|| async { Json(json!({"task":{"status":"running"}})) }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         assert_eq!(count(port).unwrap(), 0);
-        for task_id in &ids[..4] {
+        for task_id in &ids[..8] {
             let space = format!("test-{task_id}");
             reserve(port, task_id, space.clone())
                 .await
@@ -309,18 +374,24 @@ mod tests {
                 .bind(&format!("ego://{space}/target-{task_id}"))
                 .unwrap();
         }
-        assert_eq!(count(port).unwrap(), 4);
+        assert_eq!(count(port).unwrap(), 8);
         assert!(
-            reserve(port, ids[4], "test-extra".to_owned())
+            reserve(port, &ids[8], "test-extra".to_owned())
                 .await
                 .is_err()
         );
-        release_closed(port, ids[0]);
-        reserve(port, ids[4], "test-extra".to_owned())
-            .await
-            .unwrap();
-        assert_eq!(count(port).unwrap(), 4);
-        for id in ids {
+        for (next, finished) in [5, 0, 7, 2, 4, 1, 6, 3].into_iter().enumerate() {
+            release_closed(port, &ids[finished]);
+            let task_id = &ids[8 + next];
+            let space = format!("test-{task_id}");
+            reserve(port, task_id, space.clone())
+                .await
+                .unwrap()
+                .bind(&format!("ego://{space}/target-{task_id}"))
+                .unwrap();
+            assert_eq!(count(port).unwrap(), 8);
+        }
+        for id in &ids[8..] {
             release_closed(port, id);
         }
         assert_eq!(count(port).unwrap(), 0);
