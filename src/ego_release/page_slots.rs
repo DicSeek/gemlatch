@@ -218,6 +218,45 @@ fn slot_task_terminal(task: &Value) -> bool {
         && task["mcp_heartbeat"]["acceptance_in_flight"].as_u64() == Some(0)
 }
 
+fn never_sent(task: &Value) -> bool {
+    task["task"]["status"] == "failed"
+        && task["worker_claimed"] == false
+        && (task["task"]["dispatch_phase"] == "not_sent"
+            || (task["task"]["dispatch_phase"].is_null()
+                && task["task"]["browser_recovery"].is_null()
+                && task["delegate_report"]["send_phase"] == "not_sent"))
+}
+
+pub(super) async fn review_missing_record(port: u16, task_id: &str) -> io::Result<Value> {
+    let Some((path, slot)) = slots(port)?
+        .into_iter()
+        .find(|(_, slot)| slot.task_id == task_id)
+    else {
+        return Ok(json!({"closed":false,"reason":"slot_absent"}));
+    };
+    let Some(target) = slot.target.as_deref() else {
+        return Ok(json!({"closed":false,"reason":"target_not_bound"}));
+    };
+    let Some(_space) = try_space_lock(&slot.space, true)? else {
+        return Ok(json!({"closed":false,"reason":"space_busy"}));
+    };
+    if !still_reserved(&path, &slot) {
+        return Ok(json!({"closed":false,"reason":"slot_changed"}));
+    }
+    if super::page_queue::pending_reason(port, task_id)?.is_some() {
+        return Ok(json!({"closed":false,"reason":"cleanup_record_available"}));
+    }
+    let outcome =
+        super::page_queue::review_saved_delivery(port, task_id, &slot.space, target).await?;
+    if outcome["closed"] == true
+        && let Some(_admission) = try_space_lock(&format!("ego page slots:{port}"), true)?
+        && still_reserved(&path, &slot)
+    {
+        fs::remove_file(path)?;
+    }
+    Ok(outcome)
+}
+
 pub(crate) async fn review(port: u16) {
     review_matching(port, None).await;
 }
@@ -243,6 +282,7 @@ async fn review_matching(port: u16, only_task: Option<&str>) {
             Duration::from_secs(3),
         )
         .await;
+        let never_sent = response.as_ref().is_ok_and(never_sent);
         let done = match response {
             Ok(task) => slot_task_terminal(&task),
             Err(crate::local_http::LocalHttpError::HttpStatus { status: 404, .. }) => {
@@ -286,11 +326,20 @@ async fn review_matching(port: u16, only_task: Option<&str>) {
             &slot.space,
             "inspectSlot",
             json!({"targetId": slot.target, "inspectOnly": only_task.is_some() || lock.is_none() || !sibling_targets.is_empty(),
-                "siblingTargets": sibling_targets}),
+                "siblingTargets": sibling_targets, "unsubmittedTask": never_sent.then_some(&slot.task_id),
+                "probe": never_sent.then(|| crate::gemini_dom::page_probe_script(&Default::default(), false))}),
             Duration::from_secs(10),
         )
         .await;
         if !probe.is_ok_and(|value| value["gone"] == true) {
+            drop(lock);
+            if only_task.is_none()
+                && slot.target.is_some()
+                && super::page_queue::pending_reason(port, &slot.task_id)
+                    .is_ok_and(|reason| reason.is_none())
+            {
+                let _ = review_missing_record(port, &slot.task_id).await;
+            }
             continue;
         }
         let Ok(Some(_admission_lock)) = try_space_lock(&format!("ego page slots:{port}"), true)
@@ -338,6 +387,25 @@ mod tests {
         task["mcp_heartbeat"]["in_flight_calls"] = json!(0);
         task["task"]["acceptance_pending"] = json!({"started_at":1});
         assert!(!slot_task_terminal(&task));
+    }
+
+    #[test]
+    fn legacy_unsent_failure_needs_an_explicit_report_and_no_browser_binding() {
+        let mut task = json!({
+            "task": {"status":"failed"},
+            "worker_claimed": false,
+            "delegate_report": {"send_phase":"not_sent"},
+        });
+        assert!(never_sent(&task));
+        task["task"]["browser_recovery"] = json!({"target_id":"ego://space/page"});
+        assert!(!never_sent(&task));
+        task["task"]["dispatch_phase"] = json!("not_sent");
+        assert!(never_sent(&task));
+        task["worker_claimed"] = json!(true);
+        assert!(!never_sent(&task));
+        task["worker_claimed"] = json!(false);
+        task["task"]["dispatch_phase"] = json!("send_state_unknown");
+        assert!(!never_sent(&task));
     }
 
     #[test]

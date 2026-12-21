@@ -379,11 +379,29 @@ async function main() {
         const tabs = await task.tabs();
         gone = args.targetId ? !tabs.some(tab => tab.targetId === args.targetId)
           : !tabs.some(tab => tab.openedBy === "agent" && !isOwnedBlank(tab));
-        if (args.inspectOnly) {
+        if (args.inspectOnly || (!gone && args.unsubmittedTask)) {
           const siblings = new Set(args.siblingTargets || []);
-          gone = !tabs.some(isOwnedBlank) && (args.targetId ? gone
-            : !tabs.some(tab => tab.openedBy === "agent" && !siblings.has(tab.targetId)));
-        } else if (gone && tabs.some(isOwnedBlank)) {
+          if (!args.targetId) {
+            gone = !tabs.some(tab => tab.openedBy === "agent" && !siblings.has(tab.targetId));
+          }
+          if (!gone && args.unsubmittedTask && args.probe) {
+            const candidates = tabs.filter(tab => args.targetId ? tab.targetId === args.targetId
+              : tab.openedBy === "agent" && !siblings.has(tab.targetId));
+            gone = candidates.length > 0;
+            for (const tab of candidates) {
+              if (!tab.label || tab.openedBy !== "agent" || !taskChatKey(tab.url)) {
+                gone = false;
+                break;
+              }
+              const probe = (await evalExpression(task.page(tab.label), args.probe, 5000)).value;
+              if (probe?.url !== tab.url || !probe.last_user_task_id ||
+                  probe.last_user_task_id === args.unsubmittedTask) {
+                gone = false;
+                break;
+              }
+            }
+          }
+        } else if (!args.targetId && gone && tabs.some(isOwnedBlank)) {
           if (tabs.some(tab => tab.openedBy === "agent" && !isOwnedBlank(tab))) {
             gone = false;
           } else {

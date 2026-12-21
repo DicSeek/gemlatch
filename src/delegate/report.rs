@@ -44,6 +44,8 @@ pub struct FullDelegateReport {
     pub acceptance_summary: Vec<String>,
     #[serde(default)]
     pub acceptance_history: Vec<AcceptanceAttempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cleanup_patch: Option<crate::ego_release::DeliveryPatch>,
     pub summary: String,
     pub changed_files: Vec<String>,
     pub verification: Option<String>,
@@ -683,6 +685,9 @@ pub fn update_managed_full_report(path: &Path, compact: &DelegateReport) -> io::
     full.action_required = compact.action_required.clone();
     full.review = compact.review.clone();
     full.isolation = compact.isolation.clone();
+    if compact.cleanup_patch.is_some() {
+        full.cleanup_patch.clone_from(&compact.cleanup_patch);
+    }
     full.retry_after_sec = compact.retry_after_sec;
     write_full_report(&mut full, path)
 }

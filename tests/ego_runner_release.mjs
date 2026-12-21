@@ -296,7 +296,7 @@ test("slot review never discards a retained target, but releases an empty owned 
   assert.deepEqual(run({ state: "inspectSlot" }).response.value, { gone: false });
   assert.deepEqual(run({ state: "inspectSlot", ownership: "agentDelegatedToUser" }).calls, []);
   const blank = { targetId: "p3", openedBy: "agent", url: "about:blank" };
-  const result = run({ state: "inspectSlot", tabs: [blank] });
+  const result = run({ state: "inspectSlot", tabs: [blank], extraArgs: { targetId: null } });
   assert.deepEqual(result.response.value, { gone: true });
   assert.deepEqual(result.calls, [[]]);
 });
@@ -310,8 +310,20 @@ test("busy spaces can release a missing exact target without touching sibling pa
   assert.deepEqual(observe([active]).response.value, { gone: true });
   assert.deepEqual(observe([active]).calls, []);
   assert.deepEqual(observe([active], "p2").response.value, { gone: false });
-  assert.deepEqual(observe([active, blank]).response.value, { gone: false });
+  assert.deepEqual(observe([active, blank]).response.value, { gone: true });
   assert.deepEqual(observe([active, blank]).calls, []);
+});
+
+test("a never-sent task releases a slot for another chat without closing that chat", () => {
+  for (const targetId of ["p1", null]) {
+    const args = { state: "inspectSlot", extraArgs: { targetId, inspectOnly: true, unsubmittedTask: "t_abcd" } };
+    const different = run({ ...args, probe: { ...finished, last_user_task_id: "t_other" } });
+    assert.deepEqual(different.response.value, { gone: true });
+    assert.deepEqual(different.calls, [{ page: "p1" }]);
+    assert.deepEqual(run(args).response.value, { gone: false });
+    assert.deepEqual(run({ ...args, probe: { ...finished, last_user_task_id: null } }).response.value, { gone: false });
+    assert.deepEqual(run({ ...args, ownership: "agentDelegatedToUser" }).calls, []);
+  }
 });
 
 test("unbound reservations reconcile only when every agent page belongs to a known sibling", () => {

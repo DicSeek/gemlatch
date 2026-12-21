@@ -426,15 +426,23 @@ fn browser_probe_script(
             const loginRedirect = lowerUrl.includes('accounts.google.com') || lowerUrl.includes('servicelogin');
             const alertText = blockingAlerts();
             const captcha = hasCaptcha(lowerUrl, alertText);
-            const rateLimited = /too many requests|rate[- ]limit|usage limit|reached (?:your|the) .*limit|limit for .* reached|请求过于频繁|超出.{{0,12}}(?:限额|限制)|达到.{{0,12}}(?:上限|限额)/.test(alertText);
+            const statusLimits = Array.from(document.querySelectorAll('[role="status"],[aria-live="polite"]'))
+                .filter(n => isVis(n) && !n.closest('model-response,message-content,user-query') &&
+                    !n.querySelector('model-response,message-content,user-query'))
+                .map(n => (n.innerText || '').trim().toLowerCase())
+                .filter(text => text.length <= 400 &&
+                    /(?:you(?:'ve| have) reached|limit resets|try again in|已达到|额度将于|用量限额重置时间)/.test(text));
+            const limitText = [alertText, ...statusLimits].join(' ');
+            const rateLimited = /too many requests|rate[- ]limit|usage limit|limit resets|reached (?:your|the) .*limit|limit for .* reached|请求过于频繁|超出.{{0,12}}(?:限额|限制)|达到.{{0,12}}(?:上限|限额)|额度将于.{{0,30}}重置/.test(limitText);
             let retryAfter = 0;
             if (rateLimited) {{
-                const timing = alertText.match(/(?:try again in|retry (?:in|after)|wait|请等待|后重试)\s*(.*)/)?.[1] || alertText;
+                const countdown = limitText.match(/(?:try again in|retry (?:in|after)|wait|请等待|后重试)\s*(.*)/)?.[1];
+                const timing = countdown || limitText;
                 for (const match of timing.matchAll(/(\d+)\s*(hours?|hrs?|h\b|minutes?|mins?|m\b|seconds?|secs?|s\b|小时|分钟|分|秒)/g)) {{
                     const unit = match[2];
                     retryAfter += Number(match[1]) * (/^h|小时/.test(unit) ? 3600 : /^m|分/.test(unit) ? 60 : 1);
                 }}
-                if (!retryAfter) {{
+                if (!retryAfter && countdown) {{
                     const clock = timing.match(/\b(\d+):(\d\d)(?::(\d\d))?\b/);
                     if (clock) retryAfter = clock[3]
                         ? Number(clock[1]) * 3600 + Number(clock[2]) * 60 + Number(clock[3])

@@ -143,6 +143,12 @@ pub(super) fn has_pending_space(port: u16, space: &str) -> io::Result<bool> {
 struct Snapshot {
     task: TaskRecord,
     mcp_heartbeat: McpHeartbeat,
+    delegate_report: Option<SavedReportPath>,
+}
+
+#[derive(Deserialize)]
+struct SavedReportPath {
+    report_path: Option<PathBuf>,
 }
 
 async fn snapshot(port: u16, task_id: &str) -> Result<Snapshot, String> {
@@ -576,6 +582,102 @@ pub(super) fn pending_reason(port: u16, task_id: &str) -> io::Result<Option<Stri
     }
 }
 
+pub(super) async fn review_saved_delivery(
+    port: u16,
+    task_id: &str,
+    space: &str,
+    target: &str,
+) -> io::Result<Value> {
+    let state = snapshot(port, task_id).await.map_err(io::Error::other)?;
+    let refused = |reason| Ok(json!({"closed":false,"reason":reason}));
+    let Some(summary) = state.delegate_report else {
+        return refused("saved_delegate_report_missing");
+    };
+    let Some(path) = summary.report_path else {
+        return refused("saved_delegate_report_missing");
+    };
+    let Some((report, url, binding)) = (|| {
+        let report = crate::runtime_state::read_json::<crate::delegate::DelegateReport>(
+            &path,
+            crate::budgets::REPORT_BYTES,
+        )
+        .ok()??;
+        let url = report.chat_url.clone()?;
+        let binding = state.task.browser_recovery.as_ref()?;
+        Some((report, url, binding))
+    })() else {
+        return refused("saved_delivery_binding_missing");
+    };
+    let address = format!("ego://{space}/{target}");
+    if state.task.mode != "new"
+        || report.task_id != task_id
+        || report.status != state.task.status
+        || !matches!(report.status, TaskStatus::Completed | TaskStatus::TimedOut)
+        || report.send_phase.as_deref() != Some("sent")
+        || report.review.is_some()
+        || report.report_copy_error.is_some()
+        || report.report_copy_pending_since.is_some()
+        || !report.blockers.is_empty()
+        || !report.questions.is_empty()
+        || binding.ego_space.as_deref() != Some(space)
+        || binding.target_id.as_deref() != Some(address.as_str())
+        || report
+            .target_id
+            .as_ref()
+            .is_some_and(|target| target != &address)
+        || !crate::delegate::is_specific_gemini_chat_url(&url)
+    {
+        return refused("saved_delivery_binding_unverified");
+    }
+    let timed_out = report.status == TaskStatus::TimedOut;
+    if !timed_out
+        && (report.formal_receipt != Some(true) || report.exit_code != 0 || report.partial_output)
+    {
+        return refused("saved_delivery_unverified");
+    }
+    let read_only = state
+        .task
+        .template
+        .is_some_and(crate::task_bus::TaskTemplate::is_read_only);
+    let mut commit = None;
+    if let Some(isolation) = &report.isolation {
+        if isolation.retained_worktree.is_some() || isolation.preservation_error.is_some() {
+            return refused("saved_delivery_retained");
+        }
+        if isolation.artifact_status.as_deref() == Some("verified_commit")
+            && let (Some(repo), Some(sha)) = (&isolation.delivery_repo_root, &isolation.commit_sha)
+        {
+            commit = Some(CommitReceipt {
+                repo: repo.clone(),
+                sha: sha.clone(),
+            });
+        }
+    }
+    let patch = report.cleanup_patch.filter(DeliveryPatch::intact);
+    let record = PendingPage {
+        task_id: task_id.into(),
+        space: space.into(),
+        target: target.into(),
+        url,
+        probe: crate::gemini_dom::page_probe_script(&binding.selectors, timed_out),
+        report: path,
+        workspace: state.task.execution_root.clone(),
+        timed_out,
+        terminal_approval: false,
+        delete_chat_on_close: false,
+        patch: patch.as_ref().map(|patch| patch.path.clone()),
+        patch_required: commit.is_none() && !read_only,
+        patch_sha256: patch.map(|patch| patch.sha256),
+        commit,
+        acceptance_passed: report.acceptance_passed == Some(true),
+        reason: "saved_delivery_review".into(),
+        created: unix_now(),
+    };
+    let outcome = review(port, &record).await.map_err(io::Error::other)?;
+    record.log(json!({"stage":"saved_delivery_review","outcome":outcome}));
+    Ok(outcome)
+}
+
 pub async fn recover_task_page(port: u16, task_id: &str) -> io::Result<Value> {
     crate::runtime_state::validate_task_id(task_id)?;
     let path = record_path(&queue_dir(port), task_id);
@@ -587,7 +689,7 @@ pub async fn recover_task_page(port: u16, task_id: &str) -> io::Result<Value> {
         }
     };
     let Some(record) = read()? else {
-        return Ok(json!({"closed":false,"reason":"no_cleanup_record"}));
+        return super::page_slots::review_missing_record(port, task_id).await;
     };
     let Some(_lock) = try_space_lock(&record.space, true)? else {
         return Ok(json!({"closed":false,"reason":"space_busy"}));
@@ -909,6 +1011,7 @@ mod tests {
         let snapshot = Snapshot {
             task,
             mcp_heartbeat: McpHeartbeat::default(),
+            delegate_report: None,
         };
 
         assert_eq!(eligible(&record, &snapshot), Err("verified_patch_missing"));
@@ -931,6 +1034,7 @@ mod tests {
         let mut snapshot = Snapshot {
             task,
             mcp_heartbeat: McpHeartbeat::default(),
+            delegate_report: None,
         };
         let mut record = fixture();
         record.task_id = snapshot.task.task_id.clone();
