@@ -159,6 +159,17 @@ enum MockMode {
     RateLimited,
     ApprovalCard,
     OneTimeApproval(Arc<std::sync::atomic::AtomicBool>),
+    ConfiguredApproval {
+        cleared: Arc<std::sync::atomic::AtomicBool>,
+        app: &'static str,
+        tool: &'static str,
+    },
+    ManualCaptcha {
+        cleared: Arc<std::sync::atomic::AtomicBool>,
+        after_send: bool,
+        at_send_button: bool,
+        switch_after_clear: bool,
+    },
     TimeoutGenerating,
     PreviousGenerating,
     ContinueModeUnknown,
@@ -251,7 +262,25 @@ async fn respond_to_task(
         let applied = mcp_post_resp(gw_port, key, &patch.to_string()).await;
         assert!(applied.contains("[SNAPSHOT]"), "{applied}");
     }
-    if let MockMode::OneTimeApproval(ref allowed) = mode {
+    if matches!(
+        mode,
+        MockMode::ManualCaptcha {
+            switch_after_clear: true,
+            ..
+        }
+    ) {
+        return;
+    }
+    if let MockMode::OneTimeApproval(ref allowed)
+    | MockMode::ManualCaptcha {
+        cleared: ref allowed,
+        ..
+    }
+    | MockMode::ConfiguredApproval {
+        cleared: ref allowed,
+        ..
+    } = mode
+    {
         while !allowed.load(std::sync::atomic::Ordering::Acquire) {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -430,6 +459,33 @@ async fn spawn_mock_chrome(
                         }
                         "Runtime.evaluate" => {
                             let expr = req["params"]["expression"].as_str().unwrap_or("");
+                            if let MockMode::ConfiguredApproval { cleared, app, tool } = &mode
+                                && let Some(args) = expr.lines().find_map(|line| {
+                                    line.trim()
+                                        .strip_prefix("const decision = ")
+                                        .filter(|value| value.starts_with('{'))
+                                })
+                            {
+                                let payload: Value = serde_json::from_str(
+                                    args.lines().next().unwrap().trim_end_matches(';'),
+                                )
+                                .unwrap();
+                                assert_eq!(payload["action"], "always_allow");
+                                assert_eq!(payload["app"], *app);
+                                assert_eq!(payload["tool"], *tool);
+                                assert_eq!(
+                                    payload["task_id"],
+                                    last_task_id.lock().unwrap().as_deref().unwrap()
+                                );
+                                recorded
+                                    .lock()
+                                    .unwrap()
+                                    .push("mock always allow click".into());
+                                cleared.store(true, std::sync::atomic::Ordering::Release);
+                                let response = json!({"id": id, "result": {"result": {"value": {"decision":"clicked"}}}});
+                                let _ = ws.send(Message::text(response.to_string())).await;
+                                continue;
+                            }
                             if approval_detected {
                                 // Only the page observation imports the dormant mention helper
                                 // without calling it. Every other click stays forbidden.
@@ -447,6 +503,16 @@ async fn spawn_mock_chrome(
                                 );
                             }
                             if expr.contains("btn.click()") {
+                                if matches!(&mode, MockMode::ManualCaptcha { cleared, at_send_button: true, .. } if !cleared.load(std::sync::atomic::Ordering::Acquire))
+                                {
+                                    assert!(expr.contains("hasCaptcha(location.href"));
+                                    let response = json!({
+                                        "id": id,
+                                        "result": {"result": {"value": "captcha_required"}},
+                                    });
+                                    let _ = ws.send(Message::text(response.to_string())).await;
+                                    continue;
+                                }
                                 if matches!(mode, MockMode::GeneratingAtClick) {
                                     let response = json!({
                                         "id": id,
@@ -475,6 +541,8 @@ async fn spawn_mock_chrome(
                                             | MockMode::CrossReviewApprovalCard
                                             | MockMode::ApprovalCard
                                             | MockMode::OneTimeApproval(_)
+                                            | MockMode::ConfiguredApproval { .. }
+                                            | MockMode::ManualCaptcha { .. }
                                             | MockMode::NonceReply { .. }
                                     )
                                 {
@@ -495,6 +563,7 @@ async fn spawn_mock_chrome(
                                         | MockMode::MissingMentionChip
                                         | MockMode::DelayedSendConfirmation
                                         | MockMode::TimeoutGenerating
+                                        | MockMode::ManualCaptcha { .. }
                                 ) {
                                     recorded.lock().unwrap().push("mock send click".into());
                                 }
@@ -557,7 +626,12 @@ async fn spawn_mock_chrome(
                                     approval_detected = true;
                                 }
                             }
-                            if let MockMode::OneTimeApproval(ref allowed) = mode {
+                            if let MockMode::OneTimeApproval(ref allowed)
+                            | MockMode::ConfiguredApproval {
+                                cleared: ref allowed,
+                                ..
+                            } = mode
+                            {
                                 approval_detected = send_clicked
                                     && post_send_probes > 1
                                     && !allowed.load(std::sync::atomic::Ordering::Acquire);
@@ -633,7 +707,8 @@ async fn spawn_mock_chrome(
                                 } else if *navigated_to_app.lock().unwrap() && !send_clicked {
                                     // Tab-reuse navigated the previous tab back to /app.
                                     "https://gemini.google.com/app"
-                                } else if matches!(mode, MockMode::SwitchedConversation)
+                                } else if matches!(&mode, MockMode::ManualCaptcha { cleared, switch_after_clear: true, .. } if cleared.load(std::sync::atomic::Ordering::Acquire))
+                                    || matches!(mode, MockMode::SwitchedConversation)
                                     || (matches!(mode, MockMode::DriftAfterSend)
                                         && post_send_probes > 1)
                                 {
@@ -660,23 +735,46 @@ async fn spawn_mock_chrome(
                                 } else {
                                     "https://gemini.google.com/app/session123"
                                 };
+                                let captcha_required = match &mode {
+                                    MockMode::ManualCaptcha {
+                                        cleared,
+                                        after_send,
+                                        at_send_button,
+                                        ..
+                                    } => {
+                                        !*at_send_button
+                                            && (!*after_send || post_send_probes > 1)
+                                            && !cleared.load(std::sync::atomic::Ordering::Acquire)
+                                    }
+                                    _ => false,
+                                };
                                 let mut probe = json!({
                                     "url": page_url,
                                     "ready_state": "complete",
                                     "logged_in": !login_redirect,
                                     "login_redirect": login_redirect,
-                                    "captcha_or_rate_limit": false,
+                                    "captcha_required": captcha_required,
                                     "input_ready": !login_redirect && (!matches!(mode, MockMode::EditorHydrating) || editor_probes > 1),
                                     "input_empty": !matches!(mode, MockMode::ExistingDraft) && (!prompt_sent || send_clicked),
                                     "user_message_count": if !matches!(mode, MockMode::LostSendConfirmation) && (!matches!(mode, MockMode::DelayedSendConfirmation) || post_send_probes >= 26) { send_count } else { 0 },
                                     "send_enabled": !matches!(mode, MockMode::PreviousGenerating),
                                     "generating": matches!(mode, MockMode::PreviousGenerating) || (send_clicked && matches!(mode, MockMode::TimeoutGenerating)),
                                     "approval_card_visible": approval_detected,
-                                    "approval": (approval_detected && matches!(mode, MockMode::OneTimeApproval(_))).then(|| json!({
-                                        "card_id":"5560643e-04ff-4040-b2bf-1552acc2bf93",
-                                        "tool":"shell_exec","visible_scope":"fixture only",
-                                        "options":["allow_once","deny","always_allow"]
-                                    })),
+                                    "approval": if approval_detected {
+                                        match &mode {
+                                            MockMode::ConfiguredApproval { app, tool, .. } => Some(json!({
+                                                "card_id":"5560643e-04ff-4040-b2bf-1552acc2bf93",
+                                                "app":app, "tool":tool, "visible_scope":"fixture only",
+                                                "options":["allow_once","deny","always_allow"]
+                                            })),
+                                            MockMode::OneTimeApproval(_) => Some(json!({
+                                                "card_id":"5560643e-04ff-4040-b2bf-1552acc2bf93",
+                                                "tool":"shell_exec","visible_scope":"fixture only",
+                                                "options":["allow_once","deny","always_allow"]
+                                            })),
+                                            _ => None,
+                                        }
+                                    } else { None },
                                     "reply_count": if matches!(mode, MockMode::ReceiptFromOriginalMessage { .. }) { 1 } else { reply_count },
                                     "last_user_task_id": if let MockMode::ReceiptFromOriginalMessage { task_id } = &mode {
                                         let pattern = expr.lines().find_map(|line| {
@@ -757,6 +855,8 @@ async fn spawn_mock_chrome(
                                 && matches!(mode, MockMode::SwitchChatToTask)
                             {
                                 json!({"x": 12.0, "y": 18.0, "w": 24.0, "h": 18.0})
+                            } else if expr.contains("candidates[0].btn.click()") {
+                                json!(true)
                             } else if expr.contains("assistant_message")
                                 || expr.contains("model-response")
                             {
@@ -1554,6 +1654,201 @@ async fn a_bound_approval_waits_and_finishes_on_the_original_task() {
     let report = cli_json(&out, 0);
     assert_eq!(report["task_id"], id);
     assert_eq!(report["status"], "completed");
+}
+
+#[tokio::test]
+async fn always_allow_clicks_once_for_registered_tools_in_the_task_app() {
+    for (mentioned_app, app, tool, expected_clicks) in [
+        (Some("哈基米"), "哈基米", "safe_patch", 1),
+        (Some("@自定义助手"), "自定义助手", "batch_read", 1),
+        (Some("哈基米"), "另一应用", "safe_patch", 0),
+        (Some("哈基米"), "哈基米", "unknown_tool", 0),
+        (None, "哈基米", "safe_patch", 0),
+    ] {
+        let gateway = GatewayGuard::spawn(true).await;
+        let cleared = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (cdp_port, commands) = spawn_mock_chrome(
+            gateway.port,
+            gateway.key.clone(),
+            MockMode::ConfiguredApproval {
+                cleared: cleared.clone(),
+                app,
+                tool,
+            },
+        )
+        .await;
+        let port = gateway.port.to_string();
+        let mut args: Vec<String> = [
+            "delegate",
+            "--detach",
+            "--prompt",
+            "Approval fixture",
+            "--port",
+            &port,
+            "--cdp-port",
+            &cdp_port.to_string(),
+            "--timeout-sec",
+            "20",
+        ]
+        .map(str::to_owned)
+        .into();
+        if let Some(app) = mentioned_app {
+            args.extend(["--mention".to_owned(), app.to_owned()]);
+        }
+        let output = run_cli(args).await;
+        let started = cli_json(&output, 0);
+        let id = started["task_id"].as_str().unwrap();
+        let task_path = format!("/local/tasks/{id}");
+        if expected_clicks == 0 {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let task: Value = get_json(gateway.port, &task_path, Duration::from_secs(2))
+                    .await
+                    .unwrap();
+                if task["activity"] == "approval_waiting" {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{task}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let result = gemlatch::local_http::post_json::<Value>(
+                gateway.port,
+                &format!("{task_path}/approval"),
+                &json!({"card_id":"5560643e-04ff-4040-b2bf-1552acc2bf93","action":"always_allow"}),
+                Duration::from_secs(2),
+            )
+            .await;
+            assert!(result.is_err(), "{result:?}");
+            cleared.store(true, std::sync::atomic::Ordering::Release);
+        }
+        let report = cli_json(
+            &run_cli(
+                ["wait", id, "--port", &port, "--timeout", "20"]
+                    .map(str::to_owned)
+                    .into(),
+            )
+            .await,
+            0,
+        );
+        assert_eq!(report["task_id"], id);
+        let task: Value = get_json(gateway.port, &task_path, Duration::from_secs(2))
+            .await
+            .unwrap();
+        if expected_clicks == 1 {
+            assert_eq!(
+                task["task"]["approval_decisions"][0]["outcome"], "always_allow_clicked",
+                "{task}"
+            );
+        }
+        assert_eq!(
+            commands
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| *call == "mock always allow click")
+                .count(),
+            expected_clicks,
+            "{mentioned_app:?} {app} {tool}",
+        );
+    }
+}
+
+#[tokio::test]
+async fn manual_captcha_preserves_original_task_and_sends_once() {
+    for (after_send, at_send_button, clear, switch_after_clear) in [
+        (false, false, true, false),
+        (false, true, true, false),
+        (true, false, true, false),
+        (false, false, false, false),
+        (true, false, true, true),
+    ] {
+        let gateway = GatewayGuard::spawn(true).await;
+        let cleared = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (cdp_port, commands) = spawn_mock_chrome(
+            gateway.port,
+            gateway.key.clone(),
+            MockMode::ManualCaptcha {
+                cleared: cleared.clone(),
+                after_send,
+                at_send_button,
+                switch_after_clear,
+            },
+        )
+        .await;
+        let port = gateway.port;
+        let execution = tokio::spawn(run_cli(vec![
+            "delegate".into(),
+            "--prompt".into(),
+            "Manual verification fixture".into(),
+            "--port".into(),
+            port.to_string(),
+            "--cdp-port".into(),
+            cdp_port.to_string(),
+            "--timeout-sec".into(),
+            "20".into(),
+            "--approval-timeout-sec".into(),
+            "4".into(),
+        ]));
+        let end = Instant::now() + Duration::from_secs(12);
+        let id = loop {
+            if let Some(id) = gateway.active_task_id().await {
+                let task: Value =
+                    get_json(port, &format!("/local/tasks/{id}"), Duration::from_secs(2))
+                        .await
+                        .unwrap();
+                if task["activity"] == "captcha_waiting" {
+                    assert!(task["task"]["completed_at"].is_null());
+                    assert_eq!(
+                        commands
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|s| *s == "mock send click")
+                            .count(),
+                        usize::from(after_send)
+                    );
+                    break id;
+                }
+            }
+            if execution.is_finished() {
+                let out = execution.await.unwrap();
+                panic!(
+                    "delegate exited before waiting: {:?}\n{}\n{}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            assert!(
+                Instant::now() < end,
+                "black-box verification wait was not exposed"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        if clear {
+            cleared.store(true, std::sync::atomic::Ordering::Release);
+        }
+        let completed = clear && !switch_after_clear;
+        let report = cli_json(&execution.await.unwrap(), if completed { 0 } else { 4 });
+        assert_eq!(report["task_id"], id);
+        assert_eq!(
+            report["status"],
+            if completed {
+                "completed"
+            } else {
+                "needs_human"
+            }
+        );
+        assert_eq!(
+            commands
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|s| *s == "mock send click")
+                .count(),
+            usize::from(after_send || completed)
+        );
+    }
 }
 
 #[tokio::test]
@@ -3958,12 +4253,8 @@ async fn new_chat_reuses_idle_fresh_app_tab_and_accepts_interactive_ready_state(
         "should reuse idle fresh /app tab without calling /json/new"
     );
     assert!(
-        activate_calls
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|line| line.contains("/json/activate/TAB_FRESH_IDLE")),
-        "should activate reused tab"
+        activate_calls.lock().unwrap().is_empty(),
+        "reusing the idle tab must not bring it to the foreground"
     );
     // 1 probe from select_or_open_tab + at least 2 interactive probes in prepare_and_send.
     assert!(

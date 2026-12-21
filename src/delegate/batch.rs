@@ -2018,6 +2018,7 @@ fn build_item_delegate_options(
             .unwrap_or(false),
         persist_session: true,
         cleanup_after_sec: 0,
+        delete_chat_on_close: false,
         batch_id: Some(plan.batch_id.clone()),
         batch_index: Some(task.index),
         allowed_write_globs,

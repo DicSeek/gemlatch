@@ -12,7 +12,7 @@ const finished = { url: chat, last_user_task_id: "t_abcd", input_ready: true, in
 
 function run({ state = "finish", labels = ["p1"], ownership = "agent", failure = null,
   tabs = labels.map(label => ({ label, targetId: label, openedBy: "agent", url: chat })),
-  probe = finished, refreshedProbe = probe, extraArgs = {}, absent = false, navigationFailure = false } = {}) {
+  probe = finished, refreshedProbe = probe, extraArgs = {}, absent = false, navigationFailure = false, historyStages = {} } = {}) {
   const directory = mkdtempSync(join(tmpdir(), "gemlatch-ego-release-"));
   try {
     const config = join(directory, "config.json");
@@ -24,6 +24,7 @@ function run({ state = "finish", labels = ["p1"], ownership = "agent", failure =
       globalThis.GEMLATCH_STATE = ${JSON.stringify(config)};
       let absent = ${absent};
       let reloaded = false;
+      const historyStages = ${JSON.stringify(historyStages)};
       const tabs = ${JSON.stringify(tabs)};
       globalThis.listTaskSpaces = async () => absent ? [] : [
         { name: "GemLatch", ownership: ${JSON.stringify(ownership)} },
@@ -34,7 +35,11 @@ function run({ state = "finish", labels = ["p1"], ownership = "agent", failure =
         page: (label) => {
           record({ page: label });
           return {
-            evaluate: async () => reloaded ? (${JSON.stringify(refreshedProbe)}) : (${JSON.stringify(probe)}),
+            evaluate: async (expression) => {
+              const stage = Object.keys(historyStages).find(key => expression.endsWith("(" + key + ") : null") || expression === key);
+              if (stage) { record({ history: stage }); return historyStages[stage]; }
+              return reloaded ? (${JSON.stringify(refreshedProbe)}) : (${JSON.stringify(probe)});
+            },
             reload: async () => { reloaded = true; record({ reload: label }); },
             goto: async (url) => {
               record({ goto: label });
@@ -158,6 +163,28 @@ test("closes only the completed task in a space with other task and user pages",
   assert.deepEqual(result.calls, [{ page: "p4" }, { close: "p4" }]);
   assert.equal(result.response.value.closed, true);
   assert.equal(result.response.value.remainingTabs, 2);
+  assert.equal(result.response.value.historyDeleted, false);
+});
+
+test("opted-in history cleanup confirms the exact chat before closing its page", () => {
+  const historyCleanup = {
+    find_item: "find", click_actions: "actions", click_delete_button: "remove",
+    find_dialog: "dialog", click_confirm: "confirm", check_gone: "gone",
+  };
+  const historyStages = {
+    find: JSON.stringify({ state: "found" }), actions: "ok", remove: true,
+    dialog: JSON.stringify({ has_confirm: true }), confirm: true, gone: true,
+  };
+  const options = { state: "closeFinished", extraArgs: { historyCleanup }, historyStages };
+  const result = run(options);
+  assert.equal(result.response.value.historyDeleted, true);
+  assert.deepEqual(result.calls.slice(-3), [{ history: "confirm" }, { history: "gone" }, { close: "p1" }]);
+  const refused = run({ ...options, historyStages: { ...historyStages, confirm: false } });
+  assert.equal(refused.response.value.reason, "history_delete_dialog_unconfirmed");
+  assert.ok(refused.calls.every(call => !call.close));
+  const reused = run({ ...options, labels: ["p1", "p2"] });
+  assert.equal(reused.response.value.reason, "target_or_owner_changed");
+  assert.ok(reused.calls.every(call => !call.history && !call.close));
 });
 
 test("manual close, takeover, reused conversation and generation preserve pages", () => {

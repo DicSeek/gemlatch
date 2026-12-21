@@ -180,6 +180,61 @@ async function runFinish() {
   }
 }
 
+async function deleteOwnedHistory(page, scripts, args, stillOwned) {
+  if (!scripts) return "history_chat_id_unconfirmed";
+  const evalOnOriginal = async (script) => {
+    if (!await stillOwned()) return null;
+    const expression = `location.href === ${JSON.stringify(args.url)} ? (${script}) : null`;
+    return (await evalExpression(page, expression, 4000)).value;
+  };
+  const inspect = async (script) => {
+    const value = await evalOnOriginal(script);
+    return typeof value === "string" ? JSON.parse(value) : value;
+  };
+  let found = false;
+  for (let attempt = 0; attempt < 12; attempt++) {
+    const item = await inspect(scripts.find_item);
+    if (!item) return "target_or_owner_changed";
+    if (item.state === "found") {
+      found = true;
+      break;
+    }
+    if (item.state === "missing") break;
+    await sleep(250);
+  }
+  if (!found) return "history_conversation_not_found";
+  if (await evalOnOriginal(scripts.click_actions) !== "ok") return "history_menu_not_found";
+  let opened = false;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const result = await evalOnOriginal(scripts.click_delete_button);
+    if (result === null) return "target_or_owner_changed";
+    if (result === true) {
+      opened = true;
+      break;
+    }
+    await sleep(150);
+  }
+  if (!opened) return "history_delete_option_not_found";
+  let dialog = null;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    dialog = await inspect(scripts.find_dialog);
+    if (dialog?.has_confirm) break;
+    await sleep(150);
+  }
+  if (!dialog?.has_confirm) return "history_delete_dialog_unconfirmed";
+  const probe = await evalOnOriginal(args.probe);
+  if (!probe || probe.last_user_task_id !== args.taskId || probe.generating ||
+      probe.approval_card_visible || probe.captcha_required || probe.login_redirect ||
+      probe.rate_limited || !probe.input_empty) return "history_task_state_changed";
+  if (await evalOnOriginal(scripts.click_confirm) !== true) return "history_delete_dialog_unconfirmed";
+  for (let attempt = 0; attempt < 10; attempt++) {
+    if (!await stillOwned(true)) return "target_or_owner_changed";
+    if ((await evalExpression(page, scripts.check_gone, 4000)).value === true) return null;
+    await sleep(200);
+  }
+  return "history_delete_unconfirmed";
+}
+
 async function closeFinished(args) {
   const entry = (await listTaskSpaces()).find((space) => space.name === SPACE);
   if (!entry) return { closed: false, reason: "space_absent" };
@@ -210,18 +265,30 @@ async function closeFinished(args) {
   if (args.expectedReply !== undefined && probe.last_reply !== args.expectedReply) {
     return { closed: false, reason: "reply_changed" };
   }
-  const current = (await task.tabs()).find((tab) => tab.targetId === args.targetId);
-  const owner = (await listTaskSpaces()).find((space) => space.name === SPACE);
-  if (owner?.ownership !== "agent" || !current || current.label !== candidate.label ||
-      current.openedBy !== "agent" || current.url !== args.url) {
-    return { closed: false, reason: "target_or_owner_changed" };
+  const stillOwned = async (afterDeletion = false) => {
+    const owner = (await listTaskSpaces()).find((space) => space.name === SPACE);
+    if (owner?.ownership !== "agent") return false;
+    const tabs = await task.tabs();
+    const current = tabs.find((tab) => tab.targetId === args.targetId);
+    const backToHome = afterDeletion && /^https:\/\/gemini\.google\.com\/app\/?(?:[?#].*)?$/.test(current?.url || "");
+    return current?.label === candidate.label && current.openedBy === "agent" &&
+      (current.url === args.url || backToHome) &&
+      (args.historyCleanup === undefined ||
+       !tabs.some((tab) => tab.targetId !== args.targetId && tab.url === args.url));
+  };
+  if (!await stillOwned()) return { closed: false, reason: "target_or_owner_changed" };
+  const deleteHistory = args.historyCleanup !== undefined;
+  if (deleteHistory) {
+    const reason = await deleteOwnedHistory(page, args.historyCleanup, args, stillOwned);
+    if (reason) return { closed: false, reason };
+    if (!await stillOwned(true)) return { closed: false, reason: "target_or_owner_changed", historyDeleted: true };
   }
   await page.close();
   const remaining = await task.tabs();
   if (remaining.some(tab => tab.targetId === args.targetId)) {
     return { closed: false, reason: "close_not_confirmed", remainingTabs: remaining.length };
   }
-  return { closed: true, remainingTabs: remaining.length };
+  return { closed: true, remainingTabs: remaining.length, historyDeleted: deleteHistory };
 }
 
 function isOwnedBlank(tab) {
@@ -286,6 +353,9 @@ async function main() {
       const task = await useTaskSpace(SPACE);
       const tab = (await task.tabs()).find(tab => tab.targetId === args.targetId);
       if (!tab?.label || tab.url !== args.url) throw new Error("approval target or URL changed");
+      if (args.requireAgentTab && tab.openedBy !== "agent") {
+        throw new Error("automatic approval requires an agent-created tab");
+      }
       const result = await evalExpression(task.page(tab.label), args.expression, 5000);
       if (!result.value) throw new Error("approval could not be confirmed on the original page");
       writeFileSync(OUT, JSON.stringify({ ok: true, value: result.value }));

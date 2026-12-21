@@ -19,6 +19,8 @@ use tokio_util::sync::CancellationToken;
 
 #[path = "main/auth.rs"]
 mod auth;
+#[path = "main/browser.rs"]
+mod browser;
 #[path = "main/cli.rs"]
 mod cli;
 #[path = "main/managed.rs"]
@@ -426,6 +428,19 @@ fn main() {
 async fn run_main() {
     let cli = Cli::parse();
     match cli.command {
+        Some(Commands::Browser {
+            instance_dir,
+            action,
+        }) => {
+            let Some(instance_dir) = instance_dir else {
+                eprintln!("gemlatch browser: --instance-dir is required");
+                std::process::exit(2);
+            };
+            if let Err(error) = browser::run(&instance_dir, action).await {
+                eprintln!("gemlatch browser: {error}");
+                std::process::exit(1);
+            }
+        }
         Some(Commands::Wait {
             task_id,
             port,
@@ -460,6 +475,10 @@ async fn run_main() {
         }
         Some(Commands::Delegate(args)) => {
             let args = *args;
+            if args.delete_chat_on_close && !args.new_chat {
+                eprintln!("--delete-chat-on-close requires an explicit --new-chat");
+                std::process::exit(2);
+            }
             let allow_concurrent = args.allows_concurrent();
             let format = match args.format {
                 CliFormat::Json => OutputFormat::Json,
@@ -502,7 +521,7 @@ async fn run_main() {
                     args.base_ref.as_deref().unwrap_or("HEAD")
                 );
             }
-            let managed = (args.isolate || args.detach).then(|| {
+            let managed = (args.isolate || args.detach || args.delete_chat_on_close).then(|| {
                 gemlatch::runtime_state::ManagedTaskRequest {
                     isolate: args.isolate,
                     base_ref: args.base_ref,
@@ -567,6 +586,7 @@ async fn run_main() {
                 fail_on_review_blocker: args.fail_on_review_blocker,
                 persist_session: true,
                 cleanup_after_sec: args.cleanup_after_sec,
+                delete_chat_on_close: args.delete_chat_on_close,
                 batch_id: None,
                 batch_index: None,
                 managed,

@@ -468,7 +468,7 @@ impl WorkspaceManager {
             let _switch = self.switch_lock.lock().await;
             let created = checkout.is_ok();
             let prepared = async {
-                checkout.map_err(internal)?;
+                checkout.map_err(error_isolation_checkout)?;
                 if let Some(batch_id) = req.batch_id.as_deref() {
                     let batch = runtime
                         .batch_progress(batch_id)
@@ -529,7 +529,12 @@ impl WorkspaceManager {
             }
             .await;
             if prepared.is_err() {
-                if worktree::remove(&lease, runtime).await.is_ok() {
+                if !created && lease.isolation.is_some() {
+                    worktree::retain_unsubmitted_checkout(&lease, runtime).map_err(internal)?;
+                    self.sync_workspace_locks().map_err(internal)?;
+                    self.record_recovery_or_log(runtime, Some(&id), "checkout_retained",
+                        "Isolation checkout failed before submission. The worktree and branch were retained for inspection, and its lease was released.");
+                } else if worktree::remove(&lease, runtime).await.is_ok() {
                     if created
                         && let Err(error) =
                             worktree::discard_unsubmitted_branch(&lease, runtime).await
@@ -648,7 +653,7 @@ impl WorkspaceManager {
         }
         let mut created = false;
         let prepared = async {
-            worktree::create(&lease, runtime).await.map_err(internal)?;
+            worktree::create(&lease, runtime).await.map_err(error_isolation_checkout)?;
             created = true;
             worktree::validate_checkout(&lease).map_err(internal)?;
             if let Some(isolation) = lease.isolation.as_mut() {
@@ -728,9 +733,12 @@ impl WorkspaceManager {
         }
         .await;
         if prepared.is_err() {
-            // Keep the lease on disk if Git is temporarily unable to remove
-            // the checkout. The recovery loop will retry once it expires.
-            if worktree::remove(&lease, runtime).await.is_ok() {
+            if !created && lease.isolation.is_some() {
+                worktree::retain_unsubmitted_checkout(&lease, runtime).map_err(internal)?;
+                self.sync_workspace_locks().map_err(internal)?;
+                self.record_recovery_or_log(runtime, Some(&id), "checkout_retained",
+                    "Isolation checkout failed before submission. The worktree and branch were retained for inspection, and its lease was released.");
+            } else if worktree::remove(&lease, runtime).await.is_ok() {
                 if created
                     && let Err(error) = worktree::discard_unsubmitted_branch(&lease, runtime).await
                 {
@@ -1375,6 +1383,8 @@ impl WorkspaceManager {
             .cloned()
             .unwrap_or_else(|| current.clone());
         let _mutation = lock_tools.mutation_lock().lock().await;
+        // Delivery proof always comes from the gateway while the lease is held.
+        report.cleanup_patch = None;
         let mut value = serde_json::to_value(&report).map_err(internal)?;
         // Preserve identifiers used by the runtime protocol.
         for field in [
@@ -1495,6 +1505,39 @@ impl WorkspaceManager {
                 .max(heartbeat.mcp_response_bytes);
         }
         let full_path = runtime.full_report_path(&lease.task_id).map_err(internal)?;
+        if lease.isolation.is_none()
+            && success
+            && report.formal_receipt == Some(true)
+            && report
+                .target_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("ego://"))
+            && !report.partial_output
+            && report.blockers.is_empty()
+            && report.questions.is_empty()
+            && (task.acceptance_commands.is_empty() || report.acceptance_passed == Some(true))
+            && let Some(task_report) = task.report.as_ref()
+            && !task_report.changed_files.is_empty()
+            && bus.get_task(&lease.task_id).is_ok_and(|snapshot| {
+                snapshot.mcp_heartbeat.in_flight_calls == 0
+                    && snapshot.mcp_heartbeat.acceptance_in_flight == 0
+            })
+            && let (Some(base), Some(root)) = (&task.base_head, &task.execution_root)
+        {
+            match gemlatch::ego_release::preserve_workspace_patch(
+                &lease.active_root,
+                root,
+                base,
+                &task_report.changed_files,
+                &full_path.with_extension("cleanup.patch"),
+                current.redactor(),
+            )
+            .await
+            {
+                Ok(patch) => report.cleanup_patch = Some(patch),
+                Err(reason) => eprintln!("{} page cleanup patch: {reason}", lease.task_id),
+            }
+        }
         gemlatch::delegate::update_managed_full_report(&full_path, &report).map_err(internal)?;
         report.report_path = Some(strip_verbatim_prefix(&full_path).display().to_string());
         report = runtime.set_completed_report(&report).map_err(internal)?;
@@ -2008,6 +2051,14 @@ fn cooldown_only_automatically_retries_an_unsent_rate_limit() {
     assert_eq!(automatic_cooldown_deadline(&checkpoint), None);
 }
 
+fn error_isolation_checkout(cause: std::io::Error) -> HttpError {
+    error(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "isolation_checkout_failed",
+        cause,
+    )
+}
+
 fn valid_batch_token(token: &str) -> bool {
     token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -2085,6 +2136,26 @@ async fn decide_task_approval(
     let action = match request.action {
         ApprovalAction::AllowOnce => "allow_once",
         ApprovalAction::Deny => "deny",
+        ApprovalAction::AlwaysAllow => {
+            let app = task
+                .browser_recovery
+                .as_ref()
+                .and_then(|binding| binding.mentioned_app.as_deref());
+            if !app
+                .filter(|app| !app.is_empty())
+                .is_some_and(|app| approval.card.app.as_deref() == Some(app))
+                || !state
+                    .server
+                    .tools_for_role(gemlatch::local_request::RequestRole::Worker)
+                    .iter()
+                    .any(|tool| tool.name == approval.card.tool)
+            {
+                return Err(workspace_conflict(
+                    "automatic approval requires the original task app and a registered worker tool",
+                ));
+            }
+            "always_allow"
+        }
     };
     if !approval.card.options.iter().any(|option| option == action) {
         return Err(workspace_conflict(
@@ -2125,16 +2196,43 @@ async fn decide_task_approval(
     if tools.root() != lease.active_root || task.execution_root.as_deref() != Some(tools.root()) {
         return Err(workspace_conflict("original workspace binding changed"));
     }
-    let (space, target) = approval
+    let ego_target = approval
         .target_id
         .strip_prefix("ego://")
-        .and_then(|binding| binding.rsplit_once('/'))
-        .ok_or_else(|| workspace_conflict("CLI approval requires a bound ego tab"))?;
+        .and_then(|binding| binding.rsplit_once('/'));
     let binding = task
         .browser_recovery
         .as_ref()
-        .filter(|binding| binding.ego_space.as_deref() == Some(space))
+        .filter(|binding| binding.ego_space.as_deref() == ego_target.map(|(space, _)| space))
         .ok_or_else(|| workspace_conflict("original browser binding changed"))?;
+    let cdp_endpoint = if ego_target.is_none() {
+        if request.action != ApprovalAction::AlwaysAllow {
+            return Err(workspace_conflict("CLI approval requires a bound ego tab"));
+        }
+        let targets: Vec<gemlatch::cdp::CdpTarget> =
+            gemlatch::local_http::get_json(binding.cdp_port, "/json/list", Duration::from_secs(2))
+                .await
+                .map_err(workspace_conflict)?;
+        let page_path = format!("/devtools/page/{}", approval.target_id);
+        let endpoint = targets
+            .into_iter()
+            .find(|target| {
+                target.target_type == "page"
+                    && target.id == approval.target_id
+                    && target.url == approval.url
+            })
+            .and_then(|target| target.web_socket_debugger_url)
+            .filter(|url| {
+                gemlatch::cdp::validate_loopback_ws(url).is_ok()
+                    && url
+                        .parse::<axum::http::Uri>()
+                        .is_ok_and(|uri| uri.path() == page_path)
+            })
+            .ok_or_else(|| workspace_conflict("original CDP tab is no longer present"))?;
+        Some(endpoint)
+    } else {
+        None
+    };
     if !approval
         .url
         .strip_prefix("https://gemini.google.com/app/")
@@ -2168,22 +2266,40 @@ async fn decide_task_approval(
         ));
     }
     let expected = json!({"url":approval.url,"task_id":id,"card_id":request.card_id,
-                          "tool":approval.card.tool,"action":action});
+                          "app":approval.card.app,"tool":approval.card.tool,"action":action});
     let expression = gemlatch::gemini_dom::approval_decision_script(&binding.selectors, &expected);
-    let result = gemlatch::ego_bridge::run_state_in_space(
-        space,
-        "decideApproval",
-        json!({"targetId":target,"url":approval.url,"expression":expression}),
-        Duration::from_secs(8),
-    )
-    .await;
+    let result = if let Some((space, target)) = ego_target {
+        gemlatch::ego_bridge::run_state_in_space(
+            space,
+            "decideApproval",
+            json!({"targetId":target,"url":approval.url,"expression":expression,
+                   "requireAgentTab":request.action == ApprovalAction::AlwaysAllow}),
+            Duration::from_secs(8),
+        )
+        .await
+        .ok()
+    } else if let Some(endpoint) = cdp_endpoint {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let client = gemlatch::cdp::CdpClient::connect(&endpoint, Duration::from_secs(2))
+                .await
+                .ok()?;
+            client.eval_json(&expression).await.ok()
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
     let outcome = match result
         .as_ref()
-        .ok()
         .and_then(|result| result["decision"].as_str())
     {
-        Some("clicked") if request.action == ApprovalAction::AllowOnce => "allow_once_clicked",
-        Some("clicked") => "deny_clicked",
+        Some("clicked") => match request.action {
+            ApprovalAction::AllowOnce => "allow_once_clicked",
+            ApprovalAction::Deny => "deny_clicked",
+            ApprovalAction::AlwaysAllow => "always_allow_clicked",
+        },
         Some("target_or_card_changed" | "option_missing") => "approval_changed",
         _ => "unconfirmed",
     };
@@ -3906,6 +4022,69 @@ mod recovery_tests {
         run_git(&["commit", "-q", "-m", "init"]);
         manager.claim_workspace(&root).unwrap();
         (temp, manager, root)
+    }
+
+    #[tokio::test]
+    async fn finished_ego_write_saves_cleanup_proof_before_releasing_the_lease() {
+        let (_temp, manager, root) = git_fixture();
+        let request = serde_json::from_value(json!({
+            "prompt":"write", "template":"build", "managed":{}
+        }))
+        .unwrap();
+        manager.submit_task(request).await.unwrap();
+        let lease = manager.managed_lease().unwrap().unwrap();
+        let id = &lease.task_id;
+        let bus = manager.current_tools().task_bus().unwrap();
+        bus.claim_pending_task(Some(id)).unwrap().unwrap();
+        std::fs::write(root.join("README.md"), "delivered\n").unwrap();
+        bus.report_task_done(
+            id,
+            gemlatch::task_bus::ReportSubmission {
+                status: gemlatch::task_bus::ReportStatus::Completed,
+                summary: "Saved README.md".into(),
+                changed_files: vec!["README.md".into()],
+                verification: None,
+                blockers: vec![],
+                questions: vec![],
+                risk_points: vec![],
+                acceptance_passed: None,
+                symbol_summary: None,
+            },
+        )
+        .unwrap();
+        let report = manager
+            .finish(
+                &lease,
+                DelegateReport {
+                    task_id: id.clone(),
+                    status: TaskStatus::Completed,
+                    target_id: Some("ego://QA/exact-target".into()),
+                    send_phase: Some("sent".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(report.cleanup_patch.is_some());
+        let runtime = manager.runtime().unwrap();
+        let patch = runtime
+            .full_report_path(id)
+            .unwrap()
+            .with_extension("cleanup.patch");
+        assert!(
+            std::fs::read_to_string(patch)
+                .unwrap()
+                .contains("+delivered")
+        );
+        assert!(
+            runtime
+                .completed_report(id)
+                .unwrap()
+                .unwrap()
+                .cleanup_patch
+                .is_some()
+        );
+        assert!(runtime.lease_for(id).unwrap().is_none());
     }
 
     #[tokio::test]

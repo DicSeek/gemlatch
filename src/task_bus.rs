@@ -225,16 +225,20 @@ pub enum DispatchPhase {
 pub struct BrowserRecovery {
     pub cdp_port: u16,
     pub ego_space: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mentioned_app: Option<String>,
     pub selectors: crate::gemini_dom::DomSelectors,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserObservation {
     pub generating: bool,
     pub user_in_control: bool,
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub approval_waiting: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub captcha_waiting: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<PendingApproval>,
 }
@@ -252,6 +256,7 @@ pub struct PendingApproval {
 pub enum ApprovalAction {
     AllowOnce,
     Deny,
+    AlwaysAllow,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -505,6 +510,9 @@ impl TaskSnapshot {
             }
             if browser.approval_waiting {
                 return "approval_waiting";
+            }
+            if browser.captcha_waiting {
+                return "captcha_waiting";
             }
             if browser.generating {
                 return "generating";
@@ -2567,6 +2575,7 @@ mod tests {
         bus.claim_pending_task(Some(&id)).unwrap();
         let pending = PendingApproval {
             card: crate::gemini_dom::ApprovalCard {
+                app: None,
                 card_id: "5560643e-04ff-4040-b2bf-1552acc2bf93".into(),
                 tool: "shell_exec".into(),
                 visible_scope: Some("fixture".into()),
@@ -2583,6 +2592,7 @@ mod tests {
                 user_in_control: false,
                 model: None,
                 approval_waiting: true,
+                captcha_waiting: false,
                 approval: Some(pending.clone()),
             },
         )

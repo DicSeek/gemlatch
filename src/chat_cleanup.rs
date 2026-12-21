@@ -102,6 +102,103 @@ fn parse_json_value(raw: Option<&Value>) -> Option<Value> {
     }
 }
 
+#[derive(Serialize)]
+pub(crate) struct ChatDeletionScripts {
+    find_item: String,
+    click_actions: String,
+    click_delete_button: &'static str,
+    find_dialog: &'static str,
+    click_confirm: &'static str,
+    check_gone: String,
+}
+
+impl ChatDeletionScripts {
+    pub(crate) fn new(chat_id: &str) -> Self {
+        let cid_json = serde_json::to_string(&format!("c_{chat_id}")).expect("serialize chat ID");
+        let find_item = format!(
+            r#"(() => {{
+            const cid = {cid_json};
+            const itemSel = 'gem-nav-list-item[data-test-id="conversation"][data-conversation-id="' + cid + '"]';
+            const item = document.querySelector(itemSel);
+            if (item) {{
+                item.scrollIntoView({{ block: 'center' }});
+                return JSON.stringify({{ state: 'found', title: (item.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 120) }});
+            }}
+            const btn = [...document.querySelectorAll('button')].find(b => {{
+                const aria = b.getAttribute('aria-label') || '';
+                return /open sidebar|open navigation|expand sidebar|展开侧边|打开侧边|打开边栏|展开边栏|显示边栏|开启边栏|显示侧边|展开导航/i.test(aria)
+                    && b.getBoundingClientRect().width > 0;
+            }});
+            if (btn) {{ btn.click(); return JSON.stringify({{ state: 'opened_sidebar' }}); }}
+            return JSON.stringify({{ state: 'missing' }});
+        }})()"#
+        );
+        let click_actions = format!(
+            r#"(() => {{
+            const cid = {cid_json};
+            const item = document.querySelector('gem-nav-list-item[data-test-id="conversation"][data-conversation-id="' + cid + '"]');
+            if (!item) return 'missing';
+            item.scrollIntoView({{ block: 'center' }});
+            const btn = item.querySelector('gem-icon-button[data-test-id="actions-menu-button"] button, button[data-test-id="actions-menu-button"], gem-conversation-actions-menu-button button, button[aria-label*="更多选项"], button[aria-label*="More options"]');
+            if (!btn) return 'no_menu_button';
+            btn.click();
+            return 'ok';
+        }})()"#
+        );
+        let click_delete_button = r#"(() => {
+        const btns = [...document.querySelectorAll('.cdk-overlay-pane button[data-test-id="delete-button"]')]
+            .filter(b => b.getBoundingClientRect().width > 0 && b.getBoundingClientRect().height > 0);
+        if (btns.length !== 1) return false;
+        const [b] = btns;
+        b.click();
+        return true;
+    })()"#;
+        let find_dialog = r#"(() => {
+        const dialogs = [...document.querySelectorAll('mat-dialog-container, [role="dialog"]')]
+            .filter(d => d.getBoundingClientRect().width > 0 && d.getBoundingClientRect().height > 0);
+        const d = dialogs[dialogs.length - 1];
+        if (!d) return null;
+        const text = (d.innerText || '').replace(/\s+/g, ' ').trim();
+        const confirm = [...d.querySelectorAll('button')].find(b => /^(删除|Delete|刪除)$/.test((b.innerText || '').trim()));
+        if (!confirm) return JSON.stringify({ text, has_confirm: false });
+        const r = confirm.getBoundingClientRect();
+        return JSON.stringify({ text, has_confirm: true, x: r.left + r.width / 2, y: r.top + r.height / 2 });
+    })()"#;
+        let click_confirm = r#"(() => {
+        const dialogs = [...document.querySelectorAll('mat-dialog-container, [role="dialog"]')]
+            .filter(d => d.getBoundingClientRect().width > 0 && d.getBoundingClientRect().height > 0);
+        const d = dialogs[dialogs.length - 1];
+        if (dialogs.length !== 1 || !d ||
+            !/delete (?:this )?(?:chat|conversation)|删除(?:此)?对话|刪除(?:此)?對話/i.test(d.innerText || '')) return false;
+        const confirm = [...d.querySelectorAll('button')].find(b => /^(删除|Delete|刪除)$/.test((b.innerText || '').trim()));
+        if (!confirm) return false;
+        confirm.click();
+        return true;
+    })()"#;
+        let check_gone = format!(
+            r#"(() => {{
+            const cid = {cid_json};
+            return document.querySelector('gem-nav-list-item[data-test-id="conversation"][data-conversation-id="' + cid + '"]') ? false : true;
+        }})()"#
+        );
+        Self {
+            find_item,
+            click_actions,
+            click_delete_button,
+            find_dialog,
+            click_confirm,
+            check_gone,
+        }
+    }
+}
+
+pub(crate) fn add_exact_history_cleanup(args: &mut Value, url: &str) {
+    args["historyCleanup"] = parse_chat_id_from_url(url)
+        .filter(|_| url.starts_with("https://gemini.google.com/"))
+        .map(|chat_id| json!(ChatDeletionScripts::new(&chat_id)))
+        .unwrap_or(Value::Bool(false));
+}
+
 /// Delete one Gemini conversation selected strictly by its exact chat id.
 pub async fn delete_chat(
     cdp_port: u16,
@@ -188,31 +285,11 @@ pub async fn delete_chat(
         }
     };
 
-    let cid_json = serde_json::to_string(&format!("c_{chat_id}")).unwrap_or_else(|_| "\"\"".into());
-
-    // Find the exact sidebar row by conversation id (opening the sidebar if needed).
-    let find_item = format!(
-        r#"(() => {{
-            const cid = {cid_json};
-            const itemSel = 'gem-nav-list-item[data-test-id="conversation"][data-conversation-id="' + cid + '"]';
-            const item = document.querySelector(itemSel);
-            if (item) {{
-                item.scrollIntoView({{ block: 'center' }});
-                return JSON.stringify({{ state: 'found', title: (item.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 120) }});
-            }}
-            const btn = [...document.querySelectorAll('button')].find(b => {{
-                const aria = b.getAttribute('aria-label') || '';
-                return /open sidebar|open navigation|expand sidebar|展开侧边|打开侧边|打开边栏|展开边栏|显示边栏|开启边栏|显示侧边|展开导航/i.test(aria)
-                    && b.getBoundingClientRect().width > 0;
-            }});
-            if (btn) {{ btn.click(); return JSON.stringify({{ state: 'opened_sidebar' }}); }}
-            return JSON.stringify({{ state: 'missing' }});
-        }})()"#
-    );
+    let scripts = ChatDeletionScripts::new(chat_id);
     let mut title: Option<String> = None;
     let mut found = false;
     for _ in 0..24 {
-        let val = eval_json(&cdp, &find_item).await?;
+        let val = eval_json(&cdp, &scripts.find_item).await?;
         if let Some(obj) = parse_json_value(Some(&val))
             && let Some(state) = obj.get("state").and_then(Value::as_str)
             && state == "found"
@@ -236,19 +313,8 @@ pub async fn delete_chat(
     }
 
     // Open this row's actions menu.
-    let click_actions = format!(
-        r#"(() => {{
-            const cid = {cid_json};
-            const item = document.querySelector('gem-nav-list-item[data-test-id="conversation"][data-conversation-id="' + cid + '"]');
-            if (!item) return 'missing';
-            item.scrollIntoView({{ block: 'center' }});
-            const btn = item.querySelector('gem-icon-button[data-test-id="actions-menu-button"] button, button[data-test-id="actions-menu-button"], gem-conversation-actions-menu-button button, button[aria-label*="更多选项"], button[aria-label*="More options"]');
-            if (!btn) return 'no_menu_button';
-            btn.click();
-            return 'ok';
-        }})()"#
-    );
-    let action_state = eval_json(&cdp, &click_actions)
+
+    let action_state = eval_json(&cdp, &scripts.click_actions)
         .await?
         .as_str()
         .unwrap_or("")
@@ -265,17 +331,14 @@ pub async fn delete_chat(
     }
 
     // Locate and click the delete menu item (by stable data-test-id, not localized text).
-    let click_delete_button = r#"(() => {
-        const btns = [...document.querySelectorAll('.cdk-overlay-pane button[data-test-id="delete-button"]')]
-            .filter(b => b.getBoundingClientRect().width > 0 && b.getBoundingClientRect().height > 0);
-        const b = btns[btns.length - 1];
-        if (!b) return false;
-        b.click();
-        return true;
-    })()"#;
+
     let mut delete_clicked = false;
     for _ in 0..20 {
-        if eval_json(&cdp, click_delete_button).await?.as_bool() == Some(true) {
+        if eval_json(&cdp, scripts.click_delete_button)
+            .await?
+            .as_bool()
+            == Some(true)
+        {
             delete_clicked = true;
             break;
         }
@@ -290,21 +353,11 @@ pub async fn delete_chat(
     }
 
     // Inspect the confirmation dialog before clicking.
-    let find_dialog = r#"(() => {
-        const dialogs = [...document.querySelectorAll('mat-dialog-container, [role="dialog"]')]
-            .filter(d => d.getBoundingClientRect().width > 0 && d.getBoundingClientRect().height > 0);
-        const d = dialogs[dialogs.length - 1];
-        if (!d) return null;
-        const text = (d.innerText || '').replace(/\s+/g, ' ').trim();
-        const confirm = [...d.querySelectorAll('button')].find(b => /^(删除|Delete|刪除)$/.test((b.innerText || '').trim()));
-        if (!confirm) return JSON.stringify({ text, has_confirm: false });
-        const r = confirm.getBoundingClientRect();
-        return JSON.stringify({ text, has_confirm: true, x: r.left + r.width / 2, y: r.top + r.height / 2 });
-    })()"#;
+
     let mut dialog_click: Option<(f64, f64)> = None;
     let mut dialog_text = String::new();
     for _ in 0..20 {
-        let val = eval_json(&cdp, find_dialog).await?;
+        let val = eval_json(&cdp, scripts.find_dialog).await?;
         if let Some(obj) = parse_json_value(Some(&val)) {
             dialog_text = obj
                 .get("text")
@@ -341,29 +394,17 @@ pub async fn delete_chat(
             "unexpected confirmation dialog; aborted without confirming (dialog: {dialog_text:?})"
         ));
     }
-    let click_confirm = r#"(() => {
-        const dialogs = [...document.querySelectorAll('mat-dialog-container, [role="dialog"]')]
-            .filter(d => d.getBoundingClientRect().width > 0 && d.getBoundingClientRect().height > 0);
-        const d = dialogs[dialogs.length - 1];
-        if (!d) return false;
-        const confirm = [...d.querySelectorAll('button')].find(b => /^(删除|Delete|刪除)$/.test((b.innerText || '').trim()));
-        if (!confirm) return false;
-        confirm.click();
-        return true;
-    })()"#;
-    let _ = eval_json(&cdp, click_confirm).await?;
+
+    if eval_json(&cdp, scripts.click_confirm).await?.as_bool() != Some(true) {
+        return Err("the delete confirmation dialog changed before confirmation".into());
+    }
 
     // Verify the exact sidebar row disappeared.
-    let check_gone = format!(
-        r#"(() => {{
-            const cid = {cid_json};
-            return document.querySelector('gem-nav-list-item[data-test-id="conversation"][data-conversation-id="' + cid + '"]') ? false : true;
-        }})()"#
-    );
+
     let mut gone = false;
     for _ in 0..15 {
         tokio::time::sleep(Duration::from_millis(200)).await;
-        if eval_json(&cdp, &check_gone).await?.as_bool() == Some(true) {
+        if eval_json(&cdp, &scripts.check_gone).await?.as_bool() == Some(true) {
             gone = true;
             break;
         }
@@ -373,7 +414,7 @@ pub async fn delete_chat(
         let _ = cdp.mouse_click(cx, cy).await;
         for _ in 0..20 {
             tokio::time::sleep(Duration::from_millis(200)).await;
-            if eval_json(&cdp, &check_gone).await?.as_bool() == Some(true) {
+            if eval_json(&cdp, &scripts.check_gone).await?.as_bool() == Some(true) {
                 gone = true;
                 break;
             }

@@ -59,7 +59,8 @@ function exactApprovalCard(document, isVisible) {
     const selector = 'remy-confirmation-card-v2,dialog,[role="dialog"],[role="alertdialog"],[data-test-id*="confirmation"],[data-test-id*="approval"]';
     const normalize = text => (text || '').normalize('NFKC').replace(/[‘’]/g, "'").trim().replace(/\s+/g, ' ').toLowerCase();
     const choices = new Map([
-        ['allow once', 'allow_once'], ['仅允许一次', 'allow_once'], ['僅允許一次', 'allow_once'],
+        ['allow once', 'allow_once'], ['允许一次', 'allow_once'], ['允許一次', 'allow_once'],
+        ['仅允许一次', 'allow_once'], ['僅允許一次', 'allow_once'],
         ["don't allow", 'deny'], ['do not allow', 'deny'], ['deny', 'deny'], ['不允许', 'deny'], ['拒绝', 'deny'],
         ['always allow', 'always_allow'], ['始终允许', 'always_allow'], ['一律允許', 'always_allow'],
     ]);
@@ -69,9 +70,11 @@ function exactApprovalCard(document, isVisible) {
         if (!isVisible(card) || card.closest('user-query,[hidden],[aria-hidden="true"],[inert]')) continue;
         const lines = (card.innerText || '').split('\n').map(line => line.trim()).filter(Boolean);
         if (lines.some(line => /^(?:you said\b|你(?:已|选择了?))/iu.test(line))) continue;
-        const heading = lines.find(line => /^(?:let gemini use |允许 gemini 使用 )/iu.test(line));
-        const tool = heading?.match(/^(?:let gemini use |允许 gemini 使用 )([a-z][a-z0-9_ -]{0,55})[?？]?$/iu)?.[1]?.trim().replace(/[- ]+/g, '_').toLowerCase();
-        if (!tool) continue;
+        const headingPattern = /^(?:let gemini use\s+|(?:要)?允[许許]\s*gemini\s*使用\s*)["“'‘]?([a-z][a-z0-9_ -]{0,55})["”'’]?(?:\s*[吗嗎])?[?？]?$/iu;
+        const headingIndex = lines.findIndex(line => headingPattern.test(line));
+        if (headingIndex < 0) continue;
+        const tool = lines[headingIndex].match(headingPattern)[1].trim().replace(/[- ]+/g, '_').toLowerCase();
+        const app = headingIndex === 1 && card.matches('remy-confirmation-card-v2') ? lines[0] : null;
         const buttons = new Map();
         let ambiguous = false;
         for (const button of card.querySelectorAll('button,[role="button"]')) {
@@ -82,13 +85,14 @@ function exactApprovalCard(document, isVisible) {
             buttons.set(decision, button);
         }
         if (ambiguous || !buttons.has('allow_once') || !buttons.has('deny')) continue;
-        const scope = lines.filter(line => line !== heading && !choices.has(normalize(line))).join(' ');
+        const scope = lines.filter((line, index) => index !== headingIndex &&
+            !(index === 0 && app) && !choices.has(normalize(line))).join(' ');
         const options = Array.from(buttons.keys());
-        const signature = JSON.stringify([tool, scope, options]);
+        const signature = JSON.stringify([app, tool, scope, options]);
         if (ids.get(card)?.signature !== signature) {
             ids.set(card, { signature, id: globalThis.crypto.randomUUID() });
         }
-        const result = { details: { card_id: ids.get(card).id, tool, visible_scope: scope.slice(0, 240) || null,
+        const result = { details: { card_id: ids.get(card).id, app, tool, visible_scope: scope.slice(0, 240) || null,
             options }, buttons };
         const sameControls = results.findIndex(item => item.buttons.get('allow_once') === buttons.get('allow_once'));
         if (sameControls >= 0) results[sameControls] = result;

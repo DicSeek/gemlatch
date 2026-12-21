@@ -195,6 +195,7 @@ pub async fn observe_interrupted_task(
                             user_in_control: false,
                             model: page.web_model.clone(),
                             approval_waiting: page.approval_card_visible,
+                            captcha_waiting: page.captcha_required,
                             approval: None,
                         },
                     );
@@ -203,7 +204,11 @@ pub async fn observe_interrupted_task(
                         .nonce
                         .as_deref()
                         .filter(|_| {
-                            !page.generating && !page.approval_card_visible && !page.rate_limited
+                            !page.generating
+                                && !page.approval_card_visible
+                                && !page.rate_limited
+                                && !page.captcha_required
+                                && !page.login_redirect
                         })
                         .and_then(|nonce| extract_nonce_result(&reply, nonce))
                         .map(|result| (page.url, result.to_owned()));

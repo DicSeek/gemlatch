@@ -31,6 +31,8 @@ pub(crate) struct PendingPage {
     pub(crate) timed_out: bool,
     #[serde(default)]
     pub(crate) terminal_approval: bool,
+    #[serde(default)]
+    pub(crate) delete_chat_on_close: bool,
     pub(crate) patch: Option<PathBuf>,
     #[serde(default)]
     pub(crate) patch_required: bool,
@@ -166,6 +168,118 @@ fn read_patch(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DeliveryPatch {
+    pub(crate) path: PathBuf,
+    pub(crate) sha256: String,
+}
+
+impl DeliveryPatch {
+    pub(crate) fn intact(&self) -> bool {
+        read_patch(&self.path)
+            .is_ok_and(|bytes| crate::read_output::sha256_hex(&bytes) == self.sha256)
+    }
+}
+
+fn matched_workspace(
+    recorded: Option<&Path>,
+    actual: Option<&Path>,
+) -> Result<PathBuf, &'static str> {
+    let canonical_dir = |path: &Path| fs::canonicalize(path).ok().filter(|p| p.is_dir());
+    let recorded = recorded.and_then(canonical_dir);
+    actual
+        .and_then(canonical_dir)
+        .filter(|path| Some(path) == recorded.as_ref())
+        .ok_or("task workspace no longer matches the recorded workspace")
+}
+
+async fn patch_git(root: &Path, index: &Path, args: &[&str]) -> Result<Vec<u8>, &'static str> {
+    let mut command = crate::git_diff::git(root);
+    command
+        .env("GIT_INDEX_FILE", index)
+        .args(args)
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(15), command.output())
+        .await
+        .map_err(|_| "Git patch operation timed out")?
+        .map_err(|_| "could not start Git patch operation")?;
+    output
+        .status
+        .success()
+        .then_some(output.stdout)
+        .ok_or("Git could not process the delivery patch")
+}
+
+/// Save only the reported files as a replay-verified patch under the original workspace lease.
+pub async fn preserve_workspace_patch(
+    lease_root: &Path,
+    task_root: &Path,
+    base: &str,
+    files: &[String],
+    destination: &Path,
+    redactor: &crate::redact::Redactor,
+) -> Result<DeliveryPatch, String> {
+    let root = matched_workspace(Some(lease_root), Some(task_root))?;
+    if !matches!(base.len(), 40 | 64) || !base.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("invalid recorded task baseline".into());
+    }
+    if files.is_empty()
+        || files.iter().any(|file| {
+            let path = Path::new(file);
+            path.as_os_str().is_empty()
+                || path
+                    .components()
+                    .any(|part| !matches!(part, std::path::Component::Normal(_)))
+                || redactor.is_sensitive_file(&root.join(path))
+        })
+    {
+        return Err("reported files must be non-sensitive workspace paths".into());
+    }
+    let scratch = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let index = scratch.path().join("index");
+    let patch = scratch.path().join("patch");
+    let patch_path = patch.to_str().ok_or("patch path is not UTF-8")?;
+    let head = patch_git(&root, &index, &["rev-parse", "HEAD"]).await?;
+    if !String::from_utf8_lossy(&head)
+        .trim()
+        .eq_ignore_ascii_case(base)
+    {
+        return Err("the worktree HEAD changed since the task was submitted".into());
+    }
+    patch_git(&root, &index, &["read-tree", base]).await?;
+    let mut add = vec!["--literal-pathspecs", "add", "-A", "--"];
+    add.extend(files.iter().map(String::as_str));
+    patch_git(&root, &index, &add).await?;
+    let result = patch_git(&root, &index, &["write-tree"]).await?;
+    let result = std::str::from_utf8(&result)
+        .map_err(|_| "invalid result tree")?
+        .trim();
+    patch_git(
+        &root,
+        &index,
+        &[
+            "diff",
+            "--cached",
+            "--binary",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--output",
+            patch_path,
+            base,
+            "--",
+        ],
+    )
+    .await?;
+    let bytes = read_patch(&patch).map_err(|error| error.to_string())?;
+    verify_patch(&root, base, result, &bytes, files).await?;
+    write_atomic(destination, &bytes).map_err(|error| error.to_string())?;
+    Ok(DeliveryPatch {
+        path: destination.to_path_buf(),
+        sha256: crate::read_output::sha256_hex(&bytes),
+    })
+}
+
 /// Register a caller-supplied delivery patch after independently replaying it.
 pub async fn register_patch(
     port: u16,
@@ -207,19 +321,17 @@ pub async fn register_patch(
     if eligible(&record, &settled) != Err("verified_patch_missing") {
         return Err("the review is no longer waiting for a verified patch".into());
     }
-    let root = settled
-        .task
-        .execution_root
-        .as_deref()
-        .filter(|root| Some(*root) == record.workspace.as_deref())
-        .ok_or("task workspace no longer matches the recorded workspace")?;
+    let root = matched_workspace(
+        record.workspace.as_deref(),
+        settled.task.execution_root.as_deref(),
+    )?;
     let report = settled
         .task
         .report
         .as_ref()
         .ok_or("task report is missing")?;
     let patch_bytes = read_patch(patch).map_err(|error| error.to_string())?;
-    verify_patch(root, base, result, &patch_bytes, &report.changed_files).await?;
+    verify_patch(&root, base, result, &patch_bytes, &report.changed_files).await?;
     let digest = crate::read_output::sha256_hex(&patch_bytes);
     let saved_patch = path.with_extension("patch");
     write_atomic(&saved_patch, &patch_bytes).map_err(|error| error.to_string())?;
@@ -241,50 +353,40 @@ async fn verify_patch(
     let index = scratch.path().join("index");
     let source = scratch.path().join("delivery.patch");
     fs::write(&source, patch_bytes).map_err(|error| error.to_string())?;
-    let git = |args: &[&str]| {
-        let mut command = crate::git_diff::git(root);
-        command
-            .env("GIT_INDEX_FILE", &index)
-            .args(args)
-            .kill_on_drop(true);
-        async move {
-            let output = tokio::time::timeout(Duration::from_secs(15), command.output())
-                .await
-                .map_err(|_| "Git patch verification timed out")?
-                .map_err(|_| "could not start Git patch verification")?;
-            output
-                .status
-                .success()
-                .then_some(output.stdout)
-                .ok_or("Git could not verify the delivery patch")
-        }
-    };
-    git(&["read-tree", base]).await?;
-    git(&[
-        "apply",
-        "--cached",
-        "--binary",
-        "--",
-        source.to_str().ok_or("patch path is not UTF-8")?,
-    ])
+    patch_git(root, &index, &["read-tree", base]).await?;
+    patch_git(
+        root,
+        &index,
+        &[
+            "apply",
+            "--cached",
+            "--binary",
+            "--",
+            source.to_str().ok_or("patch path is not UTF-8")?,
+        ],
+    )
     .await?;
-    let replayed = git(&["write-tree"]).await?;
+    let replayed = patch_git(root, &index, &["write-tree"]).await?;
     if !String::from_utf8_lossy(&replayed)
         .trim()
         .eq_ignore_ascii_case(result)
     {
         return Err("patch replay does not match the reported result tree".into());
     }
-    let changed = git(&[
-        "diff-tree",
-        "--no-commit-id",
-        "--name-only",
-        "--no-renames",
-        "-r",
-        "-z",
-        base,
-        result,
-    ])
+    let changed = patch_git(
+        root,
+        &index,
+        &[
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "--no-renames",
+            "-r",
+            "-z",
+            base,
+            result,
+        ],
+    )
     .await?;
     let changed = std::str::from_utf8(&changed).map_err(|_| "patch paths must be UTF-8")?;
     let mut actual: Vec<&str> = changed.split_terminator('\0').collect();
@@ -393,6 +495,9 @@ async fn review(port: u16, record: &PendingPage) -> Result<Value, String> {
     }
     let mut args = json!({"targetId": record.target, "taskId": record.task_id,
                           "url": record.url, "probe": record.probe, "terminalApproval": record.terminal_approval});
+    if record.delete_chat_on_close && !record.timed_out && !record.terminal_approval {
+        crate::chat_cleanup::add_exact_history_cleanup(&mut args, &record.url);
+    }
     if record.timed_out {
         args["inspectOnly"] = json!(true);
         let page = run_state_in_space(
@@ -643,6 +748,77 @@ mod tests {
         assert_eq!(fs::read_to_string(tracked).unwrap(), "after\n");
     }
 
+    #[tokio::test]
+    async fn managed_write_preserves_a_patch_for_the_same_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let index = root.join("fixture-index");
+        patch_git(root, &index, &["init", "-q"]).await.unwrap();
+        fs::write(root.join("result.txt"), "before\n").unwrap();
+        patch_git(root, &index, &["add", "--", "result.txt"])
+            .await
+            .unwrap();
+        patch_git(
+            root,
+            &index,
+            &[
+                "-c",
+                "user.name=QA",
+                "-c",
+                "user.email=qa@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "baseline",
+            ],
+        )
+        .await
+        .unwrap();
+        let base = patch_git(root, &index, &["rev-parse", "HEAD"])
+            .await
+            .unwrap();
+        let base = std::str::from_utf8(&base).unwrap().trim();
+        let original_index = fs::read(&index).unwrap();
+        fs::write(root.join("result.txt"), "after\n").unwrap();
+        fs::write(root.join("other.txt"), "unrelated\n").unwrap();
+        let task_root = fs::canonicalize(root).unwrap();
+        let destination = root.join("delivery.patch");
+        let redactor = crate::redact::Redactor::default();
+        let files = ["result.txt".into()];
+        let patch =
+            preserve_workspace_patch(root, &task_root, base, &files, &destination, &redactor)
+                .await
+                .unwrap();
+        assert!(patch.intact());
+        let bytes = read_patch(&destination).unwrap();
+        let bytes = std::str::from_utf8(&bytes).unwrap();
+        assert!(bytes.contains("+after"));
+        assert!(!bytes.contains("other.txt"));
+        assert_eq!(fs::read(&index).unwrap(), original_index);
+        assert!(!root.join(".git/index").exists());
+        let other = tempfile::tempdir().unwrap();
+        assert!(
+            preserve_workspace_patch(root, other.path(), base, &files, &destination, &redactor,)
+                .await
+                .is_err()
+        );
+        assert!(
+            preserve_workspace_patch(
+                root,
+                &task_root,
+                base,
+                &["result.txt".into(), "missing.txt".into()],
+                &destination,
+                &redactor,
+            )
+            .await
+            .is_err()
+        );
+        fs::write(&destination, "damaged").unwrap();
+        assert!(!patch.intact());
+    }
+
     fn fixture() -> PendingPage {
         PendingPage {
             task_id: "t_review".into(),
@@ -654,6 +830,7 @@ mod tests {
             workspace: None,
             timed_out: true,
             terminal_approval: false,
+            delete_chat_on_close: false,
             patch: None,
             patch_required: false,
             commit: None,

@@ -10,7 +10,7 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::git_diff::git;
-use crate::process::{CaptureMode, run_with_capture};
+use crate::process::{CaptureMode, ProcessResult, run_with_capture};
 use crate::read_output::sha256_hex;
 use crate::redact::Redactor;
 use crate::runtime_state::{
@@ -18,6 +18,9 @@ use crate::runtime_state::{
     write_atomic,
 };
 use crate::sandbox::strip_verbatim_prefix;
+
+const CHECKOUT_TIMEOUT_MS: u64 = 90_000;
+const CHECKOUT_VERIFICATION_TIMEOUT: Duration = Duration::from_secs(25);
 
 const MAX_DIAGNOSTIC_BYTES: usize = 8 * 1024 * 1024;
 
@@ -274,15 +277,130 @@ pub async fn create(lease: &Lease, runtime: &RuntimeState) -> io::Result<()> {
     let Some(isolation) = &lease.isolation else {
         return Ok(());
     };
-    checked(
-        isolation_git(&isolation.repo_root, runtime)
-            .args(["worktree", "add", "--no-track", "-b", &isolation.branch])
-            .arg(strip_verbatim_prefix(&isolation.worktree_path))
-            .arg(&isolation.base),
-        "create isolation worktree",
+    let mut command = isolation_git(&isolation.repo_root, runtime);
+    command
+        .args(["worktree", "add", "--no-track", "-b", &isolation.branch])
+        .arg(strip_verbatim_prefix(&isolation.worktree_path))
+        .arg(&isolation.base);
+    let result = run_with_capture(
+        command,
+        CHECKOUT_TIMEOUT_MS,
+        16 * 1024,
+        CaptureMode::Prefix,
+        CancellationToken::new(),
+    )
+    .await?;
+    finish_create(lease, runtime, result).await
+}
+
+async fn finish_create(
+    lease: &Lease,
+    runtime: &RuntimeState,
+    result: ProcessResult,
+) -> io::Result<()> {
+    if result.timed_out && !result.cancelled {
+        let verification = tokio::time::timeout(
+            CHECKOUT_VERIFICATION_TIMEOUT,
+            verify_completed_checkout(lease, runtime),
+        )
+        .await;
+        return match verification {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(reason)) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "isolated checkout exceeded its deadline and could not be verified: {reason}"
+                ),
+            )),
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "isolated checkout exceeded its deadline and verification also timed out",
+            )),
+        };
+    }
+    checked_stdout(result, "create isolation worktree").map(drop)
+}
+
+async fn verify_completed_checkout(lease: &Lease, runtime: &RuntimeState) -> io::Result<()> {
+    let isolation = lease.isolation.as_ref().expect("isolation requested");
+    verify_location(isolation)?;
+    let metadata = fs::symlink_metadata(isolation.worktree_path.join(".git"))?;
+    if !metadata.file_type().is_file() {
+        return Err(io::Error::other("the checkout has no linked Git metadata"));
+    }
+    let registration = checkout_registration(lease, runtime).await?;
+    if !matches!(
+        registration,
+        Some(CheckoutRegistration::Ready | CheckoutRegistration::Initializing)
+    ) {
+        return Err(io::Error::other(
+            "Git did not register this path, branch and base",
+        ));
+    }
+
+    let identity = checked(
+        isolation_git(&isolation.worktree_path, runtime).args([
+            "rev-parse",
+            "--show-toplevel",
+            "--path-format=absolute",
+            "--git-common-dir",
+            "HEAD",
+        ]),
+        "verify isolated checkout identity",
         16 * 1024,
     )
     .await?;
+    let mut lines = identity.lines();
+    let root = fs::canonicalize(lines.next().unwrap_or_default())?;
+    let common = fs::canonicalize(lines.next().unwrap_or_default())?;
+    let repository = checked(
+        isolation_git(&isolation.repo_root, runtime).args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+        ]),
+        "verify original Git directory",
+        8 * 1024,
+    )
+    .await?;
+    if root != isolation.worktree_path
+        || common != fs::canonicalize(repository.trim_end())?
+        || lines.next() != Some(isolation.base.as_str())
+    {
+        return Err(io::Error::other(
+            "the checkout does not match the original repository and base",
+        ));
+    }
+    let status = checked(
+        isolation_git(&isolation.worktree_path, runtime)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .args([
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--ignored=matching",
+                "--ignore-submodules=none",
+            ]),
+        "verify the isolated index and working files",
+        4096,
+    )
+    .await?;
+    if !status.is_empty() {
+        return Err(io::Error::other(
+            "the index or working files differ from the isolation base",
+        ));
+    }
+    if registration == Some(CheckoutRegistration::Initializing) {
+        checked(
+            isolation_git(&isolation.repo_root, runtime)
+                .args(["worktree", "unlock", "--"])
+                .arg(strip_verbatim_prefix(&isolation.worktree_path)),
+            "release the completed checkout initialization lock",
+            4096,
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -1266,7 +1384,22 @@ pub async fn remove(lease: &Lease, runtime: &RuntimeState) -> io::Result<()> {
             );
         }
     }
-    if isolation.pooled_cargo_target
+    release_target_pool(lease);
+    Ok(())
+}
+
+pub fn retain_unsubmitted_checkout(lease: &Lease, runtime: &RuntimeState) -> io::Result<()> {
+    let mut retained = lease.clone();
+    retained.worker_pid = None;
+    retained.expires_at = Utc::now();
+    runtime.retain_checkout(&retained)?;
+    release_target_pool(&retained);
+    Ok(())
+}
+
+fn release_target_pool(lease: &Lease) {
+    if let Some(isolation) = &lease.isolation
+        && isolation.pooled_cargo_target
         && let Some(lock) = &isolation.cargo_target_lock
         && fs::read_to_string(lock)
             .ok()
@@ -1276,13 +1409,21 @@ pub async fn remove(lease: &Lease, runtime: &RuntimeState) -> io::Result<()> {
     {
         let _ = fs::remove_file(lock);
     }
-    Ok(())
 }
 
-/// Recognize Git's reservation for a checkout that did not finish initializing.
-pub async fn is_initializing_checkout(lease: &Lease, runtime: &RuntimeState) -> io::Result<bool> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckoutRegistration {
+    Ready,
+    Initializing,
+    Locked,
+}
+
+async fn checkout_registration(
+    lease: &Lease,
+    runtime: &RuntimeState,
+) -> io::Result<Option<CheckoutRegistration>> {
     let Some(isolation) = &lease.isolation else {
-        return Ok(false);
+        return Ok(None);
     };
     let worktrees = checked(
         isolation_git(&isolation.repo_root, runtime).args([
@@ -1297,27 +1438,34 @@ pub async fn is_initializing_checkout(lease: &Lease, runtime: &RuntimeState) -> 
     .await?;
     let expected_branch = format!("branch refs/heads/{}", isolation.branch);
     let expected_head = format!("HEAD {}", isolation.base);
-    Ok(worktrees.split("\0\0").any(|record| {
+    Ok(worktrees.split("\0\0").find_map(|record| {
         let mut fields = record.split('\0');
-        let Some(path) = fields
-            .next()
-            .and_then(|field| field.strip_prefix("worktree "))
-        else {
-            return false;
-        };
+        let path = fields.next()?.strip_prefix("worktree ")?;
+        if !fs::canonicalize(path).is_ok_and(|path| path == isolation.worktree_path) {
+            return None;
+        }
         let mut branch = false;
         let mut head = false;
-        let mut initializing = false;
+        let mut state = CheckoutRegistration::Ready;
         for field in fields {
             branch |= field == expected_branch;
             head |= field == expected_head;
-            initializing |= field == "locked initializing";
+            if field == "locked initializing" {
+                state = CheckoutRegistration::Initializing;
+            } else if field == "locked"
+                || field.starts_with("locked ")
+                || field.starts_with("prunable")
+            {
+                state = CheckoutRegistration::Locked;
+            }
         }
-        branch
-            && head
-            && initializing
-            && fs::canonicalize(path).is_ok_and(|path| path == isolation.worktree_path)
+        (branch && head).then_some(state)
     }))
+}
+
+/// Recognize Git's reservation for a checkout that did not finish initializing.
+pub async fn is_initializing_checkout(lease: &Lease, runtime: &RuntimeState) -> io::Result<bool> {
+    Ok(checkout_registration(lease, runtime).await? == Some(CheckoutRegistration::Initializing))
 }
 
 /// Only called after a successful `worktree add -b` and failed task insertion.
@@ -1368,6 +1516,10 @@ async fn checked(cmd: &mut Command, label: &str, limit: usize) -> io::Result<Str
         CancellationToken::new(),
     )
     .await?;
+    checked_stdout(result, label)
+}
+
+fn checked_stdout(result: ProcessResult, label: &str) -> io::Result<String> {
     if result.exit_code != Some(0)
         || result.timed_out
         || result.cancelled
@@ -1384,6 +1536,119 @@ async fn checked(cmd: &mut Command, label: &str, limit: usize) -> io::Result<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn checkout_timeout_reuses_only_the_exact_complete_worktree() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = fs::canonicalize(temp.path()).unwrap();
+        let repo = parent.join("repo");
+        fs::create_dir(&repo).unwrap();
+        let repo = fs::canonicalize(repo).unwrap();
+        let runtime = RuntimeState::open(&parent, 3006).unwrap();
+        checked(
+            isolation_git(&repo, &runtime).arg("init"),
+            "init test repo",
+            4096,
+        )
+        .await
+        .unwrap();
+        fs::write(repo.join("fixture.txt"), "baseline\n").unwrap();
+        checked(
+            isolation_git(&repo, &runtime).args(["add", "fixture.txt"]),
+            "stage baseline",
+            4096,
+        )
+        .await
+        .unwrap();
+        checked(
+            isolation_git(&repo, &runtime).args(["commit", "-m", "baseline"]),
+            "commit baseline",
+            4096,
+        )
+        .await
+        .unwrap();
+        let base = object_id(
+            isolation_git(&repo, &runtime).args(["rev-parse", "HEAD"]),
+            "read baseline",
+        )
+        .await
+        .unwrap();
+        let worktree = parent.join("task_cafe");
+        let mut lease = Lease {
+            task_id: "task_cafe".into(),
+            original_root: repo.clone(),
+            active_root: worktree.clone(),
+            worker_pid: None,
+            expires_at: Utc::now(),
+            isolation: Some(Isolation {
+                repo_root: repo.clone(),
+                worktree_path: worktree.clone(),
+                branch: "gemlatch/task_cafe".into(),
+                base,
+                export_patch_only: false,
+                commit_title: None,
+                cargo_target_dir: None,
+                private_cargo_target: false,
+                pooled_cargo_target: false,
+                cargo_target_lock: None,
+                worktree_prepare_ms: 0,
+            }),
+        };
+        create(&lease, &runtime).await.unwrap();
+        let timeout = || ProcessResult {
+            exit_code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+            duration_ms: CHECKOUT_TIMEOUT_MS,
+            timed_out: true,
+            cancelled: false,
+            truncated: false,
+            stdout_truncated: false,
+            stderr_truncated: false,
+            stdout_total_bytes: 0,
+            stderr_total_bytes: 0,
+            stdout_omitted_bytes: 0,
+            stderr_omitted_bytes: 0,
+        };
+        finish_create(&lease, &runtime, timeout()).await.unwrap();
+        checked(
+            isolation_git(&repo, &runtime)
+                .args(["worktree", "lock", "--reason", "initializing", "--"])
+                .arg(strip_verbatim_prefix(&worktree)),
+            "simulate Git dying before unlock",
+            4096,
+        )
+        .await
+        .unwrap();
+        finish_create(&lease, &runtime, timeout()).await.unwrap();
+        assert!(
+            checkout_registration(&lease, &runtime).await.unwrap()
+                == Some(CheckoutRegistration::Ready)
+        );
+
+        lease.isolation.as_mut().unwrap().branch = "gemlatch/other_task".into();
+        assert!(finish_create(&lease, &runtime, timeout()).await.is_err());
+        lease.isolation.as_mut().unwrap().branch = "gemlatch/task_cafe".into();
+        fs::remove_file(worktree.join("fixture.txt")).unwrap();
+        let result = finish_create(&lease, &runtime, timeout())
+            .await
+            .unwrap_err();
+        assert_eq!(result.kind(), io::ErrorKind::TimedOut);
+        assert!(result.to_string().contains("index or working files"));
+        runtime.set_lease_for(&lease).unwrap();
+        retain_unsubmitted_checkout(&lease, &runtime).unwrap();
+        assert!(runtime.lease_for(&lease.task_id).unwrap().is_none());
+        assert!(
+            parent
+                .join(".runtime/3006/retained-checkouts/task_cafe.json")
+                .is_file()
+        );
+        assert!(worktree.is_dir());
+        assert_eq!(
+            fs::read_to_string(repo.join("fixture.txt")).unwrap(),
+            "baseline\n"
+        );
+    }
 
     #[test]
     fn target_pool_bounds_slots_and_reuses_released_slot() {

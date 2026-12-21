@@ -27,6 +27,10 @@ GemLatch 是单文件 Rust MCP 网关（`Streamable HTTP`），0 浏览器插件
 
 ## 三步上手
 
+需要运行 CloakBrowser 无头实例时，参见[浏览器管理说明](examples/README.md#cloakbrowser-manager)。
+
+GemLatch 自动关闭已完成的自建标签时，默认保留 Gemini 历史会话。使用 ego 驱动时，可在委派命令中添加 `--new-chat --delete-chat-on-close`，成果保全并核对原会话后，先删除该单新建的会话再关页。
+
 1. **下载启动网关与 HTTPS 隧道**
    前往 [GitHub Releases](https://github.com/DicSeek/gemlatch/releases) 下载对应平台包，解压到目标项目**之外**的独立目录（Windows 可直接双击 `start.bat`）：
    ```bash

@@ -199,6 +199,8 @@ impl DomSelectors {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalCard {
     pub card_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
     pub tool: String,
     pub visible_scope: Option<String>,
     pub options: Vec<String>,
@@ -311,6 +313,14 @@ const VISIBILITY_HELPER: &str = r#"const isVis = (el) => {
     return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
 };"#;
 const PROBE_HELPERS: &str = include_str!("gemini_probe.js");
+pub(crate) const CAPTCHA_BLOCKED: &str = "manual verification is required";
+const CAPTCHA_HELPER: &str = r#"const hasCaptcha = (url, alerts) =>
+    url.includes('/sorry/') ||
+    !!document.querySelector('iframe[src*="recaptcha"],iframe[src*="hcaptcha"],iframe[src*="challenges.cloudflare.com"]') ||
+    /unusual traffic|verify (?:that )?you are human|人机验证/.test(alerts);
+const blockingAlerts = () => Array.from(document.querySelectorAll('[role="alert"],[role="dialog"],snack-bar-container,.captcha-container'))
+    .filter(n => isVis(n) && !n.closest('model-response,message-content,user-query'))
+    .map(n => (n.innerText || '').toLowerCase()).join(' ');"#;
 const GENERATION_HELPER: &str = include_str!("gemini_generation.js");
 const GENERATING_BLOCKED: &str = "a previous reply may still be generating; wait for Gemini to finish before retrying the same conversation";
 
@@ -368,7 +378,9 @@ fn browser_probe_script(
                 if (url !== decision.url || lastUserTaskId !== decision.task_id || loginRedirect ||
                     captcha || rateLimited || !approval || approval.details.card_id !== decision.card_id ||
                     approval.details.tool !== decision.tool ||
-                    !['allow_once', 'deny'].includes(decision.action)) {{
+                    (!['allow_once', 'deny'].includes(decision.action) &&
+                        !(decision.action === 'always_allow' && decision.app &&
+                            approval.details.app === decision.app))) {{
                     return {{ decision: 'target_or_card_changed' }};
                 }}
                 const button = approval.buttons.get(decision.action);
@@ -385,6 +397,7 @@ fn browser_probe_script(
             {VISIBILITY_HELPER}
             {PROBE_HELPERS}
             {GENERATION_HELPER}
+            {CAPTCHA_HELPER}
             const sel = {sel_json};
             const firstVis = (list) => {{
                 for (const q of list || []) {{
@@ -395,12 +408,8 @@ fn browser_probe_script(
             const url = location.href || '';
             const lowerUrl = url.toLowerCase();
             const loginRedirect = lowerUrl.includes('accounts.google.com') || lowerUrl.includes('servicelogin');
-            const hasCaptchaFrame = !!document.querySelector('iframe[src*="recaptcha"],iframe[src*="hcaptcha"],iframe[src*="challenges.cloudflare.com"]');
-            const isSorryUrl = lowerUrl.includes('/sorry/');
-            const alertNodes = Array.from(document.querySelectorAll('[role="alert"],[role="dialog"],snack-bar-container,.captcha-container'))
-                .filter(n => isVis(n) && !n.closest('model-response,message-content,user-query'));
-            const alertText = alertNodes.map(n => (n.innerText || '').toLowerCase()).join(' ');
-            const captcha = isSorryUrl || hasCaptchaFrame || /unusual traffic|verify (?:that )?you are human|人机验证/.test(alertText);
+            const alertText = blockingAlerts();
+            const captcha = hasCaptcha(lowerUrl, alertText);
             const rateLimited = /too many requests|rate[- ]limit|usage limit|reached (?:your|the) .*limit|limit for .* reached|请求过于频繁|超出.{{0,12}}(?:限额|限制)|达到.{{0,12}}(?:上限|限额)/.test(alertText);
             let retryAfter = 0;
             if (rateLimited) {{
@@ -673,6 +682,9 @@ fn guard_prompt_page(
     expected_url: &str,
     require_empty: bool,
 ) -> Result<(), DomError> {
+    if probe.captcha_required {
+        return Err(DomError::DispatchBlocked(CAPTCHA_BLOCKED));
+    }
     if !gemini_tab_urls_match(&probe.url, expected_url) {
         return Err(DomError::DispatchBlocked("target conversation changed"));
     }
@@ -744,6 +756,9 @@ pub(crate) async fn submit_prepared_prompt(
     let confirm_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     while tokio::time::Instant::now() < confirm_deadline {
         let after = probe_unblocked_page(cdp, selectors).await?;
+        if after.captcha_required {
+            return Err(DomError::SendFailed);
+        }
         if send_observed(&before, &after, prepared) {
             return Ok(after.url);
         }
@@ -988,6 +1003,8 @@ async fn click_send_button(
         r#"(() => {{
             {VISIBILITY_HELPER}
             {GENERATION_HELPER}
+            {CAPTCHA_HELPER}
+            if (hasCaptcha(location.href.toLowerCase(), blockingAlerts())) return "captcha_required";
             const isUsableSend = (btn) => {{
                 if (!isVis(btn)) return false;
                 if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return false;
@@ -1044,6 +1061,9 @@ async fn click_send_button(
     );
     let result = cdp.eval_json(&script).await?;
     match result.as_str() {
+        Some("captcha_required") => {
+            return Err(DomError::DispatchBlocked(CAPTCHA_BLOCKED));
+        }
         Some("generating") => return Err(DomError::DispatchBlocked(GENERATING_BLOCKED)),
         Some("conversation_changed") => {
             return Err(DomError::DispatchBlocked("target conversation changed"));

@@ -140,6 +140,19 @@ assert.equal(hasVisibleApprovalCard(approvalPage, selectors, visible), false);
 prompt.innerText = "Let Gemini use shell exec?\nYou said Don't allow";
 assert.equal(hasVisibleApprovalCard(approvalPage, selectors, visible), false);
 
+const localized = node('remy-confirmation-card-v2', {}, '哈基米\n要允许 Gemini 使用“safe patch”吗？\n测试工作区',
+    button('不允许'), button('允许一次'), button('始终允许'));
+const localizedPage = node('body', {}, '', localized);
+const localCard = exactApprovalCard(localizedPage, visible);
+assert.equal(localCard.details.app, '哈基米');
+assert.equal(localCard.details.tool, 'safe_patch');
+assert.deepEqual(Array.from(localCard.details.options), ['deny', 'allow_once', 'always_allow']);
+localized.innerText = localized.innerText.replace('哈基米', '另一个应用');
+assert.notEqual(exactApprovalCard(localizedPage, visible).details.card_id, localCard.details.card_id);
+const generic = node('div', {role: 'dialog'}, localized.innerText,
+    button('不允许'), button('允许一次'), button('始终允许'));
+assert.equal(exactApprovalCard(node('body', {}, '', generic), visible).details.app, null);
+
 const tail = 'x'.repeat(240);
 const before = `earlier text 1${tail}`;
 const after = `earlier text 2${tail}`;

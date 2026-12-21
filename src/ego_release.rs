@@ -33,12 +33,12 @@ const RELEASE_RETRY_DELAY_SEC: u64 = 60;
 
 mod page_queue;
 pub mod page_slots;
-pub use page_queue::recover_task_page;
 pub use page_queue::register_patch;
 use page_queue::review_pending as review_pending_pages;
 pub(crate) use page_queue::{
     CommitReceipt, PendingPage, defer_page, retry as retry_page_cleanup, terminal_approval,
 };
+pub use page_queue::{DeliveryPatch, preserve_workspace_patch, recover_task_page};
 
 fn coordination_root() -> PathBuf {
     #[cfg(windows)]

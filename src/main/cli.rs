@@ -98,6 +98,14 @@ pub(super) fn parse_read_root_arg(raw: &str) -> Result<gemlatch::sandbox::ReadRo
 
 #[derive(Subcommand)]
 pub(super) enum Commands {
+    /// Manage a local CloakBrowser instance for delegation.
+    Browser {
+        /// Dedicated directory for this instance and its persistent profile.
+        #[arg(long, global = true)]
+        instance_dir: Option<PathBuf>,
+        #[command(subcommand)]
+        action: BrowserAction,
+    },
     /// Delegate a task to Gemini Web via local Chrome CDP and block until completion.
     Delegate(Box<DelegateArgs>),
     /// Wait for a delegated task and print its compact report.
@@ -140,6 +148,23 @@ pub(super) enum Commands {
     CleanupChat(CleanupChatArgs),
     #[command(hide = true)]
     EgoRelease(EgoReleaseArgs),
+}
+
+#[derive(Subcommand)]
+pub(super) enum BrowserAction {
+    /// Start the browser in the foreground and print its loopback CDP port when ready.
+    Start {
+        /// Path to the installed CloakBrowser Chromium executable.
+        #[arg(long)]
+        executable: Option<PathBuf>,
+        /// Open a visible browser for sign-in or manual verification.
+        #[arg(long)]
+        headed: bool,
+    },
+    /// Print the browser status and CDP port as JSON.
+    Status,
+    /// Close the browser and save its profile.
+    Stop,
 }
 
 #[derive(Args)]
@@ -412,7 +437,10 @@ pub(super) struct DelegateArgs {
     /// Only the exact conversation id recorded by this run is eligible; 0 disables.
     #[arg(long, default_value_t = 0)]
     pub(super) cleanup_after_sec: u64,
-    /// Retained for compatibility. An Allow/Deny card always triggers an immediate exit.
+    /// Delete the new Gemini conversation just before closing its task-owned ego tab.
+    #[arg(long, requires = "new_chat", conflicts_with_all = ["continue_chat", "tab_url", "cleanup_after_sec", "cross_review"])]
+    pub(super) delete_chat_on_close: bool,
+    /// Maximum seconds to wait for manual browser verification, within the task timeout.
     #[arg(long, default_value_t = 180)]
     pub(super) approval_timeout_sec: u64,
     /// Disable the one-time report_task_done reminder for write tasks.

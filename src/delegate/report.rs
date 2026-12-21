@@ -115,6 +115,9 @@ pub struct DelegateReport {
     pub acceptance_attempts: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub acceptance_summary: Vec<String>,
+    #[doc(hidden)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_patch: Option<crate::ego_release::DeliveryPatch>,
     pub summary: String,
     pub changed_files: Vec<String>,
     pub git_diff_stat: String,

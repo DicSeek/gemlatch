@@ -27,6 +27,11 @@ GemLatch is a single-binary Rust MCP gateway (`Streamable HTTP`) with zero brows
 
 ## Quick Start (3 Steps)
 
+For a headless CloakBrowser instance, see the [browser manager guide](examples/README.md#cloakbrowser-manager).
+
+GemLatch keeps Gemini conversation history when it closes its own completed tabs.
+With the ego driver, add `--new-chat --delete-chat-on-close` to a delegate command to delete only that task's conversation before closing its tab. The task must have a saved result, and the tab must still be bound to the original conversation.
+
 1. **Download & start the gateway + HTTPS tunnel**
    Get a prebuilt archive from [GitHub Releases](https://github.com/DicSeek/gemlatch/releases) and extract it to a dedicated folder **outside** your project repo (Windows users can double-click `start.bat`):
    ```bash

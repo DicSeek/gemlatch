@@ -315,6 +315,8 @@ pub struct DelegateOptions {
     pub persist_session: bool,
     #[serde(default)]
     pub cleanup_after_sec: u64,
+    #[serde(default)]
+    pub delete_chat_on_close: bool,
     pub batch_id: Option<String>,
     pub batch_index: Option<usize>,
     pub allowed_write_globs: Vec<String>,

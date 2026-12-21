@@ -8,10 +8,10 @@ use serde_json::{Value, json};
 
 use crate::cdp::{CdpClient, CdpTarget, close_tab, list_targets};
 use crate::gemini_dom::{
-    DomError, DomSelectors, PageProbe, SentinelDone, attach_files_bound, ensure_ui_mode,
-    ensure_web_model_candidates, extract_nonce_result, parse_sentinel, prepare_prompt,
-    probe_page_with_reply, probe_unblocked_page, same_or_created_conversation, send_follow_up,
-    submit_prepared_prompt, ui_mode_matches, web_model_matches,
+    CAPTCHA_BLOCKED, DomError, DomSelectors, PageProbe, SentinelDone, attach_files_bound,
+    ensure_ui_mode, ensure_web_model_candidates, extract_nonce_result, parse_sentinel,
+    prepare_prompt, probe_page_with_reply, probe_unblocked_page, same_or_created_conversation,
+    send_follow_up, submit_prepared_prompt, ui_mode_matches, web_model_matches,
 };
 use crate::local_http::{LocalHttpError, get_json, post_json};
 use crate::redact::{Redactor, TextKind};
@@ -82,6 +82,7 @@ pub struct EgoPageCleanup {
     selectors: DomSelectors,
     workspace_root: Option<PathBuf>,
     keep_reason: Option<&'static str>,
+    delete_chat_on_close: bool,
 }
 
 pub(super) async fn cleanup_finished_ego_page(port: u16, report: &mut DelegateReport) {
@@ -170,18 +171,21 @@ pub(super) async fn cleanup_finished_ego_page(port: u16, report: &mut DelegateRe
         .is_some_and(TaskTemplate::is_read_only);
     let changes =
         !report.changed_files.is_empty() || (!read_only && !report.git_diff_stat.trim().is_empty());
-    let patch = report
-        .isolation
-        .as_ref()
-        .and_then(|isolation| {
-            isolation.delivery_patch_path.as_ref().or_else(|| {
-                isolation
-                    .patch_path
-                    .as_ref()
-                    .filter(|_| isolation.patch_applicable)
-            })
+    let patch = report.isolation.as_ref().and_then(|isolation| {
+        isolation.delivery_patch_path.as_ref().or_else(|| {
+            isolation
+                .patch_path
+                .as_ref()
+                .filter(|_| isolation.patch_applicable)
         })
+    });
+    let captured = report.cleanup_patch.as_ref().filter(|patch| patch.intact());
+    let patch = patch
+        .or_else(|| captured.map(|patch| &patch.path))
         .filter(|path| path.is_file());
+    let patch_sha256 = captured
+        .filter(|receipt| patch == Some(&receipt.path))
+        .map(|receipt| receipt.sha256.clone());
     let commit = match &report.isolation {
         Some(isolation) if isolation.artifact_status.as_deref() == Some("verified_commit") => {
             let (Some(repo), Some(sha)) = (&isolation.delivery_repo_root, &isolation.commit_sha)
@@ -220,9 +224,10 @@ pub(super) async fn cleanup_finished_ego_page(port: u16, report: &mut DelegateRe
             workspace: cleanup.workspace_root.clone(),
             timed_out,
             terminal_approval,
+            delete_chat_on_close: cleanup.delete_chat_on_close && !timed_out && !terminal_approval,
             patch: patch.cloned(),
             patch_required,
-            patch_sha256: None,
+            patch_sha256: patch_sha256.clone(),
             commit: commit.clone(),
             acceptance_passed: report.acceptance_passed == Some(true),
             reason: reason.to_owned(),
@@ -253,8 +258,11 @@ pub(super) async fn cleanup_finished_ego_page(port: u16, report: &mut DelegateRe
         defer("timed_out_pending_delivery_proof");
         return;
     }
-    let args = json!({"targetId": target, "taskId": report.task_id, "url": url,
+    let mut args = json!({"targetId": target, "taskId": report.task_id, "url": url,
                      "probe": crate::gemini_dom::page_probe_script(&cleanup.selectors, false), "terminalApproval": terminal_approval});
+    if cleanup.delete_chat_on_close && !terminal_approval {
+        crate::chat_cleanup::add_exact_history_cleanup(&mut args, url);
+    }
     for attempt in 0..=5 {
         let result = crate::ego_bridge::run_state_in_space(
             space,
@@ -295,6 +303,8 @@ struct DelegatePage<'a> {
     task_id: &'a str,
     current_url: String,
     allow_created_chat: bool,
+    captcha_seen: bool,
+    mentioned_app: Option<String>,
     web_meta: WebSessionMeta,
     workspace_root: Option<&'a Path>,
     validated_attachments: &'a [PathBuf],
@@ -344,6 +354,29 @@ enum StartError {
     Delegate(DelegateError),
 }
 
+fn captcha_wait_deadline(opts: &DelegateOptions, task_deadline: Instant) -> Instant {
+    let now = Instant::now();
+    now + task_deadline
+        .saturating_duration_since(now)
+        .min(Duration::from_secs(opts.approval_timeout_sec))
+}
+
+async fn publish_captcha_waiting(opts: &DelegateOptions, task_id: &str) {
+    eprintln!(
+        "[GemLatch] Task {task_id} is paused for manual Google verification. Complete it in the original browser tab."
+    );
+    let _ = post_json::<Value>(
+        opts.port,
+        &format!("/local/tasks/{task_id}/browser"),
+        &json!(BrowserObservation {
+            captcha_waiting: true,
+            ..Default::default()
+        }),
+        Duration::from_millis(800),
+    )
+    .await;
+}
+
 impl StartError {
     fn from_dom(err: DomError) -> Self {
         match err {
@@ -385,7 +418,11 @@ impl DelegatePage<'_> {
         let (probe, reply) = probe_page_with_reply(&self.cdp, self.selectors)
             .await
             .ok()?;
-        (gemini_tab_urls_match(&probe.url, &self.current_url) && !reply.is_empty()).then_some(reply)
+        (!probe.captcha_required
+            && (!self.captcha_seen || probe.last_user_task_id.as_deref() == Some(self.task_id))
+            && gemini_tab_urls_match(&probe.url, &self.current_url)
+            && !reply.is_empty())
+        .then_some(reply)
     }
 
     async fn capture_reply(&self, fallback: &str) -> String {
@@ -403,7 +440,7 @@ impl DelegatePage<'_> {
         DelegateSession {
             target_id,
             chat_url: self.current_url.clone(),
-            mentioned_app: self.opts.mention.clone(),
+            mentioned_app: self.mentioned_app.clone(),
             ui_mode: self.web_meta.ui_mode.clone(),
             web_model: self.web_meta.web_model.clone(),
             updated_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
@@ -470,7 +507,9 @@ impl DelegatePage<'_> {
             );
             notify_approval_required();
         }
-        let reply = {
+        let reply = if matches!(block, HumanBlock::Captcha) {
+            String::new()
+        } else {
             let captured = self.capture_reply(reply_preview).await;
             if approval_card && captured.is_empty() {
                 // The approval UI can mount just before the partial text appears.
@@ -526,6 +565,9 @@ impl DelegatePage<'_> {
         session: &mut DelegateSession,
         last_saved_url: &mut String,
     ) -> bool {
+        if self.captcha_seen && observed_task_id != Some(self.task_id) {
+            return false;
+        }
         if !gemini_tab_urls_match(candidate, &self.current_url) {
             if !(self.allow_created_chat
                 && observed_task_id == Some(self.task_id)
@@ -565,6 +607,10 @@ impl DelegatePage<'_> {
         )
         .await
         {
+            if probe.captcha_required {
+                self.captcha_seen = true;
+                return;
+            }
             let pending = self.web_meta.send_phase.as_deref() == Some("send_state_unknown");
             let bound = self.observe_chat_url(
                 &probe.url,
@@ -946,6 +992,20 @@ pub(super) async fn prepare_delegate(
     // Quota preflight: if the requested model is disabled with a quota-reset label on an
     // existing Gemini tab, stop before submitting a task, opening a tab, or creating a chat.
     // Fetch the targets here (the main target list is resolved only after task submission).
+    if opts.delete_chat_on_close
+        && (opts.continue_chat
+            || opts.tab_url.is_some()
+            || opts.cross_review
+            || !crate::ego_bridge::ego_release_enabled()
+            || crate::ego_bridge::resolve_driver(opts.cdp_port).await
+                != crate::ego_bridge::ResolvedDriver::Ego)
+    {
+        return Err(DelegateError::new(
+            DelegateErrorKind::LocalError,
+            "--delete-chat-on-close requires a fresh ego chat and automatic page cleanup",
+        )
+        .with_send_phase("not_sent"));
+    }
     let mut preflight_targets = list_targets(opts.cdp_port, Duration::from_secs(3))
         .await
         .unwrap_or_default();
@@ -1033,7 +1093,11 @@ pub(super) async fn prepare_delegate(
     if let Some(ref base_head) = opts.base_head {
         submit_payload["base_head"] = Value::String(base_head.clone());
     }
-    let submit_timeout = Duration::from_secs(if opts.managed.is_some() { 70 } else { 10 });
+    let submit_timeout = Duration::from_secs(match opts.managed.as_ref() {
+        Some(managed) if managed.isolate => 210,
+        Some(_) => 70,
+        None => 10,
+    });
     let submit_started = Instant::now();
     let overall_timeout = Duration::from_secs(opts.timeout_sec.max(1));
     let submitted = loop {
@@ -1094,6 +1158,15 @@ pub(super) async fn prepare_delegate(
                     .with_send_phase("not_sent"));
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(LocalHttpError::HttpStatus { status: 422, body })
+                if body.contains("isolation_checkout_failed") =>
+            {
+                return Err(DelegateError::new(
+                    DelegateErrorKind::LocalError,
+                    format!("isolated checkout could not be prepared: {body}"),
+                )
+                .with_send_phase("not_sent"));
             }
             Err(err) => return Err(classify_http_error(&err, "failed to submit task")),
         }
@@ -1488,6 +1561,8 @@ pub(super) async fn execute_prepared(
         task_id: &task_id,
         current_url: target.url.clone(),
         allow_created_chat: false,
+        captcha_seen: false,
+        mentioned_app: None,
         web_meta: WebSessionMeta {
             base_head,
             model_source: opts.model_source.clone(),
@@ -1693,6 +1768,7 @@ pub(super) async fn execute_prepared(
             _space_guard: Arc::new(space_guard),
             selectors,
             workspace_root,
+            delete_chat_on_close: opts.delete_chat_on_close,
             keep_reason: if !opened_new_tab {
                 Some("existing_or_reused_page")
             } else if opts.continue_chat || opts.cross_review {
@@ -1742,6 +1818,7 @@ impl DelegatePage<'_> {
             allow_created_chat,
             web_meta,
             validated_attachments,
+            mentioned_app,
             ..
         } = self;
         record_dispatch_phase(
@@ -1762,7 +1839,9 @@ impl DelegatePage<'_> {
             .or((fresh_url && is_fresh_gemini_app_url(&selected_url))
                 .then_some(selected_url.as_str()));
         let ready_timeout = resolve_ready_timeout();
-        let ready_deadline = Instant::now() + ready_timeout;
+        let mut ready_deadline = Instant::now() + ready_timeout;
+        let task_deadline = Instant::now() + Duration::from_secs(opts.timeout_sec.clamp(1, 86400));
+        let mut captcha_deadline = None;
         let has_gates = opts.ui_mode.is_some() || !opts.web_model_candidates.is_empty();
         let mut interactive_ready_streak: u8 = 0;
         let mut complete_without_gates_since: Option<Instant> = None;
@@ -1790,6 +1869,23 @@ impl DelegatePage<'_> {
                     .with_send_phase("not_sent"),
                 ));
             }
+            if matches!(HumanBlock::from_probe(&probe), Some(HumanBlock::Captcha)) {
+                let until = if let Some(until) = captcha_deadline {
+                    until
+                } else {
+                    let until = captcha_wait_deadline(opts, task_deadline);
+                    captcha_deadline = Some(until);
+                    ready_deadline = ready_deadline.max((until + ready_timeout).min(task_deadline));
+                    publish_captcha_waiting(opts, task_id).await;
+                    until
+                };
+                if Instant::now() < until {
+                    interactive_ready_streak = 0;
+                    complete_without_gates_since = None;
+                    sleep_remainder(Instant::now(), Duration::from_millis(500)).await;
+                    continue;
+                }
+            }
             if let Some(block) = HumanBlock::from_probe(&probe) {
                 web_meta.web_model = probe.web_model;
                 return Err(StartError::NeedsHuman {
@@ -1815,6 +1911,15 @@ impl DelegatePage<'_> {
             }
             if url_matches && !probe.url.is_empty() {
                 current_url.clone_from(&probe.url);
+                if probe.input_ready && captcha_deadline.take().is_some() {
+                    let _ = post_json::<Value>(
+                        opts.port,
+                        &format!("/local/tasks/{task_id}/browser"),
+                        &json!(BrowserObservation::default()),
+                        Duration::from_millis(800),
+                    )
+                    .await;
+                }
             }
             let fresh_chat_ok =
                 !fresh_url || (probe.reply_count == 0 && is_fresh_gemini_app_url(&probe.url));
@@ -2031,6 +2136,21 @@ impl DelegatePage<'_> {
             .map_err(StartError::from_dom)?;
         }
 
+        let requested_app = opts
+            .mention
+            .as_deref()
+            .map(|name| name.trim().trim_start_matches('@'))
+            .filter(|name| !name.is_empty());
+        let saved_app = session
+            .filter(|saved| gemini_tab_urls_match(current_url, &saved.chat_url))
+            .and_then(|saved| saved.mentioned_app.as_deref())
+            .map(|name| name.trim().trim_start_matches('@'))
+            .filter(|name| !name.is_empty());
+        *mentioned_app = match (skip_mention, requested_app, saved_app) {
+            (true, Some(requested), Some(saved)) if requested != saved => None,
+            (true, requested, saved) => requested.or(saved).map(str::to_owned),
+            (false, requested, _) => requested.map(str::to_owned),
+        };
         let mention_to_use = if skip_mention {
             None
         } else {
@@ -2108,6 +2228,7 @@ impl DelegatePage<'_> {
                     .as_deref()
                     .filter(|id| id.starts_with("ego://"))
                     .map(|_| crate::ego_bridge::ego_space_name()),
+                mentioned_app: mentioned_app.clone(),
                 selectors: (*selectors).clone(),
             };
             post_json::<Value>(
@@ -2128,7 +2249,39 @@ impl DelegatePage<'_> {
             .await
             .map_err(|error| StartError::Delegate(error.with_send_phase("not_sent")))?;
         web_meta.send_phase = Some("sending".into());
-        let delivered = submit_prepared_prompt(cdp, selectors, &prepared).await;
+        let mut delivered = submit_prepared_prompt(cdp, selectors, &prepared).await;
+        if matches!(delivered, Err(DomError::DispatchBlocked(CAPTCHA_BLOCKED))) {
+            // This result can only be returned before the click. Keep the prepared
+            // draft and recheck its exact text and conversation at the click boundary.
+            let until = captcha_wait_deadline(opts, task_deadline);
+            publish_captcha_waiting(opts, task_id).await;
+            while Instant::now() < until {
+                if opts
+                    .dispatch_paused
+                    .as_ref()
+                    .is_some_and(|pause| pause.is_cancelled())
+                {
+                    delivered = Err(DomError::DispatchBlocked(
+                        "batch dispatch paused before sending",
+                    ));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                if Instant::now() >= until {
+                    break;
+                }
+                let Ok(probe) = observe_page(cdp, selectors).await else {
+                    continue;
+                };
+                if probe.value.captcha_required {
+                    continue;
+                }
+                delivered = submit_prepared_prompt(cdp, selectors, &prepared).await;
+                if !matches!(delivered, Err(DomError::DispatchBlocked(CAPTCHA_BLOCKED))) {
+                    break;
+                }
+            }
+        }
         if let Ok(url) = &delivered {
             *allow_created_chat = is_fresh_gemini_app_url(url);
             current_url.clone_from(url);
@@ -2144,6 +2297,13 @@ impl DelegatePage<'_> {
                 .await;
                 let _ =
                     patch_batch_item(opts, None, None, None, Some("not_sent"), None, None).await;
+                if matches!(err, DomError::DispatchBlocked(CAPTCHA_BLOCKED)) {
+                    return Err(StartError::NeedsHuman {
+                        block: HumanBlock::Captcha,
+                        url: current_url.clone(),
+                        last_reply_preview: String::new(),
+                    });
+                }
                 return Err(StartError::Delegate(
                     classify_dom_error(err).with_send_phase("not_sent"),
                 ));
@@ -2434,6 +2594,7 @@ async fn watchdog_loop(
     let mut last_envelope: Option<TaskEnvelope> = None;
     let mut round_deadline = deadline.execution;
     let mut gateway_outage_since = None;
+    let mut captcha_deadline: Option<Instant> = None;
 
     loop {
         let iter_started = Instant::now();
@@ -2453,6 +2614,7 @@ async fn watchdog_loop(
         let probe_fut = async {
             match observe_page(&mut page.cdp, page.selectors).await {
                 Ok(probe) => match HumanBlock::from_probe(&probe.value) {
+                    Some(HumanBlock::Captcha) => Ok(Ok(probe)),
                     Some(HumanBlock::ApprovalCard)
                         if probe.value.approval.is_some()
                             && probe.value.last_user_task_id.as_deref() == Some(page.task_id)
@@ -2480,6 +2642,8 @@ async fn watchdog_loop(
                 let _ = tokio::signal::ctrl_c().await;
             }
         };
+        let observation_deadline =
+            captcha_deadline.map_or(round_deadline, |until| until.min(round_deadline));
         let round = tokio::select! {
             _ = cancel_fut => {
                 let _ = cancel_remote(page.opts.port, page.task_id, true).await;
@@ -2490,7 +2654,7 @@ async fn watchdog_loop(
                     Some(cancel_reason.into()),
                 ).await);
             }
-            result = tokio::time::timeout_at(round_deadline.into(),async { tokio::try_join!(wait_fut, probe_fut) }) => result,
+            result = tokio::time::timeout_at(observation_deadline.into(),async { tokio::try_join!(wait_fut, probe_fut) }) => result,
         };
         let round = match round {
             Ok(result) => result,
@@ -2523,9 +2687,16 @@ async fn watchdog_loop(
                     );
                     last_seq = env.seq;
                     last_envelope = Some(env);
-                    if Instant::now() < round_deadline {
+                    if Instant::now() < round_deadline
+                        && captcha_deadline.is_none_or(|until| Instant::now() < until)
+                    {
                         continue;
                     }
+                }
+                if captcha_deadline.is_some() {
+                    return Ok(page
+                        .finish_human(last_envelope.as_ref(), HumanBlock::Captcha, "")
+                        .await);
                 }
                 return Ok(finish_timeout(
                     &page,
@@ -2538,6 +2709,10 @@ async fn watchdog_loop(
         let (wait_res, probe_res) = match round {
             Ok(pair) => pair,
             Err((block, probe)) => {
+                if page.captcha_seen && probe.last_user_task_id.as_deref() != Some(page.task_id) {
+                    sleep_remainder(iter_started, Duration::from_millis(500)).await;
+                    continue;
+                }
                 let bound = page.observe_chat_url(
                     &probe.url,
                     probe.last_user_task_id.as_deref(),
@@ -2563,6 +2738,9 @@ async fn watchdog_loop(
 
         let receipt_pending = page.web_meta.send_phase.as_deref() == Some("send_state_unknown");
         let bound_probe = probe_res.as_ref().is_ok_and(|probe| {
+            if probe.value.captcha_required {
+                return false;
+            }
             page.observe_chat_url(
                 &probe.value.url,
                 probe.value.last_user_task_id.as_deref(),
@@ -2632,12 +2810,42 @@ async fn watchdog_loop(
                 build_final_report(&page.report_context(Some(&env)), status, reply, None).await,
             );
         }
+        if probe_res
+            .as_ref()
+            .is_ok_and(|probe| probe.value.captcha_required)
+        {
+            page.captcha_seen = true;
+            let until = match captcha_deadline {
+                Some(until) => until,
+                None => {
+                    let until = captcha_wait_deadline(page.opts, round_deadline);
+                    captcha_deadline = Some(until);
+                    publish_captcha_waiting(page.opts, page.task_id).await;
+                    last_browser_observation = Some(BrowserObservation {
+                        captcha_waiting: true,
+                        ..Default::default()
+                    });
+                    until
+                }
+            };
+            if Instant::now() >= until {
+                return Ok(page.finish_human(Some(&env), HumanBlock::Captcha, "").await);
+            }
+            last_envelope = Some(env);
+            stability.reset_idle();
+            sleep_remainder(iter_started, Duration::from_millis(500)).await;
+            continue;
+        }
+        if bound_probe {
+            captcha_deadline = None;
+        }
         let browser_observation = match &probe_res {
             Ok(probe) if bound_probe => Some(BrowserObservation {
                 generating: probe.value.generating,
                 user_in_control: false,
                 model: probe.value.web_model.clone(),
                 approval_waiting: probe.value.approval_card_visible,
+                captcha_waiting: false,
                 approval: probe.value.approval.clone().and_then(|card| {
                     (env.task.dispatch_phase == Some(crate::task_bus::DispatchPhase::Sent)
                         && env.task.claimed_at.is_some()
@@ -2660,6 +2868,7 @@ async fn watchdog_loop(
                     user_in_control: false,
                     model: page.web_meta.web_model.clone(),
                     approval_waiting: false,
+                    captcha_waiting: false,
                     approval: None,
                 })
             }
@@ -2671,6 +2880,7 @@ async fn watchdog_loop(
                     user_in_control: true,
                     model: page.web_meta.web_model.clone(),
                     approval_waiting: false,
+                    captcha_waiting: false,
                     approval: None,
                 })
             }
@@ -2680,14 +2890,37 @@ async fn watchdog_loop(
             && last_browser_observation.as_ref() != Some(&observation)
         {
             let path = format!("/local/tasks/{}/browser", page.task_id);
-            let _ = post_json::<Value>(
+            let stored = post_json::<Value>(
                 page.opts.port,
                 &path,
                 &json!(observation),
                 Duration::from_millis(800),
             )
             .await;
-            last_browser_observation = Some(observation);
+            if stored.is_ok()
+                && page.opts.managed.is_some()
+                && let Some(approval) = observation.approval.as_ref()
+                && page
+                    .mentioned_app
+                    .as_ref()
+                    .is_some_and(|app| approval.card.app.as_ref() == Some(app))
+                && approval
+                    .card
+                    .options
+                    .iter()
+                    .any(|option| option == "always_allow")
+            {
+                let _ = post_json::<Value>(
+                    page.opts.port,
+                    &format!("/local/tasks/{}/approval", page.task_id),
+                    &json!({"card_id":approval.card.card_id,"action":"always_allow"}),
+                    Duration::from_secs(10),
+                )
+                .await;
+            }
+            if stored.is_ok() {
+                last_browser_observation = Some(observation);
+            }
         }
 
         let now = Instant::now();
@@ -2701,6 +2934,11 @@ async fn watchdog_loop(
         last_envelope = Some(env);
         round_deadline = effective_deadline;
         if now >= round_deadline {
+            if captcha_deadline.is_some() {
+                return Ok(page
+                    .finish_human(last_envelope.as_ref(), HumanBlock::Captcha, "")
+                    .await);
+            }
             return Ok(finish_timeout(
                 &page,
                 last_envelope.as_ref(),
@@ -2837,6 +3075,19 @@ async fn watchdog_loop(
             };
             if recovered {
                 stability.reset_idle();
+            }
+            if latest.captcha_required {
+                page.captcha_seen = true;
+                if captcha_deadline.is_none() {
+                    captcha_deadline = Some(captcha_wait_deadline(page.opts, round_deadline));
+                    publish_captcha_waiting(page.opts, page.task_id).await;
+                    last_browser_observation = Some(BrowserObservation {
+                        captcha_waiting: true,
+                        ..Default::default()
+                    });
+                }
+                stability.reset_idle();
+                continue;
             }
             if !page.observe_chat_url(
                 &latest.url,
