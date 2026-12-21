@@ -2228,6 +2228,7 @@ impl DelegatePage<'_> {
                     .as_deref()
                     .filter(|id| id.starts_with("ego://"))
                     .map(|_| crate::ego_bridge::ego_space_name()),
+                target_id: web_meta.target_id.clone(),
                 mentioned_app: mentioned_app.clone(),
                 selectors: (*selectors).clone(),
             };

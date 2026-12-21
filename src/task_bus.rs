@@ -226,6 +226,8 @@ pub struct BrowserRecovery {
     pub cdp_port: u16,
     pub ego_space: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mentioned_app: Option<String>,
     pub selectors: crate::gemini_dom::DomSelectors,
 }

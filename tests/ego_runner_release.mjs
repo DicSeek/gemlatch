@@ -153,6 +153,35 @@ test("reads generation from the exact agent target and leaves other tabs alone",
   }
 });
 
+test("watches a bound tab before its chat URL is known and reports page transitions", () => {
+  const tabs = [
+    { label: "p4", targetId: "p1", openedBy: "agent", url: chat },
+    { label: "p1", targetId: "other", openedBy: "agent", url: chat },
+  ];
+  const watch = { state: "inspectTaskTarget", tabs, extraArgs: { watch: true, url: null } };
+  for (const [probe, reason] of [
+    [{ ...finished, generating: true }, "generating"],
+    [{ ...finished, approval_card_visible: true }, "approval_visible"],
+    [{ ...finished, captcha_required: true }, "verification_required"],
+    [{ ...finished, rate_limited: true }, "rate_limited"],
+    [finished, "idle"],
+  ]) {
+    const result = run({ ...watch, probe });
+    assert.equal(result.response.value.reason, reason);
+    assert.equal(result.response.value.chat_url, chat);
+    assert.deepEqual(result.calls, [{ page: "p4" }]);
+  }
+  const reused = run({ ...watch, probe: { ...finished, last_user_task_id: "t_efab" } });
+  assert.deepEqual(reused.response.value, { generating: null, reason: "task_target_mismatch" });
+  const otherUrl = run({ ...watch, extraArgs: { watch: true, url: chat + "-old" } });
+  assert.deepEqual(otherUrl.calls, []);
+  const localized = run({ ...watch, extraArgs: { watch: true, url: chat + "?hl=zh-CN" } });
+  assert.equal(localized.response.value.chat_url, chat);
+  const takeover = run({ ...watch, ownership: "agentDelegatedToUser" });
+  assert.equal(takeover.response.value.reason, "user_in_control");
+  assert.deepEqual(takeover.calls, []);
+});
+
 test("closes only the completed task in a space with other task and user pages", () => {
   const tabs = [
     { label: "p4", targetId: "p1", openedBy: "agent", url: chat },

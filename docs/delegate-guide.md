@@ -430,6 +430,8 @@ gemlatch wait <task_id> --timeout 600 --format json
 
 Agent 可运行 `gemlatch task status <task-id>` 查看任务详情，或运行 `gemlatch task watch <task-id>` 持续接收逐行 JSON。字段 `dispatch_phase`、`worker_claimed` 和 `acceptance_passed` 分别表示页面回执、领取和验收。任务报告中的 `chat_url` 和 `report_path` 可用于恢复会话和查看产物。 如果发送开始后执行进程退出，网关会在原任务期限内保留工作区和任务 ID，状态流显示 `interrupted`。仍在原会话中的 Gemini 可以按原 ID 继续调用 MCP 工具并提交报告。网关会在后台按原任务 ID 查找已打开的对话，续接页面状态观察。只读任务的结果标记连续两次一致后，网关会保存最终回复。 Agent 可运行 `gemlatch task recover-receipt <task-id> --ego-space <space>` 查找已打开的原对话并核对页面回执。命令只读取页面，输出原对话地址和任务状态。
 
+运行 `gemlatch task watch <task-id> --live-tab` 可同时查看原 Gemini 标签的实时状态。`live_tab` 会显示生成中、等待工具审批或人工验证、限额、空闲和标签失联。原标签通过浏览器目标 ID 与页面中的任务 ID 核对，探测不会打开、聚焦、刷新或操作标签。浏览器暂时不可读时，网关的领取、工具调用和验收状态仍会继续输出。受管任务到终态后，命令最多再等 15 秒收取交付报告。如果原页仍在生成，继续观察原页，直到生成停止或标签失联。旧任务如果没有保存浏览器目标，会显示 `target_not_bound`。运行中的任务可以用 `task append` 追补要求，继续使用原任务 ID。
+
 Google 人机验证期间，`gemlatch task watch <task-id>` 会显示 `captcha_waiting`。在原标签页手动完成验证，并让委派命令继续运行。发送前遇到验证时，GemLatch 会等原对话和编辑器准备好再发送。发送后遇到验证时，GemLatch 会核对原任务 ID 并继续等回执。等待超时会报告 `needs_human`。如果报告显示已发送或发送结果未知，先核对原对话和回执。
 
 `gemlatch task quota --port 3006` 查询最近观测，不打开 Gemini 页面，也不发送消息。使用 `GEMLATCH_QUOTA_ACCOUNT` 设置一个不含凭据的账号别名。同一账号的直接派单进程使用同一个别名，不同账号使用不同别名。`task batch-submit` 会固化提交者的别名，供网关启动和恢复该批次。未设置时使用 `default`。记录区分页面重置提示、推算冷却和已过期观测。缺少页面证据时，模型的剩余额度和总限额均为 `null`。页面日期未标时区时按派单机器的本地时区解释，结果以 UTC 输出。

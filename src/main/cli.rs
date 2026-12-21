@@ -725,6 +725,9 @@ pub(super) enum TaskAction {
     Watch {
         #[arg(long, default_value_t = 3006)]
         port: u16,
+        /// Also read the original Gemini tab without opening or focusing a page.
+        #[arg(long)]
+        live_tab: bool,
         task_id: String,
     },
     /// Cancel active tasks belonging to a batch and mark its checkpoint cancelled.

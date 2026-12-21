@@ -235,6 +235,16 @@ async function deleteOwnedHistory(page, scripts, args, stillOwned) {
   return "history_delete_unconfirmed";
 }
 
+function taskChatKey(rawUrl) {
+  if (!/^https:\/\/gemini\.google\.com\/(?:u\/\d+\/)?app\/[^/?#]+\/?(?:[?#].*)?$/.test(rawUrl || "")) {
+    return null;
+  }
+  const url = new URL(rawUrl);
+  url.searchParams.delete("hl");
+  url.searchParams.sort();
+  return url.pathname + url.search;
+}
+
 async function closeFinished(args) {
   const entry = (await listTaskSpaces()).find((space) => space.name === SPACE);
   if (!entry) return { closed: false, reason: "space_absent" };
@@ -387,20 +397,34 @@ async function main() {
     }
     if (state === "inspectTaskTarget") {
       const owner = (await listTaskSpaces()).find(space => space.name === SPACE);
-      let result = { generating: null, reason: owner ? "space_not_agent_owned" : "space_absent" };
+      const reason = owner?.ownership === "agentDelegatedToUser" && args.watch
+        ? "user_in_control" : owner ? "space_not_agent_owned" : "space_absent";
+      let result = { generating: null, reason };
       if (owner?.ownership === "agent") {
         const task = await useTaskSpace(SPACE);
         const tab = (await task.tabs()).find(tab => tab.targetId === args.targetId);
         result.reason = tab ? "target_changed_or_unowned" : "target_absent";
-        if (tab?.label && tab.openedBy === "agent" && tab.url === args.url) {
+        const chatKey = args.watch ? taskChatKey(tab?.url) : null;
+        const boundUrl = args.watch
+          ? chatKey !== null && (!args.url || taskChatKey(args.url) === chatKey)
+          : tab?.url === args.url;
+        if (tab?.label && tab.openedBy === "agent" && boundUrl) {
           const probe = (await evalExpression(task.page(tab.label), args.probe, 5000)).value;
           result.reason = "task_target_mismatch";
-          if (probe?.url === args.url && probe.last_user_task_id === args.taskId) {
+          if (probe?.url === tab.url && probe.last_user_task_id === args.taskId) {
             result = {
               generating: probe.generating === true,
               reason: probe.generating ? "generating" : probe.approval_card_visible
                 ? "approval_visible" : probe.input_empty ? "idle" : "editor_not_idle",
             };
+            if (args.watch) {
+              result.chat_url = probe.url;
+              if (probe.login_redirect) result.reason = "login_required";
+              else if (probe.captcha_required) result.reason = "verification_required";
+              else if (probe.rate_limited) result.reason = "rate_limited";
+              else if (probe.approval_card_visible) result.reason = "approval_visible";
+              else if (!probe.generating && !probe.input_ready) result.reason = "editor_not_idle";
+            }
           }
         }
       }

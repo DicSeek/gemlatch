@@ -949,8 +949,16 @@ async fn run_main() {
                     )
                     .await
                 }
-                TaskAction::Watch { port, task_id } => {
-                    gemlatch::delegate::run_task_watch(port, &task_id).await
+                TaskAction::Watch {
+                    port,
+                    live_tab,
+                    task_id,
+                } => {
+                    if live_tab {
+                        gemlatch::delegate::run_task_watch_live(port, &task_id).await
+                    } else {
+                        gemlatch::delegate::run_task_watch(port, &task_id).await
+                    }
                 }
                 TaskAction::BatchCancel {
                     port,
