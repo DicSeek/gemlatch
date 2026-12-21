@@ -240,6 +240,17 @@ fn slot_task_terminal(task: &Value) -> bool {
         && task["mcp_heartbeat"]["acceptance_in_flight"].as_u64() == Some(0)
 }
 
+fn unclaimed_timeout_without_binding(task: &Value) -> bool {
+    task["task"]["status"] == "timed_out"
+        && task["worker_claimed"] == false
+        && task["task"]["dispatch_phase"].is_null()
+        && task["task"]["browser_recovery"].is_null()
+        && task["task"]["recovered_chat_url"].is_null()
+        && task["delegate_report"]["target_id"].is_null()
+        && task["delegate_report"]["chat_url"].is_null()
+        && task["delegate_report"]["send_phase"].is_null()
+}
+
 fn never_sent(task: &Value) -> bool {
     task["task"]["status"] == "failed"
         && task["worker_claimed"] == false
@@ -304,7 +315,11 @@ async fn review_matching(port: u16, only_task: Option<&str>) {
             Duration::from_secs(3),
         )
         .await;
-        let never_sent = response.as_ref().is_ok_and(never_sent);
+        // A timeout without a recorded send can still have opened a page.
+        // Only a live, different task marker can exclude an unbound candidate.
+        let can_exclude_other_task_pages = response.as_ref().is_ok_and(|task| {
+            never_sent(task) || (slot.target.is_none() && unclaimed_timeout_without_binding(task))
+        });
         let done = match response {
             Ok(task) => slot_task_terminal(&task),
             Err(crate::local_http::LocalHttpError::HttpStatus { status: 404, .. }) => {
@@ -348,8 +363,8 @@ async fn review_matching(port: u16, only_task: Option<&str>) {
             &slot.space,
             "inspectSlot",
             json!({"targetId": slot.target, "inspectOnly": only_task.is_some() || lock.is_none() || !sibling_targets.is_empty(),
-                "siblingTargets": sibling_targets, "unsubmittedTask": never_sent.then_some(&slot.task_id),
-                "probe": never_sent.then(|| crate::gemini_dom::page_probe_script(&Default::default(), false))}),
+                "siblingTargets": sibling_targets, "unsubmittedTask": can_exclude_other_task_pages.then_some(&slot.task_id),
+                "probe": can_exclude_other_task_pages.then(|| crate::gemini_dom::page_probe_script(&Default::default(), false))}),
             Duration::from_secs(10),
         )
         .await;
@@ -440,6 +455,20 @@ mod tests {
         task["mcp_heartbeat"]["in_flight_calls"] = json!(0);
         task["task"]["acceptance_pending"] = json!({"started_at":1});
         assert!(!slot_task_terminal(&task));
+    }
+
+    #[test]
+    fn unbound_timeout_with_no_dispatch_evidence_can_exclude_other_tasks() {
+        let mut task = json!({"task":{"status":"timed_out"},"worker_claimed":false});
+        assert!(unclaimed_timeout_without_binding(&task));
+        task["task"]["dispatch_phase"] = json!("send_state_unknown");
+        assert!(!unclaimed_timeout_without_binding(&task));
+        task["task"]["dispatch_phase"] = Value::Null;
+        task["delegate_report"]["target_id"] = json!("ego://space/page");
+        assert!(!unclaimed_timeout_without_binding(&task));
+        task["delegate_report"]["target_id"] = Value::Null;
+        task["worker_claimed"] = json!(true);
+        assert!(!unclaimed_timeout_without_binding(&task));
     }
 
     #[test]

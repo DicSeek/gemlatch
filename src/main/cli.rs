@@ -386,7 +386,7 @@ pub(super) struct DelegateArgs {
     #[arg(long)]
     pub(super) detach: bool,
     /// Allow parallel delegation. New recon and review tasks already use this mode. Writes require --isolate.
-    #[arg(long, conflicts_with_all = ["serial", "force", "continue_chat", "tab_url"])]
+    #[arg(long, conflicts_with_all = ["serial", "force", "continue_chat"])]
     pub(super) concurrent: bool,
     /// Use an exclusive lease for a new single-task delegation.
     #[arg(long)]
@@ -551,7 +551,7 @@ pub(super) enum TaskAction {
         #[arg(long, default_value_t = 3006)]
         port: u16,
         /// Refresh and read an already open Usage Limits page in this agent-owned ego space.
-        #[arg(long, requires = "target_id")]
+        #[arg(long)]
         ego_space: Option<String>,
         #[arg(long, requires = "ego_space")]
         target_id: Option<String>,
@@ -571,6 +571,11 @@ pub(super) enum TaskAction {
         tab_url: Option<String>,
         #[arg(long)]
         selectors: Option<PathBuf>,
+    },
+    /// List active and recent tasks as JSON.
+    List {
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
     },
     /// Inspect status and MCP heartbeat for a task (or the latest task).
     Status {
@@ -731,6 +736,14 @@ pub(super) enum TaskAction {
         /// Read Gemini notifications from the original tab and Windows Notification Center.
         #[arg(long, requires = "live_tab")]
         browser_notifications: bool,
+        task_id: String,
+    },
+    /// POST task completion, interruption and rate-limit events to a loopback listener.
+    Notify {
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+        #[arg(long)]
+        callback: String,
         task_id: String,
     },
     /// Request Windows notification access from the packaged GemLatch CLI.

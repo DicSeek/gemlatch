@@ -13,7 +13,7 @@ mod review;
 mod session;
 mod watch;
 mod watchdog;
-pub use watch::{run_task_watch, run_task_watch_live};
+pub use watch::{run_task_notify, run_task_watch, run_task_watch_live};
 pub use watch_notifications::request_desktop_notification_access;
 mod watch_notifications;
 pub(crate) use watchdog::report_mentions_tool_unavailable;
@@ -465,7 +465,7 @@ pub async fn run_probe_cdp(cdp_port: u16, selectors_path: Option<&Path>) -> i32 
     }
 }
 
-pub async fn run_task_quota(port: u16, page: Option<(&str, &str)>) -> i32 {
+pub async fn run_task_quota(port: u16, page: Option<(&str, Option<&str>)>) -> i32 {
     if let Some((space, target)) = page {
         return quota::read_visible_panel(space, target).await;
     }
@@ -574,6 +574,23 @@ pub async fn run_task_models(
 }
 
 mod quota;
+
+pub async fn run_task_list(port: u16) -> i32 {
+    match get_json::<Value>(port, "/local/tasks", Duration::from_secs(5)).await {
+        Ok(status) if status["tasks"].is_array() => {
+            println!("{}", json!({"tasks": status["tasks"]}));
+            0
+        }
+        Ok(_) => {
+            eprintln!("gemlatch task list: this gateway does not expose task history");
+            1
+        }
+        Err(error) => {
+            eprintln!("gemlatch task list: {error}");
+            1
+        }
+    }
+}
 
 pub async fn run_task_status(port: u16, task_id: Option<&str>) -> i32 {
     let path = match task_id {

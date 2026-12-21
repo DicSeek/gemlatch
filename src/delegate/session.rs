@@ -395,10 +395,8 @@ pub(super) async fn select_or_open_leased_tab(
             .iter()
             .filter(|t| gemini_tab_urls_match(&t.url, requested_url))
             .collect();
-        if matches.len() > 1 && matches.iter().any(|t| t.id.starts_with("ego://")) {
-            return Err(
-                "multiple ego tabs match --tab-url; keep one tab for that conversation".into(),
-            );
+        if matches.len() > 1 {
+            return Err("multiple tabs match --tab-url; keep one tab for that conversation".into());
         }
         for found in matches {
             matched_any = true;

@@ -13,7 +13,7 @@ struct Window {
     reset_at: Option<String>,
 }
 
-pub(super) async fn read_visible_panel(space: &str, target: &str) -> i32 {
+pub(super) async fn read_visible_panel(space: &str, target: Option<&str>) -> i32 {
     match crate::ego_bridge::run_state_in_space(
         space,
         "readQuota",

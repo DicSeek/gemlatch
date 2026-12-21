@@ -566,6 +566,7 @@ pub(super) fn app_with_max_mcp_body(
                     "active_task_ids": bus.active_task_ids(),
                     "active_task_activity": bus.active_task_activity(),
                     "in_flight_calls": bus.in_flight_calls(),
+                    "tasks": bus.recent_task_summaries(),
                     "latest": bus.latest_task().map(|snapshot| bus.public_snapshot(snapshot)),
                     "ledger_summary": srv.ledger_summary(),
                 })))

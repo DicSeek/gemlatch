@@ -17,6 +17,77 @@ const TAB_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const REPORT_GRACE: Duration = Duration::from_secs(15);
 const NOTIFICATION_GRACE: Duration = Duration::from_secs(6);
 
+pub async fn run_task_notify(port: u16, task_id: &str, callback: &str) -> i32 {
+    match notify(port, task_id, callback).await {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("gemlatch task notify: {error}");
+            1
+        }
+    }
+}
+
+async fn notify(
+    port: u16,
+    task_id: &str,
+    callback: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    validate_task_id(task_id)?;
+    let uri: axum::http::Uri = callback.parse()?;
+    let host = uri.host().unwrap_or_default();
+    crate::local_http::validate_loopback_host(host)?;
+    if uri.scheme_str() != Some("http") {
+        return Err("callback must use loopback HTTP".into());
+    }
+    let callback_port = uri.port_u16().unwrap_or(80);
+    let path = uri.path_and_query().map_or("/", |path| path.as_str());
+    let mut seq = 0;
+    let mut previous = None;
+    loop {
+        let route = format!("/local/tasks/{task_id}/wait?after_seq={seq}&timeout_ms=25000");
+        let snapshot = get_json::<Value>(port, &route, Duration::from_secs(30)).await?;
+        seq = snapshot["seq"].as_u64().unwrap_or(seq);
+        let terminal = snapshot["activity"] == "terminal";
+        let kind = if snapshot["task"]["status"] == "rate_limited"
+            || snapshot["activity"] == "rate_limited"
+        {
+            Some("rate_limited")
+        } else if terminal {
+            Some("terminal")
+        } else if snapshot["activity"] == "interrupted" {
+            Some("interrupted")
+        } else {
+            None
+        };
+        if let Some(kind) = kind.filter(|kind| Some(*kind) != previous || terminal) {
+            let task_seq = snapshot["task"]["seq"].as_u64().unwrap_or(seq);
+            let event = json!({
+                "event_id": format!("{task_id}:{task_seq}:{kind}"),
+                "task_id": task_id,
+                "event": kind,
+                "terminal": terminal,
+                "status": snapshot["task"]["status"],
+                "seq": task_seq,
+            });
+            let response = crate::local_http::request_raw(
+                callback_port,
+                "POST",
+                path,
+                Some(&event.to_string()),
+                Duration::from_secs(5),
+            )
+            .await?;
+            if !(200..300).contains(&response.status) {
+                return Err(format!("callback returned HTTP {}", response.status).into());
+            }
+        }
+        if terminal {
+            return Ok(());
+        }
+        previous = kind;
+    }
+}
+
 pub async fn run_task_watch(port: u16, task_id: &str) -> i32 {
     watch(port, task_id, false, false).await
 }

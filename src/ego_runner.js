@@ -310,9 +310,6 @@ async function readQuota(args) {
   const owner = (await listTaskSpaces()).find((space) => space.name === SPACE);
   if (owner?.ownership !== "agent") throw new Error("quota read requires an agent-owned space");
   const task = await useTaskSpace(SPACE);
-  const tab = (await task.tabs()).find(({targetId}) => targetId === args.targetId);
-  if (!tab?.label || tab.openedBy !== "agent") throw new Error("quota target is absent or user owned");
-  const page = task.page(tab.label);
   const probe = `(() => {
     if (location.origin !== "https://gemini.google.com") return null;
     const lines = document.body.innerText.split("\\n").map(line => line.trim()).filter(Boolean);
@@ -324,9 +321,18 @@ async function readQuota(args) {
       timeOrigin: performance.timeOrigin,
     };
   })()`;
-  const before = (await evalExpression(page, probe, 5000)).value;
-  if (!before?.timeOrigin) return null;
-  const current = (await task.tabs()).find(({targetId}) => targetId === args.targetId);
+  const tabs = (await task.tabs()).filter(tab => tab.label && tab.openedBy === "agent" &&
+    tab.url?.startsWith("https://gemini.google.com/") && (!args.targetId || tab.targetId === args.targetId));
+  const matches = [];
+  for (const tab of tabs) {
+    const page = task.page(tab.label);
+    const before = (await evalExpression(page, probe, 5000)).value;
+    if (before?.timeOrigin) matches.push({ tab, page, before });
+  }
+  if (matches.length === 0) return null;
+  if (matches.length > 1) throw new Error("multiple Usage Limits pages match; supply --target-id");
+  const [{ tab, page, before }] = matches;
+  const current = (await task.tabs()).find(({targetId}) => targetId === tab.targetId);
   const currentOwner = (await listTaskSpaces()).find((space) => space.name === SPACE);
   if (currentOwner?.ownership !== "agent" || current?.label !== tab.label || current.openedBy !== "agent" || current.url !== tab.url) {
     throw new Error("quota target changed before refresh");

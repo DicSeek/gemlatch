@@ -174,6 +174,37 @@ async fn select_or_open_leased_tab_attaches_to_matching_tab_url_or_errors_cleanl
     assert_eq!(found.id, "TAB_TARGET");
     assert!(skip_mention);
     assert!(!opened_new_tab);
+    let second = select_or_open_leased_tab(
+        port,
+        &targets,
+        None,
+        None,
+        false,
+        Some("https://gemini.google.com/app/abc123"),
+        &selectors,
+        "t_11111111111111111111111111111111",
+        None,
+        60,
+        Duration::from_secs(30),
+    )
+    .await;
+    assert!(matches!(second, Err(error) if error.contains("currently leased")));
+    let other = select_or_open_leased_tab(
+        port,
+        &targets,
+        None,
+        None,
+        false,
+        Some("https://gemini.google.com/app/secret_other_tab"),
+        &selectors,
+        "t_22222222222222222222222222222222",
+        None,
+        60,
+        Duration::from_secs(30),
+    )
+    .await
+    .unwrap();
+    assert_eq!(other.0.id, "TAB_OTHER");
     drop(lease);
 
     let Err(err) = select_or_open_leased_tab(

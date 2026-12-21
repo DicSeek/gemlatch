@@ -1713,6 +1713,26 @@ impl TaskBus {
         })
     }
 
+    pub fn recent_task_summaries(&self) -> Vec<serde_json::Value> {
+        let guard = self.state.lock().expect("task bus mutex poisoned");
+        guard
+            .data
+            .tasks
+            .iter()
+            .rev()
+            .map(|task| {
+                let heartbeat = guard.heartbeats.get(&task.task_id);
+                serde_json::json!({
+                    "task_id": task.task_id,
+                    "status": task.status,
+                    "activity": task_activity(task, heartbeat),
+                    "dispatch_phase": task.dispatch_phase,
+                    "created_at": task.created_at,
+                })
+            })
+            .collect()
+    }
+
     pub fn latest_task(&self) -> Option<TaskSnapshot> {
         let guard = self.state.lock().expect("task bus mutex poisoned");
         let task = guard.data.tasks.last().cloned()?;

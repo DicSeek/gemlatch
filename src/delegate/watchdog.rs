@@ -800,10 +800,20 @@ pub(super) async fn prepare_delegate(
                 "--concurrent cannot be combined with --force",
             ));
         }
-        if opts.continue_chat || opts.tab_url.is_some() {
+        if opts.continue_chat && opts.tab_url.is_none() {
             return Err(DelegateError::new(
                 DelegateErrorKind::LocalError,
-                "--concurrent cannot be combined with --continue or --tab-url",
+                "--concurrent cannot be combined with --continue; use the exact --tab-url",
+            ));
+        }
+        if opts
+            .tab_url
+            .as_deref()
+            .is_some_and(|url| !is_specific_gemini_chat_url(url))
+        {
+            return Err(DelegateError::new(
+                DelegateErrorKind::LocalError,
+                "concurrent tab reuse requires an exact Gemini conversation URL",
             ));
         }
         let is_read_only = opts
@@ -1382,7 +1392,12 @@ pub(super) async fn execute_prepared(
     } else {
         None
     };
-    let reserved_space_guard = if page_slot.is_some() {
+    let explicit_ego_target = opts.tab_url.as_deref().is_some_and(|url| {
+        targets.iter().any(|target| {
+            target.id.starts_with("ego://") && gemini_tab_urls_match(&target.url, url)
+        })
+    });
+    let reserved_space_guard = if page_slot.is_some() || explicit_ego_target {
         match crate::ego_release::protect_active_space(&crate::ego_bridge::ego_space_name()).await {
             Ok(lock) => Some(lock),
             Err(error) => {

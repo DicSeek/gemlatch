@@ -57,7 +57,10 @@ pub async fn prepare(root: &Path, id: &str, request: &ManagedTaskRequest) -> io:
     let scope = original_root
         .strip_prefix(&repo_root)
         .map_err(io::Error::other)?;
-    let reference = request.base_ref.as_deref().unwrap_or("HEAD");
+    let reference = match request.base_ref.as_deref() {
+        Some(reference) => reference,
+        None => default_base_ref(&repo_root).await,
+    };
     if reference.is_empty()
         || reference.starts_with('-')
         || reference.len() > 1024
@@ -100,8 +103,13 @@ pub async fn prepare(root: &Path, id: &str, request: &ManagedTaskRequest) -> io:
     if fs::symlink_metadata(&worktree_path).is_ok() {
         return Err(io::Error::other("isolation worktree path already exists"));
     }
-    let (cargo_target_dir, cargo_target_lock, pooled_cargo_target) = if request.share_cargo_target {
-        let configured = env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
+    let configured_shared = env::var_os("GEMLATCH_SHARED_CARGO_TARGET")
+        .map(PathBuf::from)
+        .or_else(|| source_target_link(&repo_root));
+    let share_cargo_target = request.share_cargo_target || configured_shared.is_some();
+    let (cargo_target_dir, cargo_target_lock, pooled_cargo_target) = if share_cargo_target {
+        let configured =
+            configured_shared.or_else(|| env::var_os("CARGO_TARGET_DIR").map(PathBuf::from));
         (
             Some(repo_root.join(configured.unwrap_or_else(|| PathBuf::from("target")))),
             None,
@@ -121,12 +129,29 @@ pub async fn prepare(root: &Path, id: &str, request: &ManagedTaskRequest) -> io:
         export_patch_only: request.export_patch_only,
         commit_title: request.commit_title.clone(),
         cargo_target_dir,
-        private_cargo_target: !request.share_cargo_target && !pooled_cargo_target,
+        private_cargo_target: !share_cargo_target && !pooled_cargo_target,
         pooled_cargo_target,
         cargo_target_lock,
         worktree_prepare_ms: 0,
     });
     Ok(lease)
+}
+
+async fn default_base_ref(repo: &Path) -> &'static str {
+    // Follow the locally known upstream only when it includes the current HEAD.
+    // A local branch with unique commits keeps its original baseline.
+    if checked(
+        git(repo).args(["merge-base", "--is-ancestor", "HEAD", "@{upstream}"]),
+        "check upstream baseline",
+        1024,
+    )
+    .await
+    .is_ok()
+    {
+        "@{upstream}"
+    } else {
+        "HEAD"
+    }
 }
 
 fn acquire_target_pool(
@@ -290,7 +315,79 @@ pub async fn create(lease: &Lease, runtime: &RuntimeState) -> io::Result<()> {
         CancellationToken::new(),
     )
     .await?;
-    finish_create(lease, runtime, result).await
+    finish_create(lease, runtime, result).await?;
+    #[cfg(windows)]
+    create_shared_target_link(isolation).await?;
+    Ok(())
+}
+
+fn source_target_link(repo_root: &Path) -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let target = repo_root.join("target");
+    fs::read_link(&target).ok()?;
+    fs::canonicalize(target).ok().filter(|path| path.is_dir())
+}
+
+#[cfg(windows)]
+async fn create_shared_target_link(isolation: &Isolation) -> io::Result<()> {
+    if isolation.private_cargo_target
+        || isolation.pooled_cargo_target
+        || (env::var_os("GEMLATCH_SHARED_CARGO_TARGET").is_none()
+            && source_target_link(&isolation.repo_root).is_none())
+    {
+        return Ok(());
+    }
+    let Some(shared) = &isolation.cargo_target_dir else {
+        return Ok(());
+    };
+    let shared = fs::canonicalize(shared)?;
+    if !shared.is_dir() || shared.starts_with(&isolation.worktree_path) {
+        return Err(io::Error::other("invalid shared Cargo target directory"));
+    }
+    let link = isolation.worktree_path.join("target");
+    if fs::symlink_metadata(&link).is_ok() {
+        return Err(io::Error::other(
+            "isolation checkout already contains target",
+        ));
+    }
+    checked(
+        git(&isolation.worktree_path).args(["check-ignore", "-q", "--", "target/"]),
+        "verify target is ignored before linking",
+        1024,
+    )
+    .await?;
+    checked(
+        Command::new("pwsh")
+            .args(["-NoProfile", "-NonInteractive", "-Command",
+                "$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path $env:GEMLATCH_LINK -Target $env:GEMLATCH_LINK_TARGET | Out-Null"])
+            .env("GEMLATCH_LINK", strip_verbatim_prefix(&link))
+            .env("GEMLATCH_LINK_TARGET", strip_verbatim_prefix(&shared)),
+        "link shared Cargo target",
+        4096,
+    ).await?;
+    if !is_shared_target_link(isolation) {
+        return Err(io::Error::other(
+            "could not verify shared Cargo target junction",
+        ));
+    }
+    Ok(())
+}
+
+fn is_shared_target_link(isolation: &Isolation) -> bool {
+    if !cfg!(windows) || isolation.private_cargo_target || isolation.pooled_cargo_target {
+        return false;
+    }
+    let link = isolation.worktree_path.join("target");
+    let Some(target) = isolation.cargo_target_dir.as_deref() else {
+        return false;
+    };
+    fs::read_link(&link).is_ok()
+        && fs::canonicalize(&link)
+            .ok()
+            .zip(fs::canonicalize(target).ok())
+            .is_some_and(|(actual, expected)| actual == expected)
 }
 
 async fn finish_create(
@@ -632,7 +729,10 @@ async fn capture_commit_tree(isolation: &Isolation, runtime: &RuntimeState) -> i
         4096,
     )
     .await?;
-    if !ignored.is_empty() {
+    if ignored
+        .lines()
+        .any(|path| !matches!(path, "target" | "target/") || !is_shared_target_link(isolation))
+    {
         return Err(io::Error::other(
             "isolated checkout contains ignored files; checkout retained",
         ));
@@ -1340,6 +1440,9 @@ pub async fn remove(lease: &Lease, runtime: &RuntimeState) -> io::Result<()> {
                 ));
             }
             verify_cleanup(lease, runtime).await?;
+            if is_shared_target_link(isolation) {
+                fs::remove_dir(isolation.worktree_path.join("target"))?;
+            }
             match checked(
                 isolation_git(&isolation.repo_root, runtime)
                     .args(["worktree", "remove", "--force", "--"])

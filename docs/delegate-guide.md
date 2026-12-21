@@ -440,7 +440,11 @@ Google 人机验证期间，`gemlatch task watch <task-id>` 会显示 `captcha_w
 
 `gemlatch task quota --port 3006` 查询最近观测，不打开 Gemini 页面，也不发送消息。使用 `GEMLATCH_QUOTA_ACCOUNT` 设置一个不含凭据的账号别名。同一账号的直接派单进程使用同一个别名，不同账号使用不同别名。`task batch-submit` 会固化提交者的别名，供网关启动和恢复该批次。未设置时使用 `default`。记录区分页面重置提示、推算冷却和已过期观测。缺少页面证据时，模型的剩余额度和总限额均为 `null`。页面日期未标时区时按派单机器的本地时区解释，结果以 UTC 输出。
 
-若专用 ego 标签页已经打开「设置 → 用量限额」，用 `gemlatch task quota --ego-space <空间> --target-id <标签目标ID>` 刷新该页，等待新数据，再读取当前用量和每周用量。命令只刷新指定的 Agent 自建限额页，不打开设置、不发送消息。刷新失败时返回错误。账号百分比不分摊到单个模型。结果保留页面重置原文，并能转换时输出 UTC 时间。页面观测不会改写模型冷却。
+若专用 ego 标签页已经打开「设置 → 用量限额」，用 `gemlatch task quota --ego-space <空间> --target-id <标签目标ID>` 刷新该页，等待新数据，再读取当前用量和每周用量。命令只刷新指定的 Agent 自建限额页，不打开设置、不发送消息。刷新失败时返回错误。账号百分比不分摊到单个模型。结果保留页面重置原文，并能转换时输出 UTC 时间。页面观测不会改写模型冷却。同一空间只开着一个用量限额页时，可以省略 `--target-id`。不带空间参数的 `task quota` 显示网关的历史限额观测。
+
+- `gemlatch delegate --concurrent --tab-url <原对话URL> ...` 对指定对话使用独立并发租约。同一会话一次只有一个派单能取得标签租约。并发写任务仍需 `--isolate`。
+- `gemlatch task list` 列出活动及最近的任务 ID、状态和创建时间。运行 `gemlatch task notify <任务ID> --callback http://127.0.0.1:<端口>/<路径>` 可向本机事件接收器发送中断、限额和终态事件。接收器应返回 HTTP 2xx，重复订阅时可用 `event_id` 去重。
+- 隔离任务优先使用包含当前 HEAD 的本地跟踪分支头。分支分叉时使用 HEAD，也可用 `--base-ref` 固定基线。网关可以用 `GEMLATCH_SHARED_CARGO_TARGET` 配置现有共享构建目录。Windows 也会沿用原工作区的 `target` 联接，并在 Git 忽略 `target/` 的隔离检出中创建目录联接。
 
 沙盒网关的写入批次按实际工作树目录分组。每组使用已绑定到该目录的网关；不同工作树上的独立任务也可用获准的 `delegate --concurrent --isolate` 分开提交。配置额外只读根不会授予写权限。批次预检失败时先修正工作区分组，再重新提交。
 

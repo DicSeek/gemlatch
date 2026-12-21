@@ -758,7 +758,9 @@ async fn run_main() {
                 } => {
                     gemlatch::delegate::run_task_quota(
                         port,
-                        ego_space.as_deref().zip(target_id.as_deref()),
+                        ego_space
+                            .as_deref()
+                            .map(|space| (space, target_id.as_deref())),
                     )
                     .await
                 }
@@ -767,6 +769,7 @@ async fn run_main() {
                     tab_url,
                     selectors,
                 } => run_task_models(cdp_port, tab_url.as_deref(), selectors.as_deref()).await,
+                TaskAction::List { port } => gemlatch::delegate::run_task_list(port).await,
                 TaskAction::Status { port, task_id } => {
                     run_task_status(port, task_id.as_deref()).await
                 }
@@ -966,6 +969,11 @@ async fn run_main() {
                         gemlatch::delegate::run_task_watch(port, &task_id).await
                     }
                 }
+                TaskAction::Notify {
+                    port,
+                    callback,
+                    task_id,
+                } => gemlatch::delegate::run_task_notify(port, &task_id, &callback).await,
                 TaskAction::NotificationAccess => {
                     gemlatch::delegate::request_desktop_notification_access().await
                 }
