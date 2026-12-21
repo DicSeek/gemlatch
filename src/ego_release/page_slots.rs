@@ -60,6 +60,36 @@ pub fn count(port: u16) -> io::Result<usize> {
     slots(port).map(|slots| slots.len())
 }
 
+fn slot_probe_args(slot: &Slot, task: &Value) -> Option<Value> {
+    let target = slot.target.as_deref()?;
+    let recovery = serde_json::from_value::<crate::task_bus::BrowserRecovery>(
+        task["task"]["browser_recovery"].clone(),
+    )
+    .ok()?;
+    let address = format!("ego://{}/{target}", slot.space);
+    if recovery.ego_space.as_deref() != Some(slot.space.as_str())
+        || recovery
+            .target_id
+            .as_ref()
+            .is_some_and(|target| target != &address)
+    {
+        return None;
+    }
+    let url = if let Some(recovered) = task["task"]["recovered_chat_url"].as_str() {
+        recovered
+    } else {
+        let report = &task["delegate_report"];
+        if report["task_id"].as_str()? != slot.task_id || report["target_id"].as_str()? != address {
+            return None;
+        }
+        report["chat_url"].as_str()?
+    };
+    crate::delegate::is_specific_gemini_chat_url(url).then(|| {
+        json!({"targetId":target,"taskId":slot.task_id,"url":url,
+            "probe":crate::gemini_dom::page_probe_script(&recovery.selectors, false)})
+    })
+}
+
 pub async fn status(port: u16, probe_browser: bool) -> io::Result<Vec<Value>> {
     let mut result = Vec::new();
     for (_, slot) in slots(port)? {
@@ -93,28 +123,20 @@ pub async fn status(port: u16, probe_browser: bool) -> io::Result<Vec<Value>> {
             .as_ref()
             .and_then(|task| task["task"]["browser_observation"]["generating"].as_bool());
         let browser = if probe_browser
-            && let (Some(target), Some(task)) = (slot.target.as_ref(), task.as_ref())
-            && let (Some(url), Ok(recovery)) = (
-                task["task"]["recovered_chat_url"].as_str(),
-                serde_json::from_value::<crate::task_bus::BrowserRecovery>(
-                    task["task"]["browser_recovery"].clone(),
-                ),
-            )
-            && recovery.ego_space.as_deref() == Some(slot.space.as_str())
+            && let Some(args) = task.as_ref().and_then(|task| slot_probe_args(&slot, task))
         {
             Some(
                 run_state_in_space(
                     &slot.space,
                     "inspectTaskTarget",
-                    json!({"targetId":target,"taskId":slot.task_id,"url":url,
-                       "probe":crate::gemini_dom::page_probe_script(&recovery.selectors, false)}),
+                    args,
                     Duration::from_secs(10),
                 )
                 .await
                 .unwrap_or_else(|_| json!({"generating":null,"reason":"probe_unavailable"})),
             )
         } else {
-            None
+            probe_browser.then(|| json!({"generating":null,"reason":"probe_binding_unavailable"}))
         };
         result.push(json!({
             "task_id":slot.task_id,"space":slot.space,"target_id":slot.target,
@@ -372,6 +394,37 @@ pub(crate) fn release_closed(port: u16, task_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slot_probe_accepts_a_report_only_for_the_exact_reserved_target() {
+        let slot = Slot {
+            task_id: "t_probe".into(),
+            space: "space".into(),
+            target: Some("page".into()),
+            created: 1,
+        };
+        let mut snapshot = json!({
+            "task":{"browser_recovery":{
+                "cdp_port":9222,"ego_space":"space","target_id":"ego://space/page",
+                "selectors":crate::gemini_dom::DomSelectors::default()
+            }},
+            "delegate_report":{
+                "task_id":"t_probe","target_id":"ego://space/page","chat_url":"https://gemini.google.com/app/chat"
+            }
+        });
+        let args = slot_probe_args(&slot, &snapshot).unwrap();
+        assert_eq!(args["targetId"], "page");
+        assert_eq!(args["url"], "https://gemini.google.com/app/chat");
+        snapshot["delegate_report"]["target_id"] = json!("ego://space/new-page");
+        assert!(slot_probe_args(&slot, &snapshot).is_none());
+        snapshot["task"]["recovered_chat_url"] = json!("https://gemini.google.com/app/recovered");
+        assert_eq!(
+            slot_probe_args(&slot, &snapshot).unwrap()["url"],
+            "https://gemini.google.com/app/recovered"
+        );
+        snapshot["task"]["browser_recovery"]["target_id"] = json!("ego://space/new-page");
+        assert!(slot_probe_args(&slot, &snapshot).is_none());
+    }
 
     #[test]
     fn only_tasks_with_no_outstanding_work_can_reconcile_slots() {
