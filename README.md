@@ -29,6 +29,8 @@ GemLatch is a single-binary Rust MCP gateway (`Streamable HTTP`) with zero brows
 
 For a headless CloakBrowser instance, see the [browser manager guide](examples/README.md#cloakbrowser-manager).
 
+To watch the original Gemini tab and Windows notifications together, see the [notification watcher CLI](packaging/windows-notifications/README.md).
+
 GemLatch keeps Gemini conversation history when it closes its own completed tabs.
 With the ego driver, add `--new-chat --delete-chat-on-close` to a delegate command to delete only that task's conversation before closing its tab. The task must have a saved result, and the tab must still be bound to the original conversation.
 

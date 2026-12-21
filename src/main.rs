@@ -966,6 +966,9 @@ async fn run_main() {
                         gemlatch::delegate::run_task_watch(port, &task_id).await
                     }
                 }
+                TaskAction::NotificationAccess => {
+                    gemlatch::delegate::request_desktop_notification_access().await
+                }
                 TaskAction::BatchCancel {
                     port,
                     batch_id,

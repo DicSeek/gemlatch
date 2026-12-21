@@ -1,4 +1,4 @@
-async function readGeminiNotifications(location, serviceWorker, permission, taskId) {
+async function readGeminiNotifications(location, serviceWorker, permission, taskId, resultMarker) {
     if (location.origin !== 'https://gemini.google.com' || !serviceWorker || !permission) return 'unavailable';
     if (permission === 'denied') return 'permission_denied';
     if (permission !== 'granted') return 'permission_required';
@@ -9,13 +9,9 @@ async function readGeminiNotifications(location, serviceWorker, permission, task
             if (!registration?.getNotifications) return 'unavailable';
             const notifications = await registration.getNotifications();
             let unlinked = false;
-            for (const { data } of notifications) {
+            for (const { data, body } of notifications) {
                 const id = data?.taskId ?? data?.task_id;
                 const url = data?.chatUrl ?? data?.chat_url ?? data?.url;
-                if (id == null && url == null) {
-                    unlinked = true;
-                    continue;
-                }
                 if (id != null && id !== taskId) continue;
                 if (url != null) {
                     let candidate;
@@ -23,7 +19,12 @@ async function readGeminiNotifications(location, serviceWorker, permission, task
                     if (candidate.origin !== location.origin
                         || candidate.pathname.replace(/\/$/, '') !== location.pathname.replace(/\/$/, '')) continue;
                 }
-                return 'matched';
+                if (id === taskId
+                    || (resultMarker && typeof body === 'string' && body.trimStart().startsWith(resultMarker))) {
+                    return 'matched';
+                }
+                // A reused conversation can contain notifications from an earlier task.
+                unlinked = true;
             }
             return unlinked ? 'unlinked' : 'none';
         };

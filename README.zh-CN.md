@@ -142,6 +142,10 @@ Get-FileHash ".\gemlatch-<tag>-windows-x86_64.zip" -Algorithm SHA256
 - 开启 `--enable-shell-exec`、`--enable-delegate`、`--enable-web-lead` 或 `--unrestricted-fs`。
 - 执行 `gemlatch install-rule` 写入宿主规则，或覆盖用户修改过的 `allowlist.toml`。
 
+## 监听原标签和 Windows 通知
+
+运行 `gemlatch task watch TASK_ID --live-tab --browser-notifications` 查看原会话。Windows 上安装并授权[通知监听 CLI](packaging/windows-notifications/README.md)后，使用 `gemlatch-notify.exe` 执行同一命令，便可同时查看与原任务匹配的系统通知。任务交付仍以网关回执为准。
+
 ## 用 Git 提交交付隔离任务
 
 ```bash

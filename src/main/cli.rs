@@ -728,11 +728,13 @@ pub(super) enum TaskAction {
         /// Also read the original Gemini tab without opening or focusing a page.
         #[arg(long)]
         live_tab: bool,
-        /// Read Gemini's visible service-worker notifications from the original tab.
+        /// Read Gemini notifications from the original tab and Windows Notification Center.
         #[arg(long, requires = "live_tab")]
         browser_notifications: bool,
         task_id: String,
     },
+    /// Request Windows notification access from the packaged GemLatch CLI.
+    NotificationAccess,
     /// Cancel active tasks belonging to a batch and mark its checkpoint cancelled.
     BatchCancel {
         #[arg(long, default_value_t = 3006)]

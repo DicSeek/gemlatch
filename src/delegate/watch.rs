@@ -7,13 +7,15 @@ use crate::cdp::{CdpClient, list_recovery_targets};
 use crate::gemini_dom::{DomSelectors, PageProbe, page_probe_script};
 use crate::local_http::get_json;
 use crate::runtime_state::validate_task_id;
-use crate::task_bus::BrowserRecovery;
+use crate::task_bus::{BrowserRecovery, result_delimiters, task_notification_marker};
 
+use super::watch_notifications::{DesktopNotification, desktop_notification};
 use super::{gemini_tab_urls_match, is_specific_gemini_chat_url};
 
 const TAB_PROBE_INTERVAL: Duration = Duration::from_secs(5);
 const TAB_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const REPORT_GRACE: Duration = Duration::from_secs(15);
+const NOTIFICATION_GRACE: Duration = Duration::from_secs(6);
 
 pub async fn run_task_watch(port: u16, task_id: &str) -> i32 {
     watch(port, task_id, false, false).await
@@ -31,6 +33,8 @@ async fn watch(port: u16, task_id: &str, live_tab: bool, browser_notifications: 
     let mut after_seq = 0;
     let mut previous = Value::Null;
     let mut tab_reading = Value::Null;
+    let mut desktop_reading: Option<DesktopNotification> = None;
+    let mut web_matched = false;
     let mut chat_url = None;
     let mut next_probe = Instant::now();
     let mut terminal_since = None;
@@ -65,19 +69,61 @@ async fn watch(port: u16, task_id: &str, live_tab: bool, browser_notifications: 
         if live_tab {
             event["formal_receipt"] = task["report"]["formal_receipt"].clone();
             if first_terminal || Instant::now() >= next_probe {
-                tab_reading = read_original_tab(
+                let marker = browser_notifications.then(|| {
+                    if let Some(nonce) = task["nonce"].as_str() {
+                        result_delimiters(nonce).0
+                    } else {
+                        task_notification_marker(task_id)
+                    }
+                });
+                let web_probe = read_original_tab(
                     &snapshot,
                     task_id,
                     chat_url.as_deref(),
                     browser_notifications,
-                )
-                .await;
+                    marker.as_deref(),
+                );
+                if browser_notifications {
+                    let created_at = task["created_at"]
+                        .as_str()
+                        .and_then(|value| value.parse().ok());
+                    let (tab, desktop) =
+                        tokio::join!(web_probe, desktop_notification(marker.clone(), created_at),);
+                    tab_reading = tab;
+                    if !desktop_reading
+                        .as_ref()
+                        .is_some_and(DesktopNotification::matched)
+                        || desktop.matched()
+                    {
+                        desktop_reading = Some(desktop);
+                    }
+                    web_matched |= tab_reading["browser_notification"] == "matched";
+                } else {
+                    tab_reading = web_probe.await;
+                }
                 if let Some(url) = tab_reading["chat_url"].as_str() {
                     chat_url.get_or_insert_with(|| url.to_owned());
                 }
                 next_probe = Instant::now() + TAB_PROBE_INTERVAL;
             }
             event["live_tab"] = tab_reading.clone();
+        }
+        if browser_notifications {
+            let mut matched_sources = Vec::new();
+            if web_matched {
+                matched_sources.push("web");
+            }
+            if desktop_reading
+                .as_ref()
+                .is_some_and(DesktopNotification::matched)
+            {
+                matched_sources.push("windows");
+            }
+            event["notifications"] = json!({
+                "matched_sources": matched_sources,
+                "web": tab_reading["browser_notification"].as_str().unwrap_or("unavailable"),
+                "windows": desktop_reading,
+            });
         }
         if event != previous {
             let mut out = std::io::stdout().lock();
@@ -92,7 +138,20 @@ async fn watch(port: u16, task_id: &str, live_tab: bool, browser_notifications: 
                 && snapshot["delegate_report"].is_null()
                 && since.elapsed() < REPORT_GRACE;
             let waiting_for_page = live_tab && tab_reading["reason"] == "generating";
-            if !waiting_for_report && !waiting_for_page {
+            let waiting_for_notification = browser_notifications
+                && !web_matched
+                && (desktop_reading
+                    .as_ref()
+                    .is_some_and(DesktopNotification::awaiting_match)
+                    || matches!(
+                        tab_reading["browser_notification"].as_str(),
+                        Some("none" | "unlinked")
+                    ))
+                && !desktop_reading
+                    .as_ref()
+                    .is_some_and(DesktopNotification::matched)
+                && since.elapsed() < NOTIFICATION_GRACE;
+            if !waiting_for_report && !waiting_for_page && !waiting_for_notification {
                 return 0;
             }
             // The gateway returns terminal snapshots immediately.
@@ -111,6 +170,7 @@ async fn read_original_tab(
     task_id: &str,
     observed_url: Option<&str>,
     browser_notifications: bool,
+    result_marker: Option<&str>,
 ) -> Value {
     let task = &snapshot["task"];
     let Ok(binding) = serde_json::from_value::<BrowserRecovery>(task["browser_recovery"].clone())
@@ -130,7 +190,12 @@ async fn read_original_tab(
         .or_else(|| task["recovered_chat_url"].as_str())
         .or_else(|| snapshot["delegate_report"]["chat_url"].as_str())
         .filter(|url| is_specific_gemini_chat_url(url));
-    let probe = watch_probe_script(&binding.selectors, task_id, browser_notifications);
+    let probe = watch_probe_script(
+        &binding.selectors,
+        task_id,
+        browser_notifications,
+        result_marker,
+    );
     let mut reading = if let Some(space) = binding.ego_space.as_deref() {
         let Some((target_space, raw_target)) = target
             .strip_prefix("ego://")
@@ -177,6 +242,7 @@ fn watch_probe_script(
     selectors: &DomSelectors,
     task_id: &str,
     browser_notifications: bool,
+    result_marker: Option<&str>,
 ) -> String {
     let probe = page_probe_script(selectors, false);
     if !browser_notifications {
@@ -184,13 +250,14 @@ fn watch_probe_script(
     }
     let helper = include_str!("../gemini_notifications.js");
     let task_id = json!(task_id);
+    let result_marker = json!(result_marker);
     format!(
         r#"(async () => {{
         {helper}
         const page = {probe};
         if (page?.last_user_task_id === {task_id} && !page.login_redirect && !page.captcha_required) {{
             const url = location.href;
-            const result = await readGeminiNotifications(location, navigator.serviceWorker, globalThis.Notification?.permission, {task_id});
+            const result = await readGeminiNotifications(location, navigator.serviceWorker, globalThis.Notification?.permission, {task_id}, {result_marker});
             if (location.href === url) page.browser_notification = result;
         }}
         return page;

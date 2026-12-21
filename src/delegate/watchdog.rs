@@ -2169,6 +2169,12 @@ impl DelegatePage<'_> {
                 "Please call gemlatch tool `get_pending_task` with task_id=\"{task_id}\" to read the full specification, complete the task using gemlatch tools (batch edits into minimal safe_patch calls with verification), and call `report_task_done` with task_id=\"{task_id}\" when finished."
             )
         };
+        if !opts.template.is_some_and(TaskTemplate::is_read_only) {
+            let marker = crate::task_bus::task_notification_marker(task_id);
+            trigger.push_str(&format!(
+                " Start your final Gemini reply with {marker} on its own line so the notification can be matched to this task."
+            ));
+        }
         if !validated_attachments.is_empty() {
             trigger.push_str(&format!(
                 " Note: {} file(s) are attached directly to this message; inspect them alongside the task instructions.",

@@ -141,6 +141,10 @@ pub(crate) fn result_delimiters(nonce: &str) -> (String, String) {
     )
 }
 
+pub(crate) fn task_notification_marker(task_id: &str) -> String {
+    format!("[[[GL_TASK_{task_id}]]]")
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AcceptanceCommandResult {
     pub command: String,

@@ -14,6 +14,8 @@ mod session;
 mod watch;
 mod watchdog;
 pub use watch::{run_task_watch, run_task_watch_live};
+pub use watch_notifications::request_desktop_notification_access;
+mod watch_notifications;
 pub(crate) use watchdog::report_mentions_tool_unavailable;
 mod worker;
 pub mod worktree;
