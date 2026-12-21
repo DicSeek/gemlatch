@@ -313,3 +313,16 @@ test("busy spaces can release a missing exact target without touching sibling pa
   assert.deepEqual(observe([active, blank]).response.value, { gone: false });
   assert.deepEqual(observe([active, blank]).calls, []);
 });
+
+test("unbound reservations reconcile only when every agent page belongs to a known sibling", () => {
+  const sibling = { targetId: "p2", label: "p2", openedBy: "agent", url: chat };
+  const unknown = { targetId: "p3", label: "p3", openedBy: "agent", url: chat };
+  const inspect = (tabs, ownership = "agent") => run({
+    state: "inspectSlot", tabs, ownership, extraArgs: { targetId: null, inspectOnly: true, siblingTargets: ["p2"] },
+  });
+  assert.deepEqual(inspect([sibling]).response.value, { gone: true });
+  assert.deepEqual(inspect([sibling]).calls, []);
+  assert.deepEqual(inspect([sibling, unknown]).response.value, { gone: false });
+  assert.deepEqual(inspect([{ ...unknown, url: "about:blank" }]).response.value, { gone: false });
+  assert.deepEqual(inspect([sibling], "agentDelegatedToUser").response.value, { gone: false });
+});

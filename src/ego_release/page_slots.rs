@@ -253,7 +253,7 @@ async fn review_matching(port: u16, only_task: Option<&str>) {
         if !done {
             continue;
         }
-        let lock = if only_task.is_some() {
+        let lock = if only_task.is_some() && slot.target.is_some() {
             None
         } else {
             match try_space_lock(&slot.space, true) {
@@ -267,10 +267,26 @@ async fn review_matching(port: u16, only_task: Option<&str>) {
         if !still_reserved(&path, &slot) {
             continue;
         }
+        // An unbound reservation may have stopped before opening a tab. In a
+        // shared space, account for sibling targets without touching their pages.
+        let sibling_targets = if slot.target.is_none() {
+            let Ok(current) = self::slots(port) else {
+                continue;
+            };
+            current
+                .into_iter()
+                .map(|(_, other)| other)
+                .filter(|other| other.space == slot.space && other.task_id != slot.task_id)
+                .filter_map(|other| other.target)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let probe = run_state_in_space(
             &slot.space,
             "inspectSlot",
-            json!({"targetId": slot.target, "inspectOnly": lock.is_none()}),
+            json!({"targetId": slot.target, "inspectOnly": only_task.is_some() || lock.is_none() || !sibling_targets.is_empty(),
+                "siblingTargets": sibling_targets}),
             Duration::from_secs(10),
         )
         .await;

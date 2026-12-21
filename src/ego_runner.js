@@ -380,7 +380,9 @@ async function main() {
         gone = args.targetId ? !tabs.some(tab => tab.targetId === args.targetId)
           : !tabs.some(tab => tab.openedBy === "agent" && !isOwnedBlank(tab));
         if (args.inspectOnly) {
-          gone = Boolean(args.targetId) && gone && !tabs.some(isOwnedBlank);
+          const siblings = new Set(args.siblingTargets || []);
+          gone = !tabs.some(isOwnedBlank) && (args.targetId ? gone
+            : !tabs.some(tab => tab.openedBy === "agent" && !siblings.has(tab.targetId)));
         } else if (gone && tabs.some(isOwnedBlank)) {
           if (tabs.some(tab => tab.openedBy === "agent" && !isOwnedBlank(tab))) {
             gone = false;
