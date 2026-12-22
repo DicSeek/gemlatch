@@ -778,7 +778,8 @@ async fn spawn_mock_chrome(
                                     "reply_count": if matches!(mode, MockMode::ReceiptFromOriginalMessage { .. }) { 1 } else { reply_count },
                                     "last_user_task_id": if let MockMode::ReceiptFromOriginalMessage { task_id } = &mode {
                                         let pattern = expr.lines().find_map(|line| {
-                                            let (_, expression) = line.split_once("lastUserText.match(/")?;
+                                            let (_, expression) = line.split_once(".match(/")?
+                                            expression.starts_with("task_id=").then_some(())?;
                                             expression.split_once("/i)").map(|(pattern, _)| pattern)
                                         }).expect("page probe must extract IDs from actual message text");
                                         let matcher = regex::Regex::new(&format!("(?i){pattern}")).unwrap();

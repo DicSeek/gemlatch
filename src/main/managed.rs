@@ -2156,9 +2156,9 @@ async fn decide_task_approval(
                 .browser_recovery
                 .as_ref()
                 .and_then(|binding| binding.mentioned_app.as_deref());
-            if !app
+            if app
                 .filter(|app| !app.is_empty())
-                .is_some_and(|app| approval.card.app.as_deref() == Some(app))
+                .is_none_or(|app| approval.card.app.as_deref() != Some(app))
                 || !state
                     .server
                     .tools_for_role(gemlatch::local_request::RequestRole::Worker)
@@ -2632,10 +2632,10 @@ pub(super) fn routes() -> Router<LocalAppState> {
                     let runtime = state.manager.runtime()?;
                     if let Some(saved) = runtime.completed_report(&id).map_err(internal)? {
                         if let Some(lease) = runtime.lease_for(&id).map_err(internal)?
-                            && !saved
+                            && saved
                                 .isolation
                                 .as_ref()
-                                .is_some_and(|i| i.retained_worktree.is_some())
+                                .is_none_or(|i| i.retained_worktree.is_none())
                         {
                             return state.manager.resume_delivery_cleanup(&lease, saved).await.map(Json);
                         }
