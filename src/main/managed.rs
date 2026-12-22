@@ -1668,8 +1668,8 @@ fn send_phase_rank(phase: &str) -> u8 {
     match phase {
         "" | "not_sent" => 0,
         "sending" => 1,
-        "sent" => 2,
-        "send_state_unknown" => 3,
+        "send_state_unknown" => 2,
+        "sent" => 3,
         _ => 1,
     }
 }
