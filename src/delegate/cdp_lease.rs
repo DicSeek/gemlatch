@@ -41,7 +41,7 @@ pub fn default_lease_dir(cdp_port: u16) -> PathBuf {
         .join(cdp_port.to_string())
 }
 
-fn sha256_hex(input: &str) -> String {
+pub(super) fn sha256_hex(input: &str) -> String {
     Sha256::digest(input.as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -96,6 +96,7 @@ fn read_existing_record(path: &Path) -> Option<CdpTargetLeaseRecord> {
     serde_json::from_slice(&bytes).ok()
 }
 
+#[derive(Debug)]
 pub struct CdpTargetLease {
     key: (PathBuf, String),
     lock_file: File,
@@ -258,7 +259,12 @@ impl CdpUiDispatchGuard {
     }
 
     pub async fn acquire(cdp_port: u16, timeout: Duration) -> io::Result<Self> {
-        let dir = default_lease_dir(cdp_port);
+        let mut dir = default_lease_dir(cdp_port);
+        if crate::ego_bridge::resolve_driver(cdp_port).await
+            == crate::ego_bridge::ResolvedDriver::Ego
+        {
+            dir = dir.join(sha256_hex(&crate::ego_bridge::ego_space_name()));
+        }
         Self::acquire_in_dir(&dir, cdp_port, timeout).await
     }
 

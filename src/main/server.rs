@@ -49,6 +49,7 @@ pub(super) struct WorkspaceManager {
     >,
     pub(super) current: Arc<std::sync::RwLock<Arc<AgentTools>>>,
     pub(super) task_tools: gemlatch::tools::TaskToolsRegistry,
+    pub(super) submit_lock: tokio::sync::Mutex<()>,
     pub(super) switch_lock: tokio::sync::Mutex<()>,
     pub(super) allowlist_path: PathBuf,
     pub(super) key_file_path: PathBuf,
@@ -366,6 +367,12 @@ pub(super) fn app_with_max_mcp_body(
         port,
         batch_scheduler_launches: Arc::new(Mutex::new(HashSet::new())),
     };
+    if port != 0 {
+        tokio::spawn(super::managed::run_managed_batch_queue(
+            local_state.clone(),
+            shutdown.clone(),
+        ));
+    }
     let server_for_lead = server.clone();
     let server_for_service = server.clone();
     let service = StreamableHttpService::new(
@@ -462,6 +469,7 @@ pub(super) fn app_with_max_mcp_body(
                     "delegate": enable_delegate,
                     "web_lead": state.manager.enable_web_lead,
                     "max_global_workers": state.manager.max_global_workers,
+                    "ego_page_slots": gemlatch::ego_release::page_slots::count(port).ok(),
                     "read_image": allow_read_image,
                     "redaction": tools.redactor().is_enabled(),
                     "snapshot_recovery": tools.recovery_status(),
@@ -479,6 +487,7 @@ pub(super) fn app_with_max_mcp_body(
                     "unrestricted_fs": unrestricted_fs,
                     "active_task_id": bus.as_ref().and_then(|b| b.active_task_id()),
                     "active_task_ids": bus.as_ref().map_or_else(Vec::new, |b| b.active_task_ids()),
+                    "active_task_activity": bus.as_ref().map_or_else(Default::default, |b| b.active_task_activity()),
                     "in_flight_calls": bus.as_ref().map_or(0, |b| b.in_flight_calls()),
                 }))
             }),
@@ -514,6 +523,13 @@ pub(super) fn app_with_max_mcp_body(
                     "fs_mode": fs_mode,
                     "unrestricted_fs": unrestricted_fs,
                     "read_roots": read_roots,
+                    "worktree_cache": match gemlatch::delegate::worktree::cache_dir() {
+                        Ok(path) => json!({
+                            "root": strip_verbatim_prefix(path),
+                            "source": if std::env::var_os("GEMLATCH_WORKTREE_CACHE").is_some() { "gateway_environment" } else { "platform_default" },
+                        }),
+                        Err(error) => json!({"error": error.to_string()}),
+                    },
                     "protected_paths": protected_paths,
                     "redaction": tools.redaction_config(),
                     "redaction_key_file": (!state.manager.redaction_keys.is_empty()).then_some(&state.manager.key_file_path),
@@ -548,7 +564,9 @@ pub(super) fn app_with_max_mcp_body(
                 Ok(Json(json!({
                     "active_task_id": bus.active_task_id(),
                     "active_task_ids": bus.active_task_ids(),
+                    "active_task_activity": bus.active_task_activity(),
                     "in_flight_calls": bus.in_flight_calls(),
+                    "tasks": bus.recent_task_summaries(),
                     "latest": bus.latest_task().map(|snapshot| bus.public_snapshot(snapshot)),
                     "ledger_summary": srv.ledger_summary(),
                 })))
@@ -583,6 +601,101 @@ pub(super) fn app_with_max_mcp_body(
             }),
         )
         .route(
+            "/local/tasks/{id}/events",
+            get(|State(state): State<LocalAppState>, AxumPath(id): AxumPath<String>| async move {
+                use axum::response::sse::{Event, KeepAlive, Sse};
+                let Some(bus) = state.server.task_bus() else {
+                    return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "delegate mode is disabled; restart with --enable-delegate" }))));
+                };
+                bus.get_task(&id).map_err(|error| (task_bus_status(&error), Json(json!({ "error": error.to_string() }))))?;
+                let stream = futures_util::stream::unfold(
+                    (bus, id, 0, Value::Null, false),
+                    |(bus, id, mut seq, previous, terminal)| async move {
+                        if terminal {
+                            return None;
+                        }
+                        loop {
+                            let snapshot = bus.wait_for_change(&id, seq, Duration::from_secs(2)).await.ok()?;
+                            seq = snapshot.seq;
+                            let terminal = snapshot.task.status.is_terminal();
+                            let event = json!({
+                                "task_id": id, "seq": seq, "status": snapshot.task.status,
+                                "activity": snapshot.activity(), "dispatch_phase": snapshot.task.dispatch_phase,
+                                "browser": snapshot.task.browser_observation,
+                                "worker_claimed": snapshot.task.claimed_at.is_some(),
+                                "acceptance_passed": snapshot.task.report.as_ref().and_then(|report| report.acceptance_passed),
+                            });
+                            if event != previous || terminal {
+                                let message = Event::default().event("task").data(event.to_string());
+                                return Some((Ok::<_, std::convert::Infallible>(message), (bus, id, seq, event, terminal)));
+                            }
+                        }
+                    },
+                );
+                Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+            }),
+        )
+        .route(
+            "/local/tasks/{id}/instructions",
+            post(|State(state): State<LocalAppState>, AxumPath(id): AxumPath<String>, Json(instruction): Json<String>| async move {
+                let Some(bus) = state.server.task_bus() else {
+                    return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "delegate mode is disabled; restart with --enable-delegate" }))));
+                };
+                let tools = state.manager.task_tools.read().expect("task_tools lock")
+                    .get(&id).cloned().unwrap_or_else(|| state.manager.current_tools());
+                bus.append_instruction(&id, &instruction, |task| tools.task_payload(task, false).map(drop))
+                    .map(Json)
+                    .map_err(|error| (task_bus_status(&error), Json(json!({ "error": error.to_string() }))))
+            }),
+        )
+        .route(
+            "/local/tasks/{id}/browser",
+            post(|State(state): State<LocalAppState>, AxumPath(id): AxumPath<String>, Json(observation): Json<gemlatch::task_bus::BrowserObservation>| async move {
+                let Some(bus) = state.server.task_bus() else {
+                    return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "delegate mode is disabled; restart with --enable-delegate" }))));
+                };
+                bus.record_browser_observation(&id, observation)
+                    .map(|()| Json(json!({"updated": true})))
+                    .map_err(|error| (task_bus_status(&error), Json(json!({ "error": error.to_string() }))))
+            }),
+        )
+        .route(
+            "/local/tasks/{id}/browser-recovery",
+            post(|State(state): State<LocalAppState>, AxumPath(id): AxumPath<String>, Json(binding): Json<gemlatch::task_bus::BrowserRecovery>| async move {
+                let Some(bus) = state.server.task_bus() else {
+                    return Err((StatusCode::FORBIDDEN, Json(json!({"error": "delegate mode is disabled"}))));
+                };
+                bus.bind_browser_recovery(&id, binding)
+                    .map(|()| Json(json!({"bound": true})))
+                    .map_err(|error| (task_bus_status(&error), Json(json!({"error": error.to_string()}))))
+            }).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/local/tasks/{id}/chat-binding",
+            post(|State(state): State<LocalAppState>, AxumPath(id): AxumPath<String>, Json(body): Json<Value>| async move {
+                let Some(bus) = state.server.task_bus() else {
+                    return Err((StatusCode::FORBIDDEN, Json(json!({"error":"delegate mode is disabled"}))));
+                };
+                let (Some(target), Some(url)) = (body["target_id"].as_str(), body["url"].as_str()) else {
+                    return Err((StatusCode::BAD_REQUEST, Json(json!({"error":"target_id and url are required"}))));
+                };
+                bus.confirm_browser_chat(&id, target, url)
+                    .map(|()| Json(json!({"bound":true})))
+                    .map_err(|error| (task_bus_status(&error), Json(json!({"error":error.to_string()}))))
+            }).layer(axum::extract::DefaultBodyLimit::max(8192)),
+        )
+        .route(
+            "/local/tasks/{id}/dispatch",
+            post(|State(state): State<LocalAppState>, AxumPath(id): AxumPath<String>, Json(phase): Json<gemlatch::task_bus::DispatchPhase>| async move {
+                let Some(bus) = state.server.task_bus() else {
+                    return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "delegate mode is disabled; restart with --enable-delegate" }))));
+                };
+                bus.record_dispatch_phase(&id, phase)
+                    .map(|()| Json(json!({"updated": true})))
+                    .map_err(|error| (task_bus_status(&error), Json(json!({ "error": error.to_string() }))))
+            }),
+        )
+        .route(
             "/local/tasks/{id}/cancel",
             post(|State(state): State<LocalAppState>, AxumPath(id): AxumPath<String>, body: Option<Json<CancelTaskRequest>>| async move {
                 let srv = &state.server;
@@ -592,7 +705,7 @@ pub(super) fn app_with_max_mcp_body(
                 let req = body.map(|Json(v)| v).unwrap_or_default();
                 let abort=req.abort_inflight;
                 match bus.cancel_with_transition(&id) {
-                    Ok((record,changed)) => {
+                    Ok((record,_changed)) => {
                         if record.status.is_terminal() && !record.managed {
                             state.manager.task_tools.write().expect("task_tools lock").remove(&id);
                         }
@@ -600,7 +713,7 @@ pub(super) fn app_with_max_mcp_body(
                             "task_id": record.task_id,
                             "status": record.status,
                             "seq":record.seq,
-                            "aborted_inflight": if abort && changed {srv.execution_guard().cancel_task(&id)} else {0},
+                            "aborted_inflight": if abort {srv.execution_guard().cancel_task(&id)} else {0},
                         })))
                     }
                     Err(error) => Err((task_bus_status(&error), Json(json!({ "error": error.to_string() })))),
@@ -616,7 +729,7 @@ pub(super) fn app_with_max_mcp_body(
                 };
                 let abort=req.abort_inflight;
                 match bus.finalize_with_transition(&id, req) {
-                    Ok((record,changed)) => {
+                    Ok((record,_changed)) => {
                         if record.status.is_terminal() && !record.managed {
                             state.manager.task_tools.write().expect("task_tools lock").remove(&id);
                         }
@@ -624,7 +737,7 @@ pub(super) fn app_with_max_mcp_body(
                             "task_id": record.task_id,
                             "status": record.status,
                             "seq":record.seq,
-                            "aborted_inflight": if abort && changed {srv.execution_guard().cancel_task(&id)} else {0},
+                            "aborted_inflight": if abort {srv.execution_guard().cancel_task(&id)} else {0},
                         })))
                     }
                     Err(error) => Err((task_bus_status(&error), Json(json!({ "error": error.to_string() })))),

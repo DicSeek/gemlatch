@@ -287,7 +287,7 @@ impl<'a> Parser<'a> {
         match self.text(i) {
             "interface" | "enum" | "class" => {
                 let kind = self.text(i);
-                if !self.word(i + 1) && !(kind == "class" && exported) {
+                if !(self.word(i + 1) || kind == "class" && exported) {
                     return None;
                 }
                 let body = self.body_start(i + 1, limit)?;

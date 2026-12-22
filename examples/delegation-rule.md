@@ -71,6 +71,8 @@ EOF
 2. **高风险改动用 `-CrossReview`**：优先让第二只读会话看 `git diff`（`--cross-review --fail-on-review-blocker`），替代主模型直接读大 diff。
 3. **2 轮熔断**：同一子任务最多打回返工 `2` 轮；第 2 轮仍不达标时立即熔断，由上层 Agent 直接接管收尾。
 
+ego 收尾先核对原任务终态、回执和报告或补丁是否已保存。只清理可确认由该任务自建的页面。保留用户页、用户接管、仍在生成、待验收和需续接的页面。
+
 ## 5. 退出码速查与防烧额度 / Allow 合规红线
 
 | 退出码 | 状态 | 处理方式 |
@@ -92,4 +94,4 @@ EOF
 
 > **退出码 `10` 停手防烧额度规则**：当派单返回退出码 `10`（`gateway_unreachable` 或 `delegate_disabled`）时，**严禁主 Agent 退回自己用高额 Token 硬扛大范围读码/改码任务**；必须立即停手并提示用户启动 Mode 2 网关（`start-delegate.bat` 或 `scripts/start.ps1 -EnableDelegate`）。
 >
-> **Allow 卡片与安全红线**：**严禁自动代点或绕过 Allow/Deny 卡片**、严禁绕过 Google 登录或人机校验、严禁打印 `secret.key` 或完整私密 MCP URL。合规提效方式：`recon`/`review` 纯只读 0 弹窗、施工合并为 1–2 次多文件 `safe_patch`、用 `-Acceptance` 服务端验收门替代对话内反复执行命令、若 Gemini Web 官方界面提供“本对话始终允许”类原生选项可由用户按需勾选。
+> **工具审批**：看到 `approval_waiting` 先向用户展示工具、页面可见范围及选项。仅当用户明确授权此任务、此卡的一次操作时，可执行 `gemlatch task approval <任务ID> --allow-once <卡片ID>`；明确拒绝时用 `--deny <卡片ID>`。任何常驻授权留给用户本人处理。批准后继续等待原任务，避免补发。任务已终结、原页归属不明、登录或人机验证时，请保留现场并等待处理。禁止输出凭据。

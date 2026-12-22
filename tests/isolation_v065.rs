@@ -68,6 +68,7 @@ impl Fixture {
                 branch: format!("gemlatch/{task_id}"),
                 base: git(&root, &["rev-parse", "HEAD"]),
                 export_patch_only: patch_only,
+                commit_title: None,
                 cargo_target_dir: None,
                 private_cargo_target: false,
                 pooled_cargo_target: false,
@@ -91,6 +92,81 @@ impl Fixture {
     }
     async fn cleanup(&self) {
         worktree::remove(&self.lease, &self.runtime).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn direct_commit_delivery_reuses_existing_commit_or_creates_one_without_patches() {
+    let title = "fix(交付): 保留隔离提交";
+    for worker_committed in [false, true] {
+        let mut f = Fixture::new(None, false).await;
+        f.lease.isolation.as_mut().unwrap().commit_title = Some(title.into());
+        fs::write(f.isolated().join("text.txt"), "delivered\n").unwrap();
+        let expected = worker_committed.then(|| {
+            git(f.isolated(), &["add", "text.txt"]);
+            git(f.isolated(), &["commit", "-m", title]);
+            git(f.isolated(), &["rev-parse", "HEAD"])
+        });
+        let collect = || async {
+            worktree::collect(&f.lease, &f.runtime, true, &f.redactor())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let result = collect().await;
+        assert_eq!(
+            result.artifact_status.as_deref(),
+            Some("verified_commit"),
+            "{:?}",
+            result.preservation_error
+        );
+        assert!(result.recovery_path.is_none());
+        assert!(result.delivery_patch_path.is_none());
+        let sha = result.commit_sha.unwrap();
+        if let Some(expected) = expected {
+            assert_eq!(sha, expected);
+        }
+        assert_eq!(collect().await.commit_sha.as_deref(), Some(sha.as_str()));
+        f.cleanup().await;
+        assert!(!f.isolated().exists());
+        assert_eq!(git(&f.root, &["show", "-s", "--format=%s", &sha]), title);
+        assert_eq!(
+            git(&f.root, &["show", &format!("{sha}:text.txt")]),
+            "delivered"
+        );
+        assert_eq!(
+            git(
+                &f.root,
+                &[
+                    "rev-parse",
+                    &format!("refs/gemlatch/deliveries/{}", f.lease.task_id)
+                ]
+            ),
+            sha
+        );
+        assert_eq!(
+            fs::read_to_string(f.root.join("text.txt")).unwrap(),
+            "base\n"
+        );
+    }
+}
+
+#[tokio::test]
+async fn direct_commit_delivery_keeps_failed_or_out_of_scope_worktree() {
+    let mut f = Fixture::new(Some("scoped"), false).await;
+    f.lease.isolation.as_mut().unwrap().commit_title = Some("fix(交付): 保留现场".into());
+    fs::write(f.lease.active_root.join("initial.txt"), "approved\n").unwrap();
+    let outside = f.isolated().join("text.txt");
+    fs::write(&outside, "out of scope\n").unwrap();
+    for passed in [false, true] {
+        let result = worktree::collect(&f.lease, &f.runtime, passed, &f.redactor())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.commit_sha.is_none());
+        assert_eq!(result.retained_worktree.as_deref(), Some(f.isolated()));
+        assert!(worktree::remove(&f.lease, &f.runtime).await.is_err());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "out of scope\n");
     }
 }
 
@@ -274,19 +350,36 @@ async fn diverged_history_is_preserved_and_reports_retention() {
 }
 
 #[tokio::test]
-async fn oversized_export_and_write_failure_keep_worktree_and_report_reason() {
-    let f = Fixture::new(None, false).await;
-    fs::write(f.isolated().join("large.txt"), vec![b'x'; 9 * 1024 * 1024]).unwrap();
-    let result = worktree::collect(&f.lease, &f.runtime, false, &f.redactor())
+async fn oversized_export_keeps_complete_private_patch_and_releases_worktree() {
+    let f = Fixture::new(None, true).await;
+    let contents = vec![b'x'; 9 * 1024 * 1024];
+    fs::write(f.isolated().join("large.txt"), &contents).unwrap();
+    let result = worktree::collect(&f.lease, &f.runtime, true, &f.redactor())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(result.artifact_status.as_deref(), Some("worktree_retained"));
-    assert!(result.preservation_error.is_some());
-    assert!(worktree::remove(&f.lease, &f.runtime).await.is_err());
-    fs::remove_file(f.isolated().join("large.txt")).unwrap();
+    assert_eq!(result.artifact_status.as_deref(), Some("verified"));
+    assert!(result.preservation_error.is_none());
+    assert!(!result.patch_applicable);
+    let patch = result.delivery_patch_path.unwrap();
+    assert!(fs::metadata(&patch).unwrap().len() > 8 * 1024 * 1024);
+    git(
+        &f.root,
+        &[
+            "apply",
+            "--binary",
+            gemlatch::sandbox::strip_verbatim_prefix(&patch)
+                .to_str()
+                .unwrap(),
+        ],
+    );
+    assert!(fs::read(f.root.join("large.txt")).unwrap() == contents);
     f.cleanup().await;
+    assert!(!f.isolated().exists());
+}
 
+#[tokio::test]
+async fn export_write_failure_keeps_worktree_and_report_reason() {
     let f = Fixture::new(None, false).await;
     fs::write(f.isolated().join("text.txt"), "changed").unwrap();
     fs::write(f.runtime.reports().join("recovery"), "blocked directory").unwrap();

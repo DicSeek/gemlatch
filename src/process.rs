@@ -3,8 +3,8 @@
 //! Both streams are drained concurrently and continuously, including after the
 //! immediate process exits. The deadline covers waiting *and* pipe EOF. Dropping
 //! this future (including task abort) kills the supervised tree via an RAII guard.
-//! Windows creates the process suspended, assigns a non-breakaway Job Object,
-//! then resumes its initial thread; inability to supervise is an error. Unix
+//! Windows creates the process suspended and without a visible console,
+//! assigns a non-breakaway Job Object, then resumes its initial thread. Unix
 //! uses a new process group (a deliberately daemonizing program can escape it).
 //!
 //! `max_bytes` is a **per-stream raw-byte** retention budget. `HeadTail` keeps
@@ -352,30 +352,6 @@ mod platform {
         }
     }
 
-    fn creation_flags(command: &Command) -> u32 {
-        // Tokio replaces the flags at spawn. Keep cmd attached for chcp.
-        let program = std::path::Path::new(command.as_std().get_program());
-        match program.file_name() {
-            Some(name)
-                if name.eq_ignore_ascii_case("git") || name.eq_ignore_ascii_case("git.exe") =>
-            {
-                CREATE_SUSPENDED | CREATE_NO_WINDOW
-            }
-            _ => CREATE_SUSPENDED,
-        }
-    }
-
-    #[test]
-    fn git_runs_without_console_while_cmd_keeps_its_code_page() {
-        for program in ["git", r"C:\Program Files\Git\cmd\GIT.EXE"] {
-            assert_eq!(
-                creation_flags(&Command::new(program)),
-                CREATE_SUSPENDED | CREATE_NO_WINDOW
-            );
-        }
-        assert_eq!(creation_flags(&Command::new("cmd.exe")), CREATE_SUSPENDED);
-    }
-
     // OwnedHandle's destructor supplies the kill-on-close RAII semantics even
     // on panic, future drop or task abort; the handle is not inheritable.
     pub(super) fn spawn(command: &mut Command) -> io::Result<(Child, TreeGuard)> {
@@ -400,8 +376,9 @@ mod platform {
             return Err(io::Error::last_os_error());
         }
         let guard = TreeGuard { job: Some(job) };
-        // The primary thread must not execute user code before assignment.
-        command.creation_flags(creation_flags(command));
+        // Keep redirected commands in the background even when the gateway
+        // has no console. The primary thread must wait for Job Object assignment.
+        command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
         let child = command.spawn()?;
         let process = child
             .raw_handle()

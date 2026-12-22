@@ -8,8 +8,8 @@ use gemlatch::delegate::{
     BatchCliOptions, DelegateError, DelegateErrorKind, DelegateOptions, DoctorFormat,
     DoctorOptions, OutputFormat, TaskSubmitOptions, emit_error_json, parse_web_model_candidates,
     run_batch_cancel, run_batch_status, run_delegate, run_delegate_batch, run_delegate_worker,
-    run_doctor, run_probe_cdp, run_task_cancel, run_task_status, run_task_submit, run_wait,
-    run_workspace_get, run_workspace_set,
+    run_doctor, run_probe_cdp, run_task_cancel, run_task_models, run_task_status, run_task_submit,
+    run_wait, run_workspace_get, run_workspace_set,
 };
 use gemlatch::exec::AllowlistExecutor;
 use gemlatch::guard::ExecutionGuard;
@@ -19,6 +19,8 @@ use tokio_util::sync::CancellationToken;
 
 #[path = "main/auth.rs"]
 mod auth;
+#[path = "main/browser.rs"]
+mod browser;
 #[path = "main/cli.rs"]
 mod cli;
 #[path = "main/managed.rs"]
@@ -28,6 +30,8 @@ mod server;
 #[cfg(test)]
 #[path = "main/tests.rs"]
 mod tests;
+#[path = "main/visual.rs"]
+mod visual;
 
 use auth::*;
 use cli::*;
@@ -36,6 +40,106 @@ use server::*;
 type AppResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const KEY_LENGTH: usize = 43;
 const MAX_MCP_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+async fn run_chat_delete(args: ChatDeleteArgs) -> i32 {
+    let raw = match (args.chat_id, args.url) {
+        (Some(id), _) => id,
+        (None, Some(url)) => match gemlatch::chat_cleanup::parse_chat_id_from_url(&url) {
+            Some(id) => id,
+            None => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": false,
+                        "deleted": false,
+                        "reason": "invalid_url",
+                        "detail": "expected https://gemini.google.com/app/<id>"
+                    })
+                );
+                return 1;
+            }
+        },
+        (None, None) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": false,
+                    "deleted": false,
+                    "reason": "missing_chat_id",
+                    "detail": "pass --chat-id <id> or --url <gemini chat url>"
+                })
+            );
+            return 1;
+        }
+    };
+    let chat_id = raw.trim().to_owned();
+    if !gemlatch::chat_cleanup::is_valid_chat_id(&chat_id) {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": false,
+                "deleted": false,
+                "chat_id": chat_id,
+                "reason": "invalid_chat_id",
+                "detail": "expected the /app/<id> path segment"
+            })
+        );
+        return 1;
+    }
+    if !args.force {
+        match gemlatch::chat_cleanup::gateway_has_no_active_tasks(args.port).await {
+            Ok(true) => {}
+            Ok(false) => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": false,
+                        "deleted": false,
+                        "chat_id": chat_id,
+                        "reason": "active_task",
+                        "detail": "another delegate task is active; pass --force to override"
+                    })
+                );
+                return 1;
+            }
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": false,
+                        "deleted": false,
+                        "chat_id": chat_id,
+                        "reason": "gateway_unavailable",
+                        "detail": format!("{err}; pass --force to override")
+                    })
+                );
+                return 1;
+            }
+        }
+    }
+    let options = gemlatch::chat_cleanup::DeleteChatOptions {
+        reset_tab_id: args.reset_tab_id,
+    };
+    match gemlatch::chat_cleanup::delete_chat(args.cdp_port, &chat_id, options).await {
+        Ok(result) => {
+            println!("{}", gemlatch::chat_cleanup::result_json(&result));
+            if result.deleted { 0 } else { 1 }
+        }
+        Err(err) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": false,
+                    "deleted": false,
+                    "chat_id": chat_id,
+                    "reason": "delete_failed",
+                    "detail": err
+                })
+            );
+            1
+        }
+    }
+}
 
 fn normalize_key_path(path: &Path) -> PathBuf {
     let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| {
@@ -224,6 +328,7 @@ async fn run(cli: Cli) -> AppResult<()> {
         )])),
         current: shared_tools.clone(),
         task_tools: task_tools.clone(),
+        submit_lock: tokio::sync::Mutex::new(()),
         switch_lock: tokio::sync::Mutex::new(()),
         allowlist_path: allowlist,
         key_file_path: key_file,
@@ -246,6 +351,9 @@ async fn run(cli: Cli) -> AppResult<()> {
             .with_local_port(address.port());
     manager.resume_managed_workspace().await?;
     manager.monitor_managed_tasks(guard.clone(), shutdown.clone());
+    // Self-heal a task space left agent-owned by a crashed gateway; runs after
+    // managed-task recovery so resumed tasks keep the space they hold.
+    gemlatch::ego_release::spawn_startup_check(address.port());
     let router = app(
         server,
         manager,
@@ -291,10 +399,48 @@ async fn run(cli: Cli) -> AppResult<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn main() {
+    // Delegation and cross-review can exceed Windows' default entry stack.
+    match std::thread::Builder::new()
+        .name("gemlatch".into())
+        .stack_size(4 * 1024 * 1024)
+        .spawn(run_main)
+    {
+        Ok(thread) => {
+            if thread.join().is_err() {
+                std::process::exit(1);
+            }
+        }
+        Err(error) => {
+            eprintln!("could not start GemLatch: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn main() {
+    run_main();
+}
+
 #[tokio::main]
-async fn main() {
+async fn run_main() {
     let cli = Cli::parse();
     match cli.command {
+        Some(Commands::Browser {
+            instance_dir,
+            action,
+        }) => {
+            let Some(instance_dir) = instance_dir else {
+                eprintln!("gemlatch browser: --instance-dir is required");
+                std::process::exit(2);
+            };
+            if let Err(error) = browser::run(&instance_dir, action).await {
+                eprintln!("gemlatch browser: {error}");
+                std::process::exit(1);
+            }
+        }
         Some(Commands::Wait {
             task_id,
             port,
@@ -308,10 +454,32 @@ async fn main() {
             std::process::exit(run_wait(port, &task_id, timeout, format).await);
         }
         Some(Commands::DelegateWorker { task_id }) => {
-            std::process::exit(Box::pin(run_delegate_worker(&task_id)).await)
+            #[cfg(windows)]
+            {
+                // A detached cross-review exceeds the Windows entry stack in a debug build.
+                let runtime = tokio::runtime::Handle::current();
+                let result = std::thread::Builder::new()
+                    .stack_size(4 * 1024 * 1024)
+                    .spawn(move || runtime.block_on(run_delegate_worker(&task_id)));
+                let code = match result {
+                    Ok(worker) => worker.join().unwrap_or(1),
+                    Err(error) => {
+                        eprintln!("could not start delegate worker thread: {error}");
+                        1
+                    }
+                };
+                std::process::exit(code);
+            }
+            #[cfg(not(windows))]
+            std::process::exit(Box::pin(run_delegate_worker(&task_id)).await);
         }
         Some(Commands::Delegate(args)) => {
             let args = *args;
+            if args.delete_chat_on_close && !args.new_chat {
+                eprintln!("--delete-chat-on-close requires an explicit --new-chat");
+                std::process::exit(2);
+            }
+            let allow_concurrent = args.allows_concurrent();
             let format = match args.format {
                 CliFormat::Json => OutputFormat::Json,
                 CliFormat::Markdown => OutputFormat::Markdown,
@@ -353,11 +521,12 @@ async fn main() {
                     args.base_ref.as_deref().unwrap_or("HEAD")
                 );
             }
-            let managed = (args.isolate || args.detach).then(|| {
+            let managed = (args.isolate || args.detach || args.delete_chat_on_close).then(|| {
                 gemlatch::runtime_state::ManagedTaskRequest {
                     isolate: args.isolate,
                     base_ref: args.base_ref,
                     export_patch_only: args.export_patch_only,
+                    commit_title: args.commit_title,
                     share_cargo_target: args.share_cargo_target,
                     timeout_sec: args
                         .timeout_sec
@@ -416,6 +585,8 @@ async fn main() {
                 review_timeout_sec: args.review_timeout_sec,
                 fail_on_review_blocker: args.fail_on_review_blocker,
                 persist_session: true,
+                cleanup_after_sec: args.cleanup_after_sec,
+                delete_chat_on_close: args.delete_chat_on_close,
                 batch_id: None,
                 batch_index: None,
                 managed,
@@ -423,8 +594,8 @@ async fn main() {
                 allowed_write_globs: args.allowed_write_globs,
                 forbidden_paths: args.forbidden_paths,
                 lease_owner: None,
-                allow_concurrent: args.concurrent,
-                require_task_id: args.concurrent,
+                allow_concurrent,
+                require_task_id: allow_concurrent,
                 base_head: None,
                 launch_stagger_ms,
                 cancel_token: None,
@@ -486,6 +657,23 @@ async fn main() {
             .await;
             std::process::exit(code);
         }
+        Some(Commands::Chat { action }) => match action {
+            ChatAction::Delete(args) => std::process::exit(run_chat_delete(args).await),
+        },
+        Some(Commands::CleanupChat(args)) => {
+            let code = gemlatch::chat_cleanup::run_cleanup_worker(
+                &args.chat_id,
+                args.delay_sec,
+                args.cdp_port,
+                args.port,
+                args.reset_tab_id.as_deref(),
+                args.session_file.as_deref(),
+                args.session_mtime_secs,
+                args.log_file.as_deref(),
+            )
+            .await;
+            std::process::exit(code);
+        }
         Some(Commands::InstallRule(args)) => {
             let code = run_install_rule(InstallRuleOptions {
                 agent: args.agent,
@@ -504,14 +692,136 @@ async fn main() {
             });
             std::process::exit(code);
         }
+        Some(Commands::EgoRelease(args)) => {
+            if args.slots {
+                match gemlatch::ego_release::page_slots::status(args.port, args.probe).await {
+                    Ok(slots) => println!("{}", serde_json::json!({ "slots": slots })),
+                    Err(error) => {
+                        eprintln!("ego slot listing failed: {error}");
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
+            if let Some(task_id) = args.close_task {
+                match gemlatch::ego_release::recover_task_page(args.port, &task_id).await {
+                    Ok(outcome) => {
+                        let absent =
+                            gemlatch::ego_release::page_slots::reconcile_slot(args.port, &task_id)
+                                .await
+                                .ok();
+                        println!(
+                            "{}",
+                            serde_json::json!({"task_id":task_id,"outcome":outcome,"slot_absent":absent})
+                        );
+                    }
+                    Err(error) => {
+                        eprintln!("ego task page review failed: {error}");
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
+            if let Some(task_id) = args.slot {
+                match gemlatch::ego_release::page_slots::reconcile_slot(args.port, &task_id).await {
+                    Ok(absent) => println!(
+                        "{}",
+                        serde_json::json!({"task_id":task_id,"slot_absent":absent})
+                    ),
+                    Err(error) => {
+                        eprintln!("ego slot review failed: {error}");
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
+            std::process::exit(
+                gemlatch::ego_release::run_release_worker(
+                    args.delay_sec,
+                    args.cdp_port,
+                    args.port,
+                    args.log_file.as_deref(),
+                )
+                .await,
+            );
+        }
         Some(Commands::Task { action }) => {
             let code = match action {
                 TaskAction::ProbeCdp {
                     cdp_port,
                     selectors,
                 } => run_probe_cdp(cdp_port, selectors.as_deref()).await,
+                TaskAction::Quota {
+                    port,
+                    ego_space,
+                    target_id,
+                } => {
+                    gemlatch::delegate::run_task_quota(
+                        port,
+                        ego_space
+                            .as_deref()
+                            .map(|space| (space, target_id.as_deref())),
+                    )
+                    .await
+                }
+                TaskAction::Models {
+                    cdp_port,
+                    tab_url,
+                    selectors,
+                } => run_task_models(cdp_port, tab_url.as_deref(), selectors.as_deref()).await,
+                TaskAction::List { port } => gemlatch::delegate::run_task_list(port).await,
                 TaskAction::Status { port, task_id } => {
                     run_task_status(port, task_id.as_deref()).await
+                }
+                TaskAction::Append {
+                    port,
+                    task_id,
+                    instruction,
+                } => gemlatch::delegate::run_task_append(port, &task_id, &instruction).await,
+                TaskAction::CompareImages {
+                    reference,
+                    actual,
+                    output,
+                    overlay,
+                } => match visual::compare(&reference, &actual, &output, overlay) {
+                    Ok(receipt) => {
+                        println!("{receipt}");
+                        0
+                    }
+                    Err(error) => {
+                        eprintln!("gemlatch task compare-images: {error}");
+                        1
+                    }
+                },
+                TaskAction::VisualCheck {
+                    task_id,
+                    port,
+                    allowlist,
+                    preset,
+                    reference,
+                    actual,
+                    output,
+                    native_only,
+                } => {
+                    match visual::review(
+                        port,
+                        &task_id,
+                        &allowlist,
+                        &preset,
+                        [&reference, &actual, &output],
+                        native_only,
+                    )
+                    .await
+                    {
+                        Ok(receipt) => {
+                            println!("{receipt}");
+                            0
+                        }
+                        Err(error) => {
+                            eprintln!("gemlatch task visual-check: {error}");
+                            1
+                        }
+                    }
                 }
                 TaskAction::Cancel {
                     port,
@@ -523,6 +833,150 @@ async fn main() {
                     batch_id,
                     summary,
                 } => run_batch_status(port, batch_id.as_deref(), summary).await,
+                TaskAction::BatchSubmit {
+                    port,
+                    cdp_port,
+                    batch_file,
+                    idempotency_key,
+                    priority,
+                } => {
+                    gemlatch::delegate::run_batch_submit(
+                        port,
+                        cdp_port,
+                        &batch_file,
+                        idempotency_key.as_deref(),
+                        priority,
+                    )
+                    .await
+                }
+                TaskAction::BatchPause { port, batch_id } => {
+                    gemlatch::delegate::run_batch_control(port, &batch_id, "pause", None).await
+                }
+                TaskAction::BatchResume { port, batch_id } => {
+                    gemlatch::delegate::run_batch_control(port, &batch_id, "resume", None).await
+                }
+                TaskAction::BatchPriority {
+                    port,
+                    batch_id,
+                    priority,
+                } => {
+                    gemlatch::delegate::run_batch_control(
+                        port,
+                        &batch_id,
+                        "priority",
+                        Some(priority),
+                    )
+                    .await
+                }
+                TaskAction::RegisterPatch {
+                    task_id,
+                    port,
+                    patch,
+                    base_tree,
+                    result_tree,
+                } => {
+                    match gemlatch::ego_release::register_patch(
+                        port,
+                        &task_id,
+                        &patch,
+                        &base_tree,
+                        &result_tree,
+                    )
+                    .await
+                    {
+                        Ok(receipt) => {
+                            println!("{receipt}");
+                            0
+                        }
+                        Err(error) => {
+                            eprintln!("gemlatch task register-patch: {error}");
+                            1
+                        }
+                    }
+                }
+                TaskAction::Approval {
+                    task_id,
+                    port,
+                    allow_once,
+                    deny,
+                } => {
+                    let (card, action) = match (allow_once, deny) {
+                        (Some(card), None) => (card, "allow_once"),
+                        (None, Some(card)) => (card, "deny"),
+                        _ => unreachable!("clap requires one approval decision"),
+                    };
+                    let request = serde_json::json!({"card_id":card,"action":action});
+                    match gemlatch::local_http::post_json::<serde_json::Value>(
+                        port,
+                        &format!("/local/tasks/{task_id}/approval"),
+                        &request,
+                        std::time::Duration::from_secs(12),
+                    )
+                    .await
+                    {
+                        Ok(receipt) => {
+                            println!("{receipt}");
+                            if matches!(
+                                receipt["approval"]["outcome"].as_str(),
+                                Some("allow_once_clicked" | "deny_clicked")
+                            ) {
+                                0
+                            } else {
+                                1
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!("gemlatch task approval: {error}");
+                            1
+                        }
+                    }
+                }
+                TaskAction::ResumeAcceptance {
+                    task_id,
+                    port,
+                    summary,
+                } => gemlatch::delegate::run_resume_acceptance(port, &task_id, &summary).await,
+                TaskAction::RecoverReceipt {
+                    port,
+                    cdp_port,
+                    ego_space,
+                    selectors,
+                    task_id,
+                } => {
+                    gemlatch::delegate::run_recover_receipt(
+                        port,
+                        cdp_port,
+                        ego_space,
+                        selectors.as_deref(),
+                        &task_id,
+                    )
+                    .await
+                }
+                TaskAction::Watch {
+                    port,
+                    live_tab,
+                    browser_notifications,
+                    task_id,
+                } => {
+                    if live_tab {
+                        gemlatch::delegate::run_task_watch_live(
+                            port,
+                            &task_id,
+                            browser_notifications,
+                        )
+                        .await
+                    } else {
+                        gemlatch::delegate::run_task_watch(port, &task_id).await
+                    }
+                }
+                TaskAction::Notify {
+                    port,
+                    callback,
+                    task_id,
+                } => gemlatch::delegate::run_task_notify(port, &task_id, &callback).await,
+                TaskAction::NotificationAccess => {
+                    gemlatch::delegate::request_desktop_notification_access().await
+                }
                 TaskAction::BatchCancel {
                     port,
                     batch_id,

@@ -281,6 +281,8 @@ pub struct BatchTaskItem {
     pub base_ref: Option<String>,
     #[serde(default)]
     pub export_patch_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_title: Option<String>,
     #[serde(default)]
     pub share_cargo_target: Option<bool>,
     #[serde(default, alias = "allowed_write_globs")]
@@ -297,6 +299,10 @@ pub struct BatchTaskItem {
     pub auto_context: Option<bool>,
     #[serde(default)]
     pub estimated_duration_ms: Option<u64>,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub ego_space: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -564,6 +570,10 @@ pub struct BatchItemCompact {
     pub artifact_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_worktree: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_claimed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formal_receipt: Option<bool>,
     #[serde(default, skip_serializing_if = "TaskMetrics::is_zero")]
     pub metrics: TaskMetrics,
 }
@@ -1227,6 +1237,15 @@ pub(super) fn validate_and_plan_manifest(
                 .export_patch_only
                 .or(manifest.defaults.export_patch_only)
                 .unwrap_or(false);
+        if let Some(title) = &item.commit_title {
+            if !isolate_effective || export_patch_only {
+                return Err(format!(
+                    "task {label}: commit_title requires an isolated write task without patch-only export"
+                ));
+            }
+            super::worktree::validate_commit_title(title)
+                .map_err(|error| format!("task {label}: {error}"))?;
+        }
         let share_cargo_target = cli_share_cargo_target
             || item
                 .share_cargo_target
@@ -1266,6 +1285,13 @@ pub(super) fn validate_and_plan_manifest(
         item.auto_context = Some(auto_context);
 
         let mut inlined_item = item.clone();
+        if let Some(space) = &item.ego_space {
+            let space = space.trim();
+            if space.is_empty() || space.len() > 120 || space.chars().any(char::is_control) {
+                return Err(format!("task {label} has an invalid ego_space"));
+            }
+            inlined_item.ego_space = Some(space.to_owned());
+        }
         inlined_item.id = Some(label.clone());
         inlined_item.prompt = Some(prompt.clone());
         inlined_item.task_file = None;
@@ -1617,6 +1643,7 @@ async fn persist_checkpoint(
     checkpoint.revision = resp["revision"].as_u64().ok_or_else(|| {
         LocalHttpError::Protocol("gateway did not acknowledge checkpoint revision".into())
     })?;
+    checkpoint.pause_requested = resp["pause_requested"].as_bool().unwrap_or(false);
     if resp["status"] == "cancelled" {
         checkpoint.status = "cancelled".into();
         checkpoint.paused_reason = None;
@@ -1662,6 +1689,8 @@ fn item_from_report(
             .and_then(|i| i.retained_worktree.as_ref())
             .map(|p| strip_verbatim_prefix(p).display().to_string()),
         metrics: rep.metrics.clone(),
+        worker_claimed_at: rep.worker_claimed_at.clone(),
+        formal_receipt: rep.formal_receipt,
     }
 }
 
@@ -1694,6 +1723,8 @@ fn item_from_error(
         send_phase: err.send_phase.clone(),
         artifact_status: None,
         retained_worktree: None,
+        worker_claimed_at: None,
+        formal_receipt: None,
         metrics: TaskMetrics {
             total_ms: duration_ms,
             ..Default::default()
@@ -1721,6 +1752,8 @@ fn skipped_item(id: String, index: usize, reason: String) -> BatchItemCompact {
         send_phase: None,
         artifact_status: None,
         retained_worktree: None,
+        worker_claimed_at: None,
+        formal_receipt: None,
         metrics: TaskMetrics::default(),
     }
 }
@@ -1760,6 +1793,8 @@ fn compact_from_checkpoint_item(cp: &BatchCheckpointItem) -> BatchItemCompact {
             .as_ref()
             .map(|p| strip_verbatim_prefix(p).display().to_string()),
         metrics: cp.metrics.clone(),
+        worker_claimed_at: cp.worker_claimed_at.clone(),
+        formal_receipt: cp.formal_receipt,
     }
 }
 
@@ -1781,6 +1816,8 @@ fn update_checkpoint_item_from_compact(
     cp.target_id = compact.target_id.clone();
     cp.isolation_branch = compact.isolation_branch.clone();
     cp.commit_sha = compact.commit_sha.clone();
+    cp.worker_claimed_at.clone_from(&compact.worker_claimed_at);
+    cp.formal_receipt = compact.formal_receipt;
     cp.retained_worktree =
         retained_worktree_path.or_else(|| compact.retained_worktree.as_ref().map(PathBuf::from));
     cp.artifact_status = compact.artifact_status.clone();
@@ -1884,6 +1921,7 @@ fn build_item_delegate_options(
                     isolate: true,
                     base_ref: pinned_base_head.map(str::to_owned),
                     export_patch_only: task.export_patch_only,
+                    commit_title: task.item.commit_title.clone(),
                     share_cargo_target: task.share_cargo_target,
                     timeout_sec: managed_timeout,
                     worker_pid: Some(std::process::id()),
@@ -1979,6 +2017,8 @@ fn build_item_delegate_options(
             .or(plan.defaults.fail_on_review_blocker)
             .unwrap_or(false),
         persist_session: true,
+        cleanup_after_sec: 0,
+        delete_chat_on_close: false,
         batch_id: Some(plan.batch_id.clone()),
         batch_index: Some(task.index),
         allowed_write_globs,
@@ -2043,13 +2083,32 @@ async fn reconcile_resume_checkpoint(
             {
                 Ok(env) => {
                     if env.task.status.is_terminal() {
-                        use crate::task_bus::TaskStatus;
-                        let blocked_before_send = cp_item.send_phase == "not_sent"
-                            && matches!(cp_item.status.as_str(), "needs_human" | "rate_limited")
+                        use crate::task_bus::{DispatchPhase, TaskStatus};
+                        let blocked_before_send = env.task.claimed_at.is_none()
+                            && env.mcp_heartbeat.total_calls_for_task == 0
+                            && cp_item.send_phase == "not_sent"
                             && matches!(
-                                env.task.status,
-                                TaskStatus::NeedsHuman | TaskStatus::RateLimited
+                                cp_item.status.as_str(),
+                                "preparing"
+                                    | "needs_human"
+                                    | "rate_limited"
+                                    | "cdp_unavailable"
+                                    | "workspace_conflict"
+                                    | "gateway_unreachable"
                             )
+                            && (env.task.dispatch_phase == Some(DispatchPhase::NotSent)
+                                || (matches!(
+                                    env.task.status,
+                                    TaskStatus::NeedsHuman | TaskStatus::RateLimited
+                                ) && matches!(
+                                    env.task.dispatch_phase,
+                                    None | Some(DispatchPhase::Preparing)
+                                )))
+                            && env
+                                .task
+                                .report
+                                .as_ref()
+                                .is_none_or(|report| report.formal_receipt != Some(true))
                             && env.delegate_report.as_ref().is_none_or(|report| {
                                 report.send_phase.as_deref() == Some("not_sent")
                                     && report
@@ -2057,9 +2116,7 @@ async fn reconcile_resume_checkpoint(
                                         .as_ref()
                                         .is_none_or(|iso| iso.retained_worktree.is_none())
                             });
-                        if blocked_before_send
-                            || (was_preparing_not_sent && env.task.status == TaskStatus::Cancelled)
-                        {
+                        if blocked_before_send {
                             *cp_item = BatchCheckpointItem {
                                 id: task.id.clone(),
                                 index: task.index,
@@ -2130,7 +2187,7 @@ async fn reconcile_resume_checkpoint(
 
         let safe_to_requeue = matches!(
             cp_item.status.as_str(),
-            "queued" | "skipped" | "paused" | "preparing"
+            "queued" | "skipped" | "paused" | "preparing" | "rate_limited"
         ) && cp_item.send_phase == "not_sent"
             && cp_item.task_id.is_none();
         if safe_to_requeue {
@@ -2149,6 +2206,7 @@ async fn reconcile_resume_checkpoint(
 pub(super) fn report_from_envelope(env: &TaskEnvelope) -> DelegateReport {
     if let Some(report) = env.delegate_report.as_ref() {
         let mut report = report.clone();
+        report.reconcile_task(&env.task);
         copy_heartbeat_metrics(&mut report, &env.mcp_heartbeat);
         return report;
     }
@@ -2329,7 +2387,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
         if cp.paused_reason.as_deref() == Some("rate_limited")
             && let Ok(cooldowns) = get_json::<BTreeMap<String, u64>>(
                 cli.port,
-                "/local/models/cooldowns",
+                &crate::runtime_state::quota_cooldowns_path(),
                 Duration::from_secs(4),
             )
             .await
@@ -2510,7 +2568,13 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                 &cli,
                 DelegateError::new(
                     DelegateErrorKind::WorkspaceConflict,
-                    "gateway workspace differs from the batch workspace",
+                    format!(
+                        "gateway workspace differs from the batch workspace (requested: {}; gateway: {}). Group write tasks by canonical worktree, and use a gateway already attached to each group. For independent worktrees, use separate authorized concurrent isolated delegates.",
+                        original.display(),
+                        health_canonical
+                            .as_deref()
+                            .map_or_else(|| "unknown".into(), |path| path.display().to_string()),
+                    ),
                 ),
             );
         }
@@ -2545,7 +2609,15 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                     &cli,
                     DelegateError::new(
                         DelegateErrorKind::WorkspaceConflict,
-                        "gateway workspace differs from the batch workspace",
+                        format!(
+                            "gateway workspace differs from task '{}' workspace (requested: {}; gateway: {}). Group write tasks by canonical worktree, and use a gateway already attached to each group. For independent worktrees, use separate authorized concurrent isolated delegates.",
+                            task.id,
+                            resolved.display(),
+                            health_canonical.as_deref().map_or_else(
+                                || "unknown".into(),
+                                |path| path.display().to_string()
+                            ),
+                        ),
                     ),
                 );
             }
@@ -2706,6 +2778,9 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
         }
 
         loop {
+            if checkpoint.pause_requested && !cancelled_by_user {
+                paused_reason.get_or_insert_with(|| "user_paused".into());
+            }
             // Propagate dependency failures to pending tasks (fixed-point for chains).
             let mut propagated = true;
             while propagated {
@@ -2762,6 +2837,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                     candidates.push(idx);
                 }
                 order_ready_candidates(&mut candidates, &estimates, &dependents);
+                candidates.sort_by_key(|&idx| std::cmp::Reverse(plan.tasks[idx].item.priority));
                 let mut ready = Vec::with_capacity(slots);
                 for idx in candidates {
                     if ready.len() == slots {
@@ -2793,6 +2869,11 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                         Ok(_) if checkpoint.status == "cancelled" => {
                             cancelled_by_user = true;
                             cancel_token.cancel();
+                            ready.clear();
+                        }
+                        Ok(path) if checkpoint.pause_requested => {
+                            checkpoint_path = path;
+                            paused_reason.get_or_insert_with(|| "user_paused".into());
                             ready.clear();
                         }
                         Ok(path) => checkpoint_path = path,
@@ -2836,22 +2917,44 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                     item_opts.dispatch_paused = Some(dispatch_paused.clone());
                     let is_managed = item_opts.managed.is_some();
                     let queue_wait_ms = started.elapsed().as_millis() as u64;
-                    join_set.spawn(async move {
-                        let item_started = Instant::now();
-                        let outcome = if is_managed {
-                            Box::pin(run_managed_foreground(item_opts)).await
-                        } else {
-                            Box::pin(execute_delegate_internal(item_opts)).await
-                        };
-                        WorkerJoinOutput {
-                            idx,
-                            outcome,
-                            elapsed_ms: item_started.elapsed().as_millis() as u64,
-                            queue_wait_ms,
-                            prompt_truncated_bytes,
-                            model_source,
-                        }
-                    });
+                    let ego_space = task
+                        .item
+                        .ego_space
+                        .as_deref()
+                        .map(str::trim)
+                        .map(str::to_owned);
+                    join_set.spawn(crate::ego_bridge::TASK_EGO_SPACE.scope(
+                        ego_space,
+                        async move {
+                            let item_started = Instant::now();
+                            let (port, cdp_port) = (item_opts.port, item_opts.cdp_port);
+                            let mut outcome = if is_managed {
+                                Box::pin(run_managed_foreground(item_opts)).await
+                            } else {
+                                Box::pin(execute_delegate_internal(item_opts)).await
+                            };
+                            let report_path = if let Ok(report) = &mut outcome {
+                                super::watchdog::cleanup_finished_ego_page(port, report).await;
+                                report.report_path.as_deref()
+                            } else {
+                                None
+                            };
+                            crate::ego_release::maybe_schedule_after_delegate(
+                                port,
+                                cdp_port,
+                                report_path,
+                            )
+                            .await;
+                            WorkerJoinOutput {
+                                idx,
+                                outcome,
+                                elapsed_ms: item_started.elapsed().as_millis() as u64,
+                                queue_wait_ms,
+                                prompt_truncated_bytes,
+                                model_source,
+                            }
+                        },
+                    ));
                 }
             }
 
@@ -3033,6 +3136,12 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
     let skipped = items_out.iter().filter(|i| i.status == "skipped").count();
     let failed = total.saturating_sub(succeeded + skipped);
     let mut batch_exit_code = aggregate_batch_exit_code(&error_codes);
+    if batch_exit_code == EXIT_COMPLETED
+        && skipped > 0
+        && paused_reason.as_deref() == Some("user_paused")
+    {
+        batch_exit_code = EXIT_NEEDS_HUMAN;
+    }
     let batch_status = if cancelled_by_user {
         "cancelled".to_owned()
     } else if batch_exit_code == EXIT_COMPLETED && skipped == 0 {

@@ -44,6 +44,8 @@ pub struct FullDelegateReport {
     pub acceptance_summary: Vec<String>,
     #[serde(default)]
     pub acceptance_history: Vec<AcceptanceAttempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cleanup_patch: Option<crate::ego_release::DeliveryPatch>,
     pub summary: String,
     pub changed_files: Vec<String>,
     pub verification: Option<String>,
@@ -79,12 +81,21 @@ pub struct FullDelegateReport {
     pub target_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_claimed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_claimed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formal_receipt: Option<bool>,
     #[serde(default)]
     pub metrics: TaskMetrics,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct DelegateReport {
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub ego_cleanup: Option<super::watchdog::EgoPageCleanup>,
     pub task_id: String,
     pub status: TaskStatus,
     pub exit_code: i32,
@@ -106,6 +117,9 @@ pub struct DelegateReport {
     pub acceptance_attempts: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub acceptance_summary: Vec<String>,
+    #[doc(hidden)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_patch: Option<crate::ego_release::DeliveryPatch>,
     pub summary: String,
     pub changed_files: Vec<String>,
     pub git_diff_stat: String,
@@ -139,6 +153,12 @@ pub struct DelegateReport {
     pub target_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_claimed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_claimed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formal_receipt: Option<bool>,
     #[serde(default)]
     pub metrics: TaskMetrics,
 }
@@ -168,6 +188,28 @@ impl DelegateReport {
             self.retry_after_sec = None;
         }
         self.status = task.status;
+        if self.target_id.is_none() {
+            self.target_id = task
+                .browser_recovery
+                .as_ref()
+                .and_then(|binding| binding.target_id.clone());
+        }
+        if self.chat_url.is_none() {
+            self.chat_url.clone_from(&task.recovered_chat_url);
+        }
+        if self.send_phase.is_none() {
+            self.send_phase = task.dispatch_phase.and_then(|phase| match phase {
+                crate::task_bus::DispatchPhase::Sent => Some("sent".into()),
+                crate::task_bus::DispatchPhase::NotSent => Some("not_sent".into()),
+                crate::task_bus::DispatchPhase::Sending
+                | crate::task_bus::DispatchPhase::SendStateUnknown => {
+                    Some("send_state_unknown".into())
+                }
+                crate::task_bus::DispatchPhase::Preparing => None,
+            });
+        }
+        self.worker_claimed = Some(task.claimed_at.is_some());
+        self.worker_claimed_at.clone_from(&task.claimed_at);
         let review_rejected = task.status == TaskStatus::Completed
             && self.review.is_some()
             && matches!(
@@ -189,6 +231,7 @@ impl DelegateReport {
         });
         self.acceptance_summary = format_acceptance_summary(&task.acceptance_history);
         if let Some(saved) = &task.report {
+            self.formal_receipt = saved.formal_receipt;
             if changed || self.summary.is_empty() {
                 self.summary.clone_from(&saved.summary);
             }
@@ -324,7 +367,7 @@ pub(super) async fn build_final_report(
             blockers: rep.map(|r| r.blockers.clone()).unwrap_or_default(),
             web_reply_excerpt,
             action_required,
-            allow_compact_excerpt: raw_summary_empty,
+            allow_compact_excerpt: raw_summary_empty || status == TaskStatus::CompletedUnreported,
         },
     )
     .report
@@ -462,6 +505,11 @@ pub(super) fn assemble_and_persist_reports(
     let web_model = ctx.web_meta.web_model.as_deref().map(safe);
     let target_id = ctx.web_meta.target_id.as_deref().map(safe);
     let send_phase = ctx.web_meta.send_phase.as_deref().map(safe);
+    let worker_claimed = ctx.envelope.map(|env| env.task.claimed_at.is_some());
+    let worker_claimed_at = ctx.envelope.and_then(|env| env.task.claimed_at.clone());
+    let formal_receipt = ctx
+        .envelope
+        .and_then(|env| env.task.report.as_ref()?.formal_receipt);
     let requested_models = ctx
         .requested_models
         .iter()
@@ -506,6 +554,9 @@ pub(super) fn assemble_and_persist_reports(
         prompt_truncated_bytes: ctx.web_meta.prompt_truncated_bytes,
         target_id: target_id.clone(),
         send_phase: send_phase.clone(),
+        worker_claimed,
+        worker_claimed_at: worker_claimed_at.clone(),
+        formal_receipt,
         metrics: metrics.clone(),
         ..Default::default()
     };
@@ -567,6 +618,9 @@ pub(super) fn assemble_and_persist_reports(
         prompt_truncated_bytes: ctx.web_meta.prompt_truncated_bytes,
         target_id,
         send_phase,
+        worker_claimed,
+        worker_claimed_at,
+        formal_receipt,
         metrics,
         ..Default::default()
     };
@@ -624,6 +678,9 @@ pub fn update_managed_full_report(path: &Path, compact: &DelegateReport) -> io::
     full.metrics = compact.metrics.clone();
     full.model_source.clone_from(&compact.model_source);
     full.prompt_truncated_bytes = compact.prompt_truncated_bytes;
+    if compact.chat_url.is_some() {
+        full.chat_url.clone_from(&compact.chat_url);
+    }
     if compact.target_id.is_some() {
         full.target_id.clone_from(&compact.target_id);
     }
@@ -637,6 +694,12 @@ pub fn update_managed_full_report(path: &Path, compact: &DelegateReport) -> io::
         full.risk_points.clone_from(&compact.risk_points);
         full.blockers.clone_from(&compact.blockers);
     }
+    full.worker_claimed = compact.worker_claimed.or(full.worker_claimed);
+    if compact.worker_claimed_at.is_some() {
+        full.worker_claimed_at
+            .clone_from(&compact.worker_claimed_at);
+    }
+    full.formal_receipt = compact.formal_receipt.or(full.formal_receipt);
     full.acceptance_passed = compact.acceptance_passed;
     full.acceptance_attempts = compact.acceptance_attempts;
     full.exit_code = compact.exit_code;
@@ -645,6 +708,9 @@ pub fn update_managed_full_report(path: &Path, compact: &DelegateReport) -> io::
     full.action_required = compact.action_required.clone();
     full.review = compact.review.clone();
     full.isolation = compact.isolation.clone();
+    if compact.cleanup_patch.is_some() {
+        full.cleanup_patch.clone_from(&compact.cleanup_patch);
+    }
     full.retry_after_sec = compact.retry_after_sec;
     write_full_report(&mut full, path)
 }
@@ -879,6 +945,7 @@ fn recovery_fallback(report: &DelegateReport, max_bytes: usize) -> Option<String
             "delivery_patch_path": isolation.delivery_patch_path,
             "recovery_sha256": isolation.recovery_sha256,
             "delivery_tree": isolation.delivery_tree,
+            "commit_sha": isolation.commit_sha,
             "merge_command": isolation.merge_command,
             "patch_applicable": isolation.patch_applicable,
             "preservation_error": isolation.preservation_error.as_ref().map(|reason| truncate_utf8(reason, 256, "…")),
@@ -972,6 +1039,9 @@ fn append_isolation_markdown(out: &mut String, isolation: &crate::runtime_state:
         "- **Isolation branch**: `{}`\n",
         isolation.isolation_branch
     ));
+    if let Some(commit) = &isolation.commit_sha {
+        out.push_str(&format!("- **Delivery commit**: `{commit}`\n"));
+    }
     if let Some(command) = &isolation.merge_command {
         out.push_str(&format!("- **Merge command**: `{command}`\n"));
     }
@@ -1011,12 +1081,26 @@ pub(super) fn emit_report(report: &DelegateReport, format: OutputFormat, max_std
             if let Some(retry) = report.retry_after_sec {
                 out.push_str(&format!("- **Retry after** {retry}s\n"));
             }
+            if let Some(phase) = report.send_phase.as_deref() {
+                let receipt = match phase {
+                    "sent" => "confirmed",
+                    "not_sent" => "not sent",
+                    _ => "unconfirmed",
+                };
+                out.push_str(&format!("- **Page receipt**: {receipt}\n"));
+            }
+            if let Some(claimed) = report.worker_claimed {
+                let claim = if claimed { "claimed" } else { "unclaimed" };
+                out.push_str(&format!("- **Gemini task claim**: {claim}\n"));
+            }
             if let Some(passed) = report.acceptance_passed {
                 out.push_str(&format!(
                     "- **Acceptance**: {} (attempts: {})\n",
                     if passed { "PASS" } else { "FAIL" },
                     report.acceptance_attempts
                 ));
+            } else {
+                out.push_str("- **Acceptance**: no result\n");
             }
             if let Some(url) = &report.chat_url {
                 out.push_str(&format!("- **Chat**: {url}\n"));

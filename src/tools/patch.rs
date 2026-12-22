@@ -18,7 +18,7 @@ use crate::write_fence::{WriteFence, normalize_relative};
 
 impl AgentTools {
     pub async fn safe_patch(&self, args: SafePatchArgs, cancel: CancellationToken) -> String {
-        self.bounded_mutation_text(self.safe_patch_inner(args, cancel, false).await)
+        self.bounded_mutation_text(self.safe_patch_inner(args, cancel, false, None).await)
             .text
     }
 
@@ -27,9 +27,10 @@ impl AgentTools {
         args: SafePatchArgs,
         cancel: CancellationToken,
         lead_main_repo: bool,
+        task_id: Option<&str>,
     ) -> ToolResult<ToolText> {
         let _operation = self.mutation.lock().await;
-        self.check_mutation_with_lead(lead_main_repo)?;
+        self.check_mutation_with_lead(lead_main_repo, task_id)?;
         if cancel.is_cancelled() {
             return Err(problem("patch cancelled; no files changed"));
         }
@@ -38,12 +39,13 @@ impl AgentTools {
         }
         // No await inside preflight/commit: dropping a cancelled MCP future
         // cannot strand a partially applied batch between rename operations.
-        let task_fence = if lead_main_repo && self.bound_task_id.is_none() {
+        let task_id = self.bound_task_id.as_deref().or(task_id);
+        let task_fence = if lead_main_repo && task_id.is_none() {
             None
         } else {
             self.task_bus
                 .as_ref()
-                .map(|bus| match self.bound_task_id.as_deref() {
+                .map(|bus| match task_id {
                     Some(id) => bus.write_fence_for_task(id),
                     None => bus.active_write_fence(),
                 })
@@ -486,15 +488,18 @@ impl AgentTools {
     }
 
     pub async fn rollback_last(&self, args: RollbackLastArgs) -> String {
-        self.rollback_last_with_lead(args, false).await
+        self.rollback_last_with_lead(args, false, None).await
     }
 
     pub(super) async fn rollback_last_with_lead(
         &self,
         args: RollbackLastArgs,
         lead_main_repo: bool,
+        task_id: Option<&str>,
     ) -> String {
-        let output = self.rollback_last_inner(args, lead_main_repo).await;
+        let output = self
+            .rollback_last_inner(args, lead_main_repo, task_id)
+            .await;
         let output = output.map(|text| self.redactor.redact(TextKind::Source, &text));
         bounded(output)
     }
@@ -503,9 +508,10 @@ impl AgentTools {
         &self,
         args: RollbackLastArgs,
         lead_main_repo: bool,
+        task_id: Option<&str>,
     ) -> ToolResult<String> {
         let _operation = self.mutation.lock().await;
-        self.check_mutation_for_restore_with_lead(lead_main_repo)?;
+        self.check_mutation_for_restore_with_lead(lead_main_repo, task_id)?;
         let id = match args.snapshot_id {
             Some(id) => id,
             None => self.snapshots.most_recent_id()?,

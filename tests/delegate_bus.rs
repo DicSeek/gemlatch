@@ -486,6 +486,7 @@ fn local_tasks_are_protected_by_local_only_and_support_full_lifecycle() {
     assert_eq!(wait_status, 200);
     let waited: Value = serde_json::from_str(&wait_body).unwrap();
     assert_eq!(waited["task"]["status"], "completed");
+    assert_eq!(waited["task"]["report"]["formal_receipt"], true);
     assert_eq!(
         waited["task"]["report"]["summary"],
         "Implemented successfully"
@@ -522,6 +523,57 @@ fn local_tasks_are_protected_by_local_only_and_support_full_lifecycle() {
     )
     .unwrap();
     assert_eq!(sc, 200);
+}
+
+#[test]
+fn formal_completion_receipt_can_record_an_agent_blocker() {
+    let srv = TestServer::spawn(true, false);
+    let (status, body) = http_request(
+        srv.port,
+        "POST",
+        "/local/tasks",
+        &[("Content-Type", "application/json")],
+        Some(r#"{"prompt":"Inspect the fixture repository"}"#),
+    )
+    .unwrap();
+    assert_eq!(status, 200);
+    let submitted: Value = serde_json::from_str(&body).unwrap();
+    let id = submitted["task_id"].as_str().unwrap();
+    let send_receipt = || {
+        srv.rpc("tools/call", Some(json!({
+        "name": "report_task_done",
+        "arguments": {
+            "task_id": id, "status": "completed",
+            "summary": "No result available — get_pending_task and repository tools were not accessible in the previous turn."
+        }
+    })))
+    };
+    let claim = srv.rpc(
+        "tools/call",
+        Some(json!({
+            "name": "get_pending_task", "arguments": {"task_id": id}
+        })),
+    );
+    assert!(
+        claim["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(r#""has_task":true"#)
+    );
+    for _ in 0..2 {
+        let response = send_receipt();
+        assert!(
+            response.get("error").is_none() && response["result"]["isError"] != true,
+            "{response}"
+        );
+    }
+    let (_, body) =
+        http_request(srv.port, "GET", &format!("/local/tasks/{id}"), &[], None).unwrap();
+    let envelope: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(envelope["task"]["status"], "failed");
+    assert_eq!(envelope["task"]["report"]["formal_receipt"], true);
+    assert!(envelope["task"]["claimed_at"].is_string());
+    assert!(envelope["mcp_heartbeat"]["first_successful_business_tool_at"].is_null());
 }
 
 #[test]

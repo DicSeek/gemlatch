@@ -71,6 +71,8 @@ EOF
 2. **Use `-CrossReview` for high-risk changes**: Prefer `--cross-review --fail-on-review-blocker` to have a second read-only session inspect the diff instead of reading large diffs in the orchestrator.
 3. **2-round circuit breaker**: Cap rework for any subtask at `2` rounds; if round 2 still fails acceptance, stop delegating and finish locally.
 
+For ego cleanup, confirm the original task is terminal and its receipt and report or patch are saved. Close only pages created for that task. Keep user-controlled pages and conversations still generating, being verified, or awaiting continuation.
+
 ## 5. Exit Codes, Quota Protection & Allow Card Red Lines
 
 | Exit Code | Status | Action |
@@ -92,4 +94,4 @@ EOF
 
 > **Exit Code `10` Stop-and-Notify Rule**: If dispatch returns exit code `10` (`gateway_unreachable` or `delegate_disabled`), **never fall back to executing heavy reading or multi-file edits on the host agent**; stop immediately and ask the user to start the Mode 2 gateway (`start-delegate.bat` or `scripts/start.ps1 -EnableDelegate`).
 >
-> **Allow Card & Security Red Lines**: **Never auto-click or bypass Allow/Deny cards**, never bypass Google login or captcha prompts, and never print `secret.key` or full private MCP URLs. Compliant efficiency practices: keep `recon`/`review` read-only (0 popups), batch writes into 1–2 multi-file `safe_patch` calls, fold tests into `-Acceptance` server-side gates, and optionally use Gemini Web's native per-conversation allow toggle if offered in the UI.
+> **Tool approval**: On `approval_waiting`, show the user the tool, the visible scope, and the displayed choices. For explicit authorization for this task and this card only, run `gemlatch task approval <task-id> --allow-once <card-id>`. For an explicit denial, use `--deny <card-id>`. Leave persistent authorization to the user. Continue watching the original task without sending again. Preserve the conversation if the task has ended, the page cannot be confirmed, or login or bot verification has appeared. Keep credentials out of output.

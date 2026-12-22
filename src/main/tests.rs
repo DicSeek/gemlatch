@@ -6,6 +6,38 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use tempfile::tempdir;
 
+#[test]
+fn new_read_only_delegation_defaults_to_parallel_admission() {
+    for (flags, expected) in [
+        (&["--template", "recon"][..], true),
+        (&["--template", "review"][..], true),
+        (&["--template", "recon", "--serial"][..], false),
+        (&["--template", "recon", "--continue"][..], false),
+        (
+            &[
+                "--template",
+                "review",
+                "--tab-url",
+                "https://gemini.google.com/app/qa",
+            ][..],
+            false,
+        ),
+        (&["--template", "recon", "--force"][..], false),
+        (&["--template", "build"][..], false),
+        (
+            &["--template", "build", "--isolate", "--concurrent"][..],
+            true,
+        ),
+    ] {
+        let command = ["gemlatch", "delegate", "--prompt", "test"];
+        let cli = Cli::try_parse_from(command.into_iter().chain(flags.iter().copied())).unwrap();
+        let Some(Commands::Delegate(args)) = cli.command else {
+            panic!("expected delegate command");
+        };
+        assert_eq!(args.allows_concurrent(), expected, "{flags:?}");
+    }
+}
+
 #[tokio::test]
 async fn explicit_empty_root_reaches_exit_one_validation() {
     let cli = Cli::try_parse_from(["gemlatch", "--root", ""]).unwrap();
@@ -169,7 +201,7 @@ fn task_reasoning_selects_task_mode_models_and_conflicts_with_web_model() {
     assert_eq!(reasoning.web_model(), "Neon");
     assert_eq!(
         gemlatch::delegate::TaskReasoning::Everyday.web_model(),
-        "Hydrogen"
+        "Helium"
     );
 
     let conflict = Cli::try_parse_from([
@@ -202,13 +234,28 @@ fn delegate_concurrent_flag_parsing_and_conflicts() {
     };
     assert!(args.concurrent);
 
-    for conflicting_flag in [
-        vec!["--force"],
-        vec!["--continue"],
-        vec!["--tab-url", "https://gemini.google.com/app/abc123"],
-    ] {
+    let pinned = Cli::try_parse_from([
+        "gemlatch",
+        "delegate",
+        "--prompt",
+        "task",
+        "--concurrent",
+        "--tab-url",
+        "https://gemini.google.com/app/abc123",
+    ])
+    .unwrap();
+    let Some(Commands::Delegate(args)) = pinned.command else {
+        panic!("expected delegate command");
+    };
+    assert!(args.concurrent);
+    assert_eq!(
+        args.tab_url.as_deref(),
+        Some("https://gemini.google.com/app/abc123")
+    );
+
+    for conflicting_flag in ["--force", "--continue"] {
         let mut argv = vec!["gemlatch", "delegate", "--prompt", "task", "--concurrent"];
-        argv.extend(conflicting_flag);
+        argv.push(conflicting_flag);
         assert!(
             Cli::try_parse_from(argv).is_err(),
             "expected --concurrent conflict"
@@ -300,6 +347,7 @@ async fn http_auth_body_limit_and_local_isolation_enforce_policies() {
         workspace_lock: std::sync::Mutex::new(std::collections::HashMap::new()),
         current: shared.clone(),
         task_tools: task_tools.clone(),
+        submit_lock: tokio::sync::Mutex::new(()),
         switch_lock: tokio::sync::Mutex::new(()),
         allowlist_path: allowlist,
         key_file_path: key_file,
@@ -536,6 +584,7 @@ async fn workspace_hot_switch_preserves_cli_read_roots_and_read_image_flags() {
         workspace_lock: std::sync::Mutex::new(std::collections::HashMap::new()),
         current: shared,
         task_tools: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+        submit_lock: tokio::sync::Mutex::new(()),
         switch_lock: tokio::sync::Mutex::new(()),
         allowlist_path: allowlist,
         key_file_path: key_file,
@@ -686,6 +735,7 @@ async fn web_lead_default_off_returns_404_empty_body() {
         workspace_lock: std::sync::Mutex::new(std::collections::HashMap::new()),
         current: shared.clone(),
         task_tools: task_tools.clone(),
+        submit_lock: tokio::sync::Mutex::new(()),
         switch_lock: tokio::sync::Mutex::new(()),
         allowlist_path: allowlist,
         key_file_path: key_file,
@@ -782,6 +832,7 @@ async fn web_lead_auth_isolation_and_health_fields() {
         workspace_lock: std::sync::Mutex::new(std::collections::HashMap::new()),
         current: shared.clone(),
         task_tools: task_tools.clone(),
+        submit_lock: tokio::sync::Mutex::new(()),
         switch_lock: tokio::sync::Mutex::new(()),
         allowlist_path: allowlist,
         key_file_path: key_file,
@@ -1004,6 +1055,7 @@ async fn workspace_switch_preserves_dual_key_redaction_and_rejects_lead_key_insi
         workspace_lock: std::sync::Mutex::new(std::collections::HashMap::new()),
         current: shared,
         task_tools: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+        submit_lock: tokio::sync::Mutex::new(()),
         switch_lock: tokio::sync::Mutex::new(()),
         allowlist_path: allowlist,
         key_file_path: key_file,
@@ -1052,6 +1104,7 @@ async fn workspace_switch_preserves_dual_key_redaction_and_rejects_lead_key_insi
         workspace_lock: std::sync::Mutex::new(std::collections::HashMap::new()),
         current: Arc::new(std::sync::RwLock::new(Arc::new(unrestricted_tools))),
         task_tools: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+        submit_lock: tokio::sync::Mutex::new(()),
         switch_lock: tokio::sync::Mutex::new(()),
         allowlist_path: manager.allowlist_path.clone(),
         key_file_path: manager.key_file_path.clone(),

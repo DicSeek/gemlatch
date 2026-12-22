@@ -760,6 +760,8 @@ GEMLATCH_TASK
 2. 高风险变更启用 `{review}`，让第二个只读会话检查差异。
 3. 同一子任务最多返工 2 轮。用 `{continuation}` 复用会话。第二轮仍未通过验收时停止委派，由主 Agent 接管收尾。
 
+ego 收尾先核对原任务终态、页面回执和已保存的报告或补丁。只关闭明确属于本任务的自建页。保留用户页、用户接管页、仍在生成或验收的页，以及待续接的原对话。清理失败时记录任务 ID 和原因，避免按标签名批量关闭。
+
 ## 退出码与人工授权
 
 | 退出码 | 状态 | 处理方式 |
@@ -806,6 +808,8 @@ Write the UTF-8 task file and run the dispatch script in one terminal call. Wait
 1. Read the `<= 3 KiB` JSON first. Check `status`, `exit_code`, `changed_files`, `acceptance_passed`, `acceptance_summary`, `risk_points`, and `review`. Open the full report at `report_path` on demand.
 2. Use `{review}` on high-risk changes so a second read-only session checks the diff.
 3. Cap rework at 2 rounds per subtask. Reuse the chat with `{continuation}`. If the second round still fails acceptance, stop delegating and finish locally.
+
+For ego cleanup, verify the original task is terminal, its receipt matches, and its report or patch is saved. Close only pages created for that task. Keep user pages, pages under user control, and conversations still generating, being verified, or awaiting continuation.
 
 ## Exit codes and human approval
 
