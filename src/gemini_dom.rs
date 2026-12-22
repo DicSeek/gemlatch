@@ -1878,6 +1878,15 @@ mod tests {
         assert!(!ui_mode_matches(Some("chat"), "Task"));
         assert!(!ui_mode_matches(None, "task"));
 
+        assert!(web_model_matches(Some("Helium"), "Helium"));
+        assert!(web_model_matches(
+            Some("Everyday help Helium New"),
+            "helium"
+        ));
+        assert!(!web_model_matches(
+            Some("Everyday help Helium New"),
+            "Hydrogen"
+        ));
         assert!(web_model_matches(Some("Hydrogen"), "Hydrogen"));
         assert!(web_model_matches(
             Some("Everyday help 4 Hydrogen"),
