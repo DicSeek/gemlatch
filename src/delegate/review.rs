@@ -256,6 +256,8 @@ pub(super) async fn run_cross_review(
         review_timeout_sec: primary_opts.review_timeout_sec,
         fail_on_review_blocker: false,
         persist_session: false,
+        cleanup_after_sec: 0,
+        delete_chat_on_close: false,
         batch_id: primary_opts.batch_id.clone(),
         batch_index: primary_opts.batch_index,
         allowed_write_globs: Vec::new(),

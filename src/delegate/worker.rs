@@ -9,7 +9,7 @@ use tokio::time::Instant;
 use crate::gemini_dom::web_model_matches;
 use crate::local_http::{LocalHttpError, get_json, post_json};
 use crate::runtime_state::{normalize_model, validate_task_id};
-use crate::task_bus::TaskStatus;
+use crate::task_bus::{DispatchPhase, TaskStatus};
 
 use super::report::emit_report;
 use super::session::{TaskEnvelope, classify_http_error};
@@ -38,7 +38,22 @@ pub(super) async fn run_managed(
     let id = &prepared.submitted.task_id;
     match spawn_worker(&prepared) {
         Ok(pid) => {
-            let mut receipt = json!({"task_id": id, "status": "running", "worker_pid": pid, "session_url": prepared.session_url()});
+            // Persist the spawned PID before returning to a short-lived launcher.
+            // The worker also registers itself, so either side can win this race.
+            let registered = post_json::<Value>(
+                prepared.opts.port,
+                &format!("/local/tasks/{id}/worker"),
+                &json!({"pid":pid}),
+                Duration::from_secs(2),
+            )
+            .await
+            .is_ok();
+            let status = if registered {
+                "running"
+            } else {
+                "startup_unconfirmed"
+            };
+            let mut receipt = json!({"task_id": id, "status": status, "worker_pid": pid, "session_url": prepared.session_url()});
             if receipt.to_string().len() >= prepared.opts.max_stdout_bytes {
                 receipt.as_object_mut().unwrap().remove("session_url");
             }
@@ -72,11 +87,9 @@ fn spawn_worker(prepared: &PreparedDelegate) -> io::Result<u32> {
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
-        use std::os::windows::process::CommandExt;
         use windows_sys::Win32::Foundation::{
             HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
         };
-        use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, DETACHED_PROCESS};
         // A caller using Command::output waits for EOF. An inherited copy of
         // the dispatcher's pipe could keep the caller waiting until task exit.
         for handle in [
@@ -91,7 +104,6 @@ fn spawn_worker(prepared: &PreparedDelegate) -> io::Result<u32> {
                 return Err(io::Error::last_os_error());
             }
         }
-        command.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
     }
     #[cfg(unix)]
     {
@@ -107,6 +119,23 @@ fn spawn_worker(prepared: &PreparedDelegate) -> io::Result<u32> {
             });
         }
     }
+    #[cfg(windows)]
+    let mut child = {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+        use windows_sys::Win32::System::Threading::{
+            CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, DETACHED_PROCESS,
+        };
+        let flags = CREATE_NO_WINDOW | DETACHED_PROCESS;
+        command.creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB);
+        match command.spawn() {
+            Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+                command.creation_flags(flags).spawn()?
+            }
+            result => result?,
+        }
+    };
+    #[cfg(not(windows))]
     let mut child = command.spawn()?;
     let write = child
         .stdin
@@ -139,13 +168,25 @@ pub async fn run_delegate_worker(id: &str) -> i32 {
     if prepared.submitted.task_id != id || prepared.opts.managed.is_none() {
         return EXIT_LOCAL_ERROR;
     }
+    let (port, cdp_port) = (prepared.opts.port, prepared.opts.cdp_port);
     match Box::pin(finish(prepared)).await {
-        Ok(report) => report.exit_code,
-        Err(error) => error.kind.exit_code(),
+        Ok(report) => {
+            crate::ego_release::maybe_schedule_after_delegate(
+                port,
+                cdp_port,
+                report.report_path.as_deref(),
+            )
+            .await;
+            report.exit_code
+        }
+        Err(error) => {
+            crate::ego_release::maybe_schedule_after_delegate(port, cdp_port, None).await;
+            error.kind.exit_code()
+        }
     }
 }
 
-fn transient(error: &LocalHttpError) -> bool {
+pub(super) fn transient(error: &LocalHttpError) -> bool {
     matches!(
         error,
         LocalHttpError::Io(_)
@@ -157,7 +198,7 @@ fn transient(error: &LocalHttpError) -> bool {
     )
 }
 
-async fn refresh_worker(port: u16, id: &str) -> Result<(), DelegateError> {
+async fn refresh_worker(port: u16, id: &str) -> Result<(), LocalHttpError> {
     let path = format!("/local/tasks/{id}/worker");
     let body = json!({"pid":std::process::id()});
     let mut result = post_json::<Value>(port, &path, &body, Duration::from_secs(4)).await;
@@ -168,16 +209,16 @@ async fn refresh_worker(port: u16, id: &str) -> Result<(), DelegateError> {
         tokio::time::sleep(Duration::from_millis(delay)).await;
         result = post_json(port, &path, &body, Duration::from_secs(4)).await;
     }
-    result
-        .map(drop)
-        .map_err(|e| classify_http_error(&e, "managed worker heartbeat"))
+    result.map(drop)
 }
 
 async fn monitor_worker(port: u16, id: &str) -> DelegateError {
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
-        if let Err(error) = refresh_worker(port, id).await {
-            return error;
+        if let Err(error) = refresh_worker(port, id).await
+            && !transient(&error)
+        {
+            return classify_http_error(&error, "managed worker heartbeat");
         }
         if let Ok(env) =
             get_json::<TaskEnvelope>(port, &format!("/local/tasks/{id}"), Duration::from_secs(3))
@@ -199,7 +240,41 @@ async fn finish(prepared: PreparedDelegate) -> Result<DelegateReport, DelegateEr
     let port = prepared.opts.port;
     let id = prepared.submitted.task_id.clone();
     let override_path = prepared.opts.report_path.clone();
-    refresh_worker(port, &id).await?;
+    if let Err(error) = refresh_worker(port, &id).await {
+        // Submission already returned an ID. Reconcile that task without
+        // creating a replacement or treating a heartbeat as a send receipt.
+        let snapshot =
+            get_json::<TaskEnvelope>(port, &format!("/local/tasks/{id}"), Duration::from_secs(4))
+                .await
+                .ok();
+        if let Some(report) = snapshot.as_ref().and_then(|s| s.delegate_report.clone()) {
+            return Ok(report);
+        }
+        if let Some(snapshot) = &snapshot
+            && snapshot.task.status.is_terminal()
+        {
+            return Ok(DelegateReport::from_task(&snapshot.task));
+        }
+        let send_phase = match snapshot.as_ref().and_then(|s| s.task.dispatch_phase) {
+            Some(DispatchPhase::Sent) => "sent",
+            Some(DispatchPhase::Sending | DispatchPhase::SendStateUnknown) => "send_state_unknown",
+            _ if snapshot.is_some() => "not_sent",
+            _ => "send_state_unknown",
+        };
+        return Ok(DelegateReport {
+            task_id: id.clone(),
+            status: snapshot
+                .as_ref()
+                .map_or(TaskStatus::Pending, |s| s.task.status),
+            exit_code: EXIT_TIMED_OUT,
+            exit_reason: "recovery_pending".into(),
+            send_phase: Some(send_phase.into()),
+            summary: format!(
+                "Gateway accepted task {id}, but its worker could not confirm registration ({error}). This caller did not send a browser message. Use gemlatch task status {id} or gemlatch wait {id} to check the original task before retrying."
+            ),
+            ..Default::default()
+        });
+    }
     let mut execution = Box::pin(execute_prepared(prepared));
     let outcome = tokio::select! {
         result=&mut execution=>result,
@@ -210,10 +285,17 @@ async fn finish(prepared: PreparedDelegate) -> Result<DelegateReport, DelegateEr
         Ok(report) => report,
         Err(error) => failure_report(&id, &error),
     };
+    if report.exit_reason == "recovery_pending" {
+        return Ok(report);
+    }
     report.report_copy_pending_since = override_path
         .as_ref()
         .map(|_| crate::runtime_state::unix_now());
+    let ego_cleanup = report.ego_cleanup.take();
     let mut report = Box::pin(finish_remote(port, &report)).await?;
+    if report.exit_reason == "recovery_pending" {
+        return Ok(report);
+    }
     if let (Some(target), Some(source)) = (override_path, report.report_path.as_deref()) {
         let error = super::save_report_copy_result(std::path::Path::new(source), &target, None)
             .err()
@@ -234,6 +316,8 @@ async fn finish(prepared: PreparedDelegate) -> Result<DelegateReport, DelegateEr
             }
         }
     }
+    report.ego_cleanup = ego_cleanup;
+    super::watchdog::cleanup_finished_ego_page(port, &mut report).await;
     Ok(report)
 }
 
@@ -362,7 +446,7 @@ pub(super) async fn filter_models(
     }
     let cooldowns = get_json::<BTreeMap<String, u64>>(
         opts.port,
-        "/local/models/cooldowns",
+        &crate::runtime_state::quota_cooldowns_path(),
         Duration::from_secs(4),
     )
     .await
@@ -405,8 +489,12 @@ pub(super) async fn ensure_observed_model_ready(
     port: u16,
     model: &str,
 ) -> Result<(), DelegateError> {
-    match get_json::<BTreeMap<String, u64>>(port, "/local/models/cooldowns", Duration::from_secs(4))
-        .await
+    match get_json::<BTreeMap<String, u64>>(
+        port,
+        &crate::runtime_state::quota_cooldowns_path(),
+        Duration::from_secs(4),
+    )
+    .await
     {
         Ok(cooldowns) => {
             model_retry(&cooldowns, model).map_or(Ok(()), |retry| Err(rate_limit_error(retry)))

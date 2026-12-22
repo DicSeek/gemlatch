@@ -13,6 +13,54 @@ use crate::delegate::DelegateReport;
 const LEASE: &str = "isolation_lease.json";
 const COOLDOWNS: &str = "model_cooldowns.json";
 pub const DEFAULT_RETRY_AFTER_SEC: u64 = 600;
+
+pub fn quota_scope() -> String {
+    std::env::var("GEMLATCH_QUOTA_ACCOUNT").unwrap_or_else(|_| "default".into())
+}
+
+pub fn quota_cooldowns_path() -> String {
+    quota_path("cooldowns")
+}
+
+pub fn quota_path(resource: &str) -> String {
+    let account = quota_scope();
+    let account = if valid_quota_account(&account) {
+        account.as_str()
+    } else {
+        ""
+    };
+    format!("/local/models/{resource}?account={account}")
+}
+
+pub fn valid_quota_account(account: &str) -> bool {
+    !account.is_empty()
+        && account.len() <= 64
+        && account
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum QuotaObservation {
+    Observed {
+        observed_at: String,
+        reset_at: Option<String>,
+        source: String,
+        confidence: String,
+    },
+    Legacy(String),
+}
+
+impl QuotaObservation {
+    fn reset_at(&self) -> Option<DateTime<Utc>> {
+        match self {
+            Self::Observed { reset_at, .. } => reset_at.as_deref(),
+            Self::Legacy(until) => Some(until.as_str()),
+        }
+        .and_then(|time| time.parse().ok())
+    }
+}
 pub const BATCH_CHECKPOINT_SCHEMA_VERSION: u32 = 2;
 const IDEMPOTENCY_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
 const BATCH_CHANGE_LOG_ENTRIES: usize = 128;
@@ -47,6 +95,8 @@ pub struct ManagedTaskRequest {
     pub isolate: bool,
     pub base_ref: Option<String>,
     pub export_patch_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit_title: Option<String>,
     pub share_cargo_target: bool,
     pub timeout_sec: u64,
     pub worker_pid: Option<u32>,
@@ -58,6 +108,7 @@ impl Default for ManagedTaskRequest {
             isolate: false,
             base_ref: None,
             export_patch_only: false,
+            commit_title: None,
             share_cargo_target: false,
             timeout_sec: 600,
             worker_pid: None,
@@ -72,6 +123,8 @@ pub struct Isolation {
     pub branch: String,
     pub base: String,
     pub export_patch_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_title: Option<String>,
     pub cargo_target_dir: Option<PathBuf>,
     #[serde(default)]
     pub private_cargo_target: bool,
@@ -108,6 +161,8 @@ impl Lease {
 pub struct IsolationResult {
     pub isolation_branch: String,
     pub commit_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_repo_root: Option<PathBuf>,
     pub diff_stat: String,
     pub merge_command: Option<String>,
     pub patch_path: Option<PathBuf>,
@@ -199,6 +254,10 @@ pub struct BatchCheckpointItem {
     pub error: Option<String>,
     pub retry_after_sec: Option<u64>,
     pub duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_claimed_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub formal_receipt: Option<bool>,
     #[serde(default, skip_serializing_if = "crate::metrics::TaskMetrics::is_zero")]
     pub metrics: crate::metrics::TaskMetrics,
     pub updated_at: String,
@@ -215,6 +274,16 @@ pub struct BatchCheckpoint {
     pub max_parallel: usize,
     pub base_head: Option<String>,
     pub workspace_root: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_cdp_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_account: Option<String>,
+    #[serde(default)]
+    pub queue_priority: i32,
+    #[serde(default)]
+    pub pause_requested: bool,
+    #[serde(default)]
+    pub cooldown_resume_attempted_for: Option<u64>,
     pub scheduler_pid: Option<u32>,
     pub scheduler_identity: Option<String>,
     pub scheduler_id: Option<String>,
@@ -267,6 +336,9 @@ pub struct BatchSummary {
     updated_at: String,
     paused_reason: Option<String>,
     cooldown_until_unix: Option<u64>,
+    queue_priority: i32,
+    pause_requested: bool,
+    managed: bool,
     total: usize,
     by_status: BTreeMap<String, usize>,
     report_path: Option<String>,
@@ -288,6 +360,9 @@ impl From<BatchCheckpoint> for BatchSummary {
             updated_at: cp.updated_at,
             paused_reason: cp.paused_reason,
             cooldown_until_unix: cp.cooldown_until_unix,
+            queue_priority: cp.queue_priority,
+            pause_requested: cp.pause_requested,
+            managed: cp.managed_cdp_port.is_some(),
             total: cp.items.len(),
             by_status,
             report_path: cp.report_path,
@@ -466,9 +541,21 @@ impl RuntimeState {
         write_json(&self.leases.join(format!("{}.json", lease.task_id)), lease)
     }
 
+    pub fn retain_checkout(&self, lease: &Lease) -> io::Result<()> {
+        validate_lease(lease)?;
+        let retained = make_directory(&self.dir.join("retained-checkouts"))?;
+        write_json(&retained.join(format!("{}.json", lease.task_id)), lease)?;
+        self.clear_lease_for(&lease.task_id)
+    }
+
     pub fn clear_lease_for(&self, id: &str) -> io::Result<()> {
         validate_task_id(id)?;
         self.clear_recovery_for(id)?;
+        match fs::remove_file(self.health.join(format!("{id}.renewal"))) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
         match fs::remove_file(self.leases.join(format!("{id}.json"))) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -519,6 +606,19 @@ impl RuntimeState {
             leases.push(legacy);
         }
         Ok(leases)
+    }
+
+    pub fn renew_worker_for(&self, id: &str, identity: &str, timestamp: u64) -> io::Result<()> {
+        validate_task_id(id)?;
+        write_json(
+            &self.health.join(format!("{id}.renewal")),
+            &(identity, timestamp),
+        )
+    }
+
+    pub fn worker_renewal_for(&self, id: &str) -> io::Result<Option<(String, u64)>> {
+        validate_task_id(id)?;
+        read_json(&self.health.join(format!("{id}.renewal")), 4096)
     }
 
     pub fn worker_health_for(&self, id: &str) -> io::Result<Option<WorkerHealth>> {
@@ -901,6 +1001,19 @@ impl RuntimeState {
         Ok(summaries)
     }
 
+    pub fn batch_queue_checkpoints(&self) -> io::Result<Vec<BatchCheckpoint>> {
+        let summaries = self.list_batch_summaries()?;
+        let mut checkpoints = Vec::new();
+        for summary in summaries {
+            if matches!(summary.status.as_str(), "queued" | "running" | "paused")
+                && let Ok(Some(checkpoint)) = self.batch_progress(&summary.batch_id)
+            {
+                checkpoints.push(checkpoint);
+            }
+        }
+        Ok(checkpoints)
+    }
+
     fn cached_batch_summary(
         &self,
         path: &Path,
@@ -996,46 +1109,100 @@ impl RuntimeState {
     }
 
     pub fn cooldowns(&self) -> io::Result<BTreeMap<String, u64>> {
+        self.account_cooldowns(&quota_scope())
+    }
+
+    pub fn account_cooldowns(&self, account: &str) -> io::Result<BTreeMap<String, u64>> {
         let _guard = self.cooldown_lock.lock().expect("cooldown lock");
         let now = Utc::now();
         Ok(self
-            .load_cooldowns()?
+            .load_cooldowns(account)?
             .into_iter()
-            .filter_map(|(model, until)| {
+            .filter_map(|(model, observation)| {
+                let until = observation.reset_at()?;
                 let millis = (until - now).num_milliseconds();
                 (millis > 0).then(|| (model, (millis as u64).div_ceil(1000)))
             })
             .collect())
     }
 
-    pub fn record_cooldown(&self, model: &str, retry_after_sec: u64) -> io::Result<()> {
+    pub fn quota_status(&self, account: &str) -> io::Result<serde_json::Value> {
+        let _guard = self.cooldown_lock.lock().expect("cooldown lock");
+        let now = Utc::now();
+        let models: BTreeMap<_, _> = self.load_cooldowns(account)?.into_iter().map(|(model, observation)| {
+            let reset = observation.reset_at();
+            let status = match reset {
+                Some(until) if until > now => "cooling_down",
+                Some(_) => "expired",
+                None => "unknown",
+            };
+            let (observed_at, source, confidence) = match observation {
+                QuotaObservation::Observed { observed_at, source, confidence, .. } => (Some(observed_at), source, confidence),
+                QuotaObservation::Legacy(_) => (None, "legacy_cooldown".into(), "inferred".into()),
+            };
+            (model, serde_json::json!({
+                "observed_at": observed_at, "reset_at": reset.map(|time| time.to_rfc3339()),
+                "reset_timezone": reset.map(|_| "UTC"), "source": source, "confidence": confidence,
+                "status": status, "remaining_usage": null, "usage_limit": null,
+            }))
+        }).collect();
+        Ok(
+            serde_json::json!({"account": account, "status": if models.is_empty() { "unknown" } else { "observed" }, "models": models}),
+        )
+    }
+
+    pub fn record_cooldown(
+        &self,
+        account: &str,
+        model: &str,
+        retry_after_sec: Option<u64>,
+        source: &str,
+    ) -> io::Result<()> {
         let model = normalize_model(model);
         if model.is_empty() || model.len() > 128 || model.chars().any(char::is_control) {
             return Err(io::Error::other("invalid model name"));
         }
         let _guard = self.cooldown_lock.lock().expect("cooldown lock");
         let now = Utc::now();
-        let until = now + TimeDelta::seconds(retry_after_sec.clamp(1, 86400) as i64);
-        let mut cooldowns = self.load_cooldowns()?;
-        cooldowns.retain(|_, until| *until > now);
-        cooldowns
-            .entry(model)
-            .and_modify(|value| *value = (*value).max(until))
-            .or_insert(until);
-        let persisted: BTreeMap<_, _> = cooldowns
-            .into_iter()
-            .map(|(model, until)| (model, until.to_rfc3339()))
-            .collect();
-        write_json(&self.dir.join(COOLDOWNS), &persisted)
+        let reset_at =
+            retry_after_sec.map(|seconds| now + TimeDelta::seconds(seconds.clamp(1, 86400) as i64));
+        let mut cooldowns = self.load_cooldowns(account)?;
+        if let Some(previous) = cooldowns.get(&model).and_then(QuotaObservation::reset_at)
+            && previous > now
+            && reset_at.is_none_or(|candidate| candidate < previous)
+        {
+            return Ok(());
+        }
+        let confidence = match source {
+            "page_reset_label" if reset_at.is_some() => "page_reported",
+            _ if reset_at.is_some() => "inferred",
+            _ => "unknown",
+        };
+        cooldowns.insert(
+            model,
+            QuotaObservation::Observed {
+                observed_at: now.to_rfc3339(),
+                reset_at: reset_at.map(|time| time.to_rfc3339()),
+                source: source.into(),
+                confidence: confidence.into(),
+            },
+        );
+        write_json(&self.cooldown_file(account)?, &cooldowns)
     }
 
-    fn load_cooldowns(&self) -> io::Result<BTreeMap<String, DateTime<Utc>>> {
-        let persisted: BTreeMap<String, String> =
-            read_json(&self.dir.join(COOLDOWNS), 256 * 1024)?.unwrap_or_default();
-        persisted
-            .into_iter()
-            .map(|(model, until)| Ok((model, until.parse().map_err(io::Error::other)?)))
-            .collect()
+    fn cooldown_file(&self, account: &str) -> io::Result<PathBuf> {
+        if !valid_quota_account(account) {
+            return Err(io::Error::other("invalid quota account alias"));
+        }
+        Ok(self.dir.join(if account.eq_ignore_ascii_case("default") {
+            COOLDOWNS.into()
+        } else {
+            format!("model_cooldowns-{}.json", account.to_ascii_lowercase())
+        }))
+    }
+
+    fn load_cooldowns(&self, account: &str) -> io::Result<BTreeMap<String, QuotaObservation>> {
+        Ok(read_json(&self.cooldown_file(account)?, 256 * 1024)?.unwrap_or_default())
     }
 }
 
@@ -1182,7 +1349,7 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
     write_atomic(path, &serde_json::to_vec_pretty(value)?)
 }
 
-fn read_json<T: DeserializeOwned>(path: &Path, limit: usize) -> io::Result<Option<T>> {
+pub(crate) fn read_json<T: DeserializeOwned>(path: &Path, limit: usize) -> io::Result<Option<T>> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_file() => {}
         Ok(_) => return Err(io::Error::other("runtime record must be a regular file")),

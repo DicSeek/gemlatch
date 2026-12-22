@@ -10,6 +10,7 @@ use crate::task_bus::TaskStatus;
 
 #[test]
 fn automatic_task_reasoning_uses_deep_for_complex_work_and_everyday_by_default() {
+    assert_eq!(TaskReasoning::Everyday.web_model(), "Helium");
     assert_eq!(
         TaskReasoning::Auto.resolve("帮我总结这段文字"),
         TaskReasoning::Everyday
@@ -155,9 +156,10 @@ async fn select_or_open_leased_tab_attaches_to_matching_tab_url_or_errors_cleanl
     ];
     let selectors = DomSelectors::default();
 
-    let (found, skip_mention, opened_new_tab, lease) = select_or_open_leased_tab(
+    let (found, opened_new_tab, lease) = select_or_open_leased_tab(
         port,
         &targets,
+        None,
         None,
         true,
         Some("https://gemini.google.com/app/abc123"),
@@ -170,13 +172,44 @@ async fn select_or_open_leased_tab_attaches_to_matching_tab_url_or_errors_cleanl
     .await
     .unwrap();
     assert_eq!(found.id, "TAB_TARGET");
-    assert!(skip_mention);
     assert!(!opened_new_tab);
+    let second = select_or_open_leased_tab(
+        port,
+        &targets,
+        None,
+        None,
+        false,
+        Some("https://gemini.google.com/app/abc123"),
+        &selectors,
+        "t_11111111111111111111111111111111",
+        None,
+        60,
+        Duration::from_secs(30),
+    )
+    .await;
+    assert!(matches!(second, Err(error) if error.contains("currently leased")));
+    let other = select_or_open_leased_tab(
+        port,
+        &targets,
+        None,
+        None,
+        false,
+        Some("https://gemini.google.com/app/secret_other_tab"),
+        &selectors,
+        "t_22222222222222222222222222222222",
+        None,
+        60,
+        Duration::from_secs(30),
+    )
+    .await
+    .unwrap();
+    assert_eq!(other.0.id, "TAB_OTHER");
     drop(lease);
 
     let Err(err) = select_or_open_leased_tab(
         port,
         &targets,
+        None,
         None,
         true,
         Some("https://gemini.google.com/app/missing999"),
@@ -190,7 +223,10 @@ async fn select_or_open_leased_tab_attaches_to_matching_tab_url_or_errors_cleanl
     else {
         panic!("expected missing --tab-url error");
     };
-    assert!(err.contains("missing999"), "{err}");
+    assert!(
+        err.contains("no open Gemini tab matched --tab-url"),
+        "{err}"
+    );
     assert!(
         !err.contains("secret_other_tab"),
         "leaked unrelated tab URL: {err}"
@@ -443,6 +479,8 @@ fn parses_candidate_models_review_findings_and_batch_priority() {
                 send_phase: None,
                 artifact_status: None,
                 retained_worktree: None,
+                worker_claimed_at: None,
+                formal_receipt: None,
                 metrics: Default::default(),
             })
             .collect(),
@@ -917,6 +955,8 @@ fn bounded_batch_json_preserves_critical_items_ahead_of_completed() {
             send_phase: Some("sent".into()),
             artifact_status: None,
             retained_worktree: None,
+            worker_claimed_at: None,
+            formal_receipt: None,
             metrics: Default::default(),
         })
         .collect();
@@ -939,6 +979,8 @@ fn bounded_batch_json_preserves_critical_items_ahead_of_completed() {
         send_phase: Some("send_state_unknown".into()),
         artifact_status: None,
         retained_worktree: None,
+        worker_claimed_at: None,
+        formal_receipt: None,
         metrics: Default::default(),
     });
     items.push(BatchItemCompact {
@@ -960,6 +1002,8 @@ fn bounded_batch_json_preserves_critical_items_ahead_of_completed() {
         send_phase: Some("sent".into()),
         artifact_status: Some("preserved".into()),
         retained_worktree: Some("/tmp/wt/task_wt".into()),
+        worker_claimed_at: None,
+        formal_receipt: None,
         metrics: Default::default(),
     });
 

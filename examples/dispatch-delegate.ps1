@@ -32,6 +32,8 @@ param(
 
     [int]$MaxStdoutBytes = 3072,
 
+    [int]$CleanupAfterSec = 0,
+
     [string]$ReportPath = '',
 
     [switch]$CrossReview,
@@ -59,7 +61,7 @@ param(
     [string]$WebModel = '',
 
     [ValidateSet('auto', 'everyday', 'deep')]
-    [string]$TaskReasoning,
+    [string]$TaskReasoning = 'deep',
 
     [string]$GemlatchBin = $env:GEMLATCH_BIN,
 
@@ -84,6 +86,8 @@ param(
     [string]$BaseRef = '',
 
     [switch]$ExportPatchOnly,
+
+    [string]$CommitTitle = '',
 
     [switch]$ShareCargoTarget,
 
@@ -304,6 +308,10 @@ if ($CheckOnly) {
     exit 0
 }
 
+if ($isBatch -and $CommitTitle) {
+    throw 'Set commit_title on each isolated write task in the batch manifest.'
+}
+
 if ($isBatch) {
     $baseArgs = @(
         'delegate-batch',
@@ -355,6 +363,9 @@ if ($isBatch) {
         '--max-stdout-bytes', $MaxStdoutBytes.ToString(),
         '--format', 'json'
     )
+    if ($CleanupAfterSec -gt 0) {
+        $baseArgs += @('--cleanup-after-sec', $CleanupAfterSec.ToString())
+    }
 
     if (-not [string]::IsNullOrWhiteSpace($TabUrl)) {
         $baseArgs += @('--continue', '--tab-url', $TabUrl.Trim())
@@ -421,6 +432,9 @@ if ($isBatch) {
     }
     if (-not [string]::IsNullOrWhiteSpace($BaseRef)) {
         $baseArgs += @('--base-ref', $BaseRef)
+    }
+    if ($CommitTitle) {
+        $baseArgs += @('--commit-title', $CommitTitle)
     }
     if ($ExportPatchOnly) {
         $baseArgs += '--export-patch-only'

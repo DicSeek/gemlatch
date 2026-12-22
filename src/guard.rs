@@ -39,6 +39,14 @@ impl ExecutionGuard {
         self.register_for_task(call_id, None)
     }
 
+    pub fn register_task(
+        &self,
+        call_id: impl Into<String>,
+        task_id: &str,
+    ) -> Result<CancellationToken, GuardError> {
+        self.register_for_task(call_id, Some(task_id.to_owned()))
+    }
+
     fn register_for_task(
         &self,
         call_id: impl Into<String>,

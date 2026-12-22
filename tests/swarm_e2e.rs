@@ -504,6 +504,8 @@ struct MockCdpState {
     new_tab_requests: usize,
     http_requests: usize,
     total_sends: usize,
+    foreground_target: Option<String>,
+    foreground_requests: Vec<(String, bool)>,
     inserting_tab: Option<String>,
     insert_overlap_detected: bool,
     benchmark_worker_calls: Vec<&'static str>,
@@ -526,6 +528,8 @@ impl MockCdpState {
             new_tab_requests: 0,
             http_requests: 0,
             total_sends: 0,
+            foreground_target: None,
+            foreground_requests: Vec::new(),
             inserting_tab: None,
             insert_overlap_detected: false,
             benchmark_worker_calls: Vec::new(),
@@ -598,6 +602,7 @@ impl MockSwarmCdp {
                         st.tabs.retain(|t| t.id != close_id);
                         "\"Target is closing\"".to_owned()
                     } else if path.starts_with("/json/activate/") {
+                        st.foreground_requests.push((path.into(), false));
                         "\"Target activated\"".to_owned()
                     } else {
                         let arr: Vec<Value> = st
@@ -661,6 +666,14 @@ impl MockSwarmCdp {
                         let method = req["method"].as_str().unwrap_or("");
 
                         let result = match method {
+                            "Page.bringToFront" => {
+                                let mut st = state.lock().unwrap();
+                                let already_sent =
+                                    st.tab(&tab_id).is_some_and(|tab| tab.dispatched);
+                                st.foreground_requests.push((tab_id.clone(), already_sent));
+                                st.foreground_target = Some(tab_id.clone());
+                                json!({})
+                            }
                             "Input.insertText" => {
                                 let s = req["params"]["text"].as_str().unwrap_or("");
                                 if let Some((_, rest)) = s.split_once("task_id=\"")
@@ -724,7 +737,12 @@ impl MockSwarmCdp {
                                     }
                                 }
 
-                                let val = if expr.contains("loginRedirect") {
+                                let val = if expr == "document.hasFocus()" {
+                                    json!(
+                                        state.lock().unwrap().foreground_target.as_deref()
+                                            == Some(tab_id.as_str())
+                                    )
+                                } else if expr.contains("loginRedirect") {
                                     let (url, reply, approval, pending_id, dispatched) = {
                                         let st = state.lock().unwrap();
                                         st.tab(&tab_id).map_or_else(
@@ -758,7 +776,7 @@ impl MockSwarmCdp {
                                         "captcha_or_rate_limit": false,
                                         "input_ready": true,
                                         "input_empty": pending_id.is_none() || dispatched,
-                                        "last_user_task_id": if dispatched { pending_id } else { None },
+                                        "last_user_task_id": if dispatched && !matches!(scenario, SwarmScenario::SendStateUnknown) { pending_id } else { None },
                                         "user_message_count": usize::from(dispatched && !matches!(scenario, SwarmScenario::SendStateUnknown)),
                                         "send_enabled": true,
                                         "generating": false,
@@ -1107,6 +1125,17 @@ async fn drive_task(
                 tokio::time::timeout(Duration::from_secs(20), first_wave.wait())
                     .await
                     .expect("the first wave of independent tasks should overlap");
+            }
+            if let Some(index) = prompt
+                .strip_prefix("wave_recon_")
+                .and_then(|value| value.parse::<u64>().ok())
+            {
+                tokio::time::sleep(Duration::from_millis(if index % 2 == 0 {
+                    100
+                } else {
+                    900
+                }))
+                .await;
             }
 
             if let Some(nonce) = claimed["nonce"].as_str() {
@@ -1762,7 +1791,7 @@ async fn swarm_four_parallel_mixed_tasks_with_depends_on_and_exclusive_group() {
 }
 
 #[tokio::test]
-async fn swarm_at_capacity_reserves_one_wave_and_routes_each_read_once() {
+async fn swarm_at_capacity_refills_out_of_order_and_routes_each_read_once() {
     let count = gemlatch::delegate::MAX_PARALLEL_LIMIT;
     let gw = GatewayGuard::spawn_with_options(GatewayOptions {
         max_global_workers: Some(count),
@@ -1782,9 +1811,13 @@ async fn swarm_at_capacity_reserves_one_wave_and_routes_each_read_once() {
         },
     )
     .await;
-    let tasks: Vec<_> = (0..count).map(|i| json!({
-        "id":format!("r{i}"), "prompt":format!("wave_recon_{i}"), "access":"read_only", "template":"recon"
-    })).collect();
+    let total = count + 3;
+    let tasks: Vec<_> = (0..total).map(|i| {
+        let prefix = if i < count { "wave_recon" } else { "refill_recon" };
+        json!({
+            "id":format!("r{i}"), "prompt":format!("{prefix}_{i}"), "access":"read_only", "template":"recon"
+        })
+    }).collect();
     let manifest = gw._dir.path().join("capacity.json");
     fs::write(
         &manifest,
@@ -1804,28 +1837,51 @@ async fn swarm_at_capacity_reserves_one_wave_and_routes_each_read_once() {
     ])
     .await;
     let report = cli_json(&output, 0);
-    assert_eq!(report["succeeded"], count);
+    assert_eq!(report["succeeded"], total);
     assert_eq!(peak.load(Ordering::SeqCst), count);
-    assert_eq!(cdp.state.lock().unwrap().total_sends, count);
+    {
+        let browser = cdp.state.lock().unwrap();
+        assert_eq!(browser.total_sends, total);
+        assert_eq!(browser.foreground_requests.len(), total);
+        assert!(
+            browser
+                .foreground_requests
+                .iter()
+                .all(|(target, after_send)| { target.starts_with("TAB_") && !after_send })
+        );
+    }
     let cp: BatchCheckpoint = get_json(gw.port, "/local/batches/capacity", Duration::from_secs(5))
         .await
         .unwrap();
-    // Initial reservation, one preparation wave, one save per result,
-    // final batch status, and the final report path.
-    assert_eq!(cp.revision, count as u64 + 4);
-    assert_eq!(cp.items.len(), count);
+    assert_eq!(cp.items.len(), total);
     let mut targets = HashSet::new();
     let mut ids = HashSet::new();
     for (i, item) in cp.items.iter().enumerate() {
         assert!(targets.insert(item.target_id.as_ref().unwrap()));
         assert!(ids.insert(item.task_id.as_ref().unwrap()));
         assert_eq!(item.send_phase, "sent");
+        let prefix = if i < count {
+            "wave_recon"
+        } else {
+            "refill_recon"
+        };
         assert!(
             item.summary
                 .as_deref()
                 .unwrap()
-                .contains(&format!("wave_recon_{i}"))
+                .contains(&format!("{prefix}_{i}"))
         );
+        let task_id = item.task_id.as_deref().unwrap();
+        let envelope: Value = get_json(
+            gw.port,
+            &format!("/local/tasks/{task_id}"),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(envelope["task"]["claimed_at"].is_string());
+        assert_eq!(envelope["task"]["status"], "completed");
+        assert_eq!(envelope["task"]["report"]["formal_receipt"], false);
     }
 }
 
@@ -2155,7 +2211,7 @@ async fn swarm_send_state_unknown_is_not_resent_on_resume() {
         &manifest_path,
         json!({
             "tasks": [
-                { "id": "t_unknown", "prompt": "Unconfirmed prompt send", "access": "write" }
+                { "id": "t_unknown", "prompt": "Unconfirmed prompt send", "access": "write", "timeout_sec": 20 }
             ]
         })
         .to_string(),
@@ -2176,8 +2232,8 @@ async fn swarm_send_state_unknown_is_not_resent_on_resume() {
         "json".into(),
     ])
     .await;
-    let report1 = cli_json(&out1, 12);
-    assert_eq!(report1["status"], "paused");
+    let report1 = cli_json(&out1, 5);
+    assert_eq!(report1["status"], "failed");
     let batch_id = report1["batch_id"].as_str().unwrap();
     assert_eq!(report1["items"][0]["send_phase"], "send_state_unknown");
     assert_eq!(cdp.state.lock().unwrap().total_sends, 1);
@@ -2208,7 +2264,7 @@ async fn swarm_send_state_unknown_is_not_resent_on_resume() {
         "json".into(),
     ])
     .await;
-    let report2 = cli_json(&out2, 12);
+    let report2 = cli_json(&out2, 5);
     assert_eq!(report2["items"][0]["send_phase"], "send_state_unknown");
     assert_eq!(
         cdp.state.lock().unwrap().total_sends,
@@ -3865,6 +3921,16 @@ async fn web_lead_default_off_role_isolation_and_secret_protection() {
         );
     }
 
+    let worker_task: Value = post_json(
+        gw.port,
+        "/local/tasks",
+        &json!({"prompt": "worker secret protection regression"}),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let task_id = worker_task["task_id"].as_str().unwrap();
+
     // Secret leakage defense under --unrestricted-fs.
     let runtime_parent = gw.base_dir().join(".runtime");
     fs::create_dir_all(&runtime_parent).unwrap();
@@ -3885,7 +3951,7 @@ async fn web_lead_default_off_role_isolation_and_secret_protection() {
             &worker_path,
             20 + idx as u64,
             "batch_read",
-            json!({"items": [{"path": target_str, "start_line": 1, "end_line": 10}]}),
+            json!({"task_id": task_id, "items": [{"path": target_str, "start_line": 1, "end_line": 10}]}),
             TUNNEL_HEADERS,
         )
         .await;
@@ -3904,7 +3970,7 @@ async fn web_lead_default_off_role_isolation_and_secret_protection() {
             &worker_path,
             30 + idx as u64,
             "code_search",
-            json!({"pattern": ".*", "subpath": target_str}),
+            json!({"task_id": task_id, "pattern": ".*", "subpath": target_str}),
             TUNNEL_HEADERS,
         )
         .await;
@@ -3925,7 +3991,7 @@ async fn web_lead_default_off_role_isolation_and_secret_protection() {
         &worker_path,
         40,
         "shell_exec",
-        json!({"command": format!("echo {lead_key}")}),
+        json!({"task_id": task_id, "command": format!("echo {lead_key}")}),
         TUNNEL_HEADERS,
     )
     .await;

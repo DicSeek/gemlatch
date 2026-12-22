@@ -4,8 +4,9 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'gemini_probe.js'), 'utf8');
-const { hasVisibleApprovalCard, replyFingerprint } = vm.runInNewContext(
-    `${source}\n({ hasVisibleApprovalCard, replyFingerprint })`,
+const { hasVisibleApprovalCard, exactApprovalCard, replyFingerprint, lastTaskPromptId } = vm.runInNewContext(
+    `${source}\n({ hasVisibleApprovalCard, exactApprovalCard, replyFingerprint, lastTaskPromptId })`,
+    { crypto: require("node:crypto").webcrypto },
 );
 
 class Element {
@@ -123,6 +124,35 @@ for (const [name, expected, region] of fixtures) {
     assert.equal(hasVisibleApprovalCard(node('body', {}, '', region), selectors, visible), expected, name);
 }
 
+const prompt = node('remy-confirmation-card-v2', {}, 'Let Gemini use shell exec?\nFixture worktree',
+    button("Don't allow"), button('Allow once'), button('Always allow'));
+const approvalPage = node('body', {}, '', prompt);
+const pending = exactApprovalCard(approvalPage, visible);
+assert.equal(pending.details.tool, 'shell_exec');
+assert.equal(pending.details.visible_scope, 'Fixture worktree');
+assert.deepEqual(Array.from(pending.details.options), ['deny', 'allow_once', 'always_allow']);
+assert.equal(exactApprovalCard(approvalPage, visible).details.card_id, pending.details.card_id);
+prompt.innerText = 'Let Gemini use shell exec?\nDifferent worktree';
+assert.notEqual(exactApprovalCard(approvalPage, visible).details.card_id, pending.details.card_id);
+prompt.innerText = 'Let Gemini use shell exec?\nYou said Allow once';
+assert.equal(exactApprovalCard(approvalPage, visible), null);
+assert.equal(hasVisibleApprovalCard(approvalPage, selectors, visible), false);
+prompt.innerText = "Let Gemini use shell exec?\nYou said Don't allow";
+assert.equal(hasVisibleApprovalCard(approvalPage, selectors, visible), false);
+
+const localized = node('remy-confirmation-card-v2', {}, '哈基米\n要允许 Gemini 使用“safe patch”吗？\n测试工作区',
+    button('不允许'), button('允许一次'), button('始终允许'));
+const localizedPage = node('body', {}, '', localized);
+const localCard = exactApprovalCard(localizedPage, visible);
+assert.equal(localCard.details.app, '哈基米');
+assert.equal(localCard.details.tool, 'safe_patch');
+assert.deepEqual(Array.from(localCard.details.options), ['deny', 'allow_once', 'always_allow']);
+localized.innerText = localized.innerText.replace('哈基米', '另一个应用');
+assert.notEqual(exactApprovalCard(localizedPage, visible).details.card_id, localCard.details.card_id);
+const generic = node('div', {role: 'dialog'}, localized.innerText,
+    button('不允许'), button('允许一次'), button('始终允许'));
+assert.equal(exactApprovalCard(node('body', {}, '', generic), visible).details.app, null);
+
 const tail = 'x'.repeat(240);
 const before = `earlier text 1${tail}`;
 const after = `earlier text 2${tail}`;
@@ -146,3 +176,60 @@ assert.equal(replyNodes.length, 2);
 assert.equal(replyHelpers.readReplyText(replyNodes.at(-1)), complete);
 assert.equal(replyHelpers.collectReplyNodes({ querySelectorAll: () => [true, null, 'not a node'] }, ['message-content']).length, 0);
 console.log(`${fixtures.length} approval-card fixtures and full-reply fingerprint passed`);
+
+const generationSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'gemini_generation.js'), 'utf8');
+const hasResponseStopControl = vm.runInNewContext(generationSource + '\nhasResponseStopControl');
+const stopSelectors = [
+    'button[aria-label*="Stop"]',
+    'button[aria-label*="停止"]',
+    'button[data-test-id="stop-button"]',
+    'button.stop-button',
+];
+const generationFixtures = [
+    [true, node('button', { 'aria-label': 'Stop response' })],
+    [true, node('button', { 'aria-label': 'Stop response', disabled: '' })],
+    [true, node('button', { 'aria-label': '停止生成', 'aria-disabled': 'true' })],
+    [true, node('button', { 'data-test-id': 'stop-button' })],
+    [false, node('button', { 'aria-label': 'Stop response', class: 'invisible' })],
+    [false, node('div', { hidden: '' }, '', node('button', { 'aria-label': 'Stop response' }))],
+    [false, node('nav', {}, '', node('button', { 'aria-label': 'Stop notifications' }))],
+    [false, node('user-query', {}, '', node('button', { 'aria-label': 'Stop audio', disabled: '' }))],
+];
+for (const [expected, control] of generationFixtures) {
+    assert.equal(hasResponseStopControl(wrap(control), stopSelectors, visible), expected);
+}
+console.log(`${generationFixtures.length} response-generation fixtures passed`);
+
+const readActivity = vm.runInNewContext(generationSource + '\nresponseActivity', { URL });
+const chat = new URL('https://gemini.google.com/app/current?hl=en');
+const currentChat = (...children) => node('a', { href: '/app/current?hl=zh-CN' }, '', ...children);
+const sidebar = (...children) => node('nav', {}, '', ...children);
+const activity = (...children) => readActivity(node('body', {}, '', ...children), chat, stopSelectors, visible);
+const otherChat = node('a', { href: '/app/other' }, '', node('mat-spinner'));
+assert.equal(activity(sidebar(currentChat(), otherChat)).sidebar_generating, false);
+assert.equal(activity(sidebar(currentChat(node('mat-spinner')), otherChat)).sidebar_generating, true);
+assert.equal(activity(sidebar(currentChat(node('mat-spinner', { 'aria-hidden': 'true' })), otherChat)).sidebar_generating, false);
+assert.equal(activity(sidebar(otherChat)).sidebar_generating, null);
+assert.equal(activity(node('button', { 'aria-label': 'Stop response' })).stop_visible, true);
+assert.equal(activity(node('remy-plan-pill', {}, 'Complete')).turn_complete, true);
+assert.equal(activity(node('message-content', {}, '', node('remy-plan-pill', {}, 'Complete'))).turn_complete, false);
+assert.equal(activity(node('div', { role: 'alert' }, 'Maximum number of tool calls reached')).tool_limit, true);
+assert.equal(activity(node('div', { role: 'status' }, '工具调用次数已达上限')).tool_limit, true);
+assert.equal(activity(node('div', { role: 'alert' }, 'Daily model limit reached')).tool_limit, false);
+console.log('Exact sidebar, task completion, and tool-limit fixtures passed');
+
+const taskTurn = node('user-query', {}, 'task_id="t_abcd"');
+const allowEcho = node('user-query', {}, 'You said Always allow',
+    node('span', { class: 'query-text-line' }, 'Always allow'));
+const approvalTurn = node('div', { class: 'conversation-container' },
+    '', taskTurn, inlineV2Card({ 'aria-disabled': 'true' }));
+const echoTurn = node('div', { class: 'conversation-container' }, '', allowEcho);
+echoTurn.previousElementSibling = approvalTurn;
+assert.equal(lastTaskPromptId([taskTurn, allowEcho]), 't_abcd');
+const followup = node('user-query', {}, 'Please keep this conversation',
+    node('span', { class: 'query-text-line' }, 'Please keep this conversation'));
+node('div', { class: 'conversation-container' }, '', followup).previousElementSibling = echoTurn;
+assert.equal(lastTaskPromptId([taskTurn, allowEcho, followup]), null);
+echoTurn.previousElementSibling = node('div', { class: 'conversation-container' }, '', inlineV2Card());
+assert.equal(lastTaskPromptId([taskTurn, allowEcho]), null);
+console.log('Answered approval history fixtures passed');

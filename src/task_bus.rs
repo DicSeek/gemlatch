@@ -141,6 +141,10 @@ pub(crate) fn result_delimiters(nonce: &str) -> (String, String) {
     )
 }
 
+pub(crate) fn task_notification_marker(task_id: &str) -> String {
+    format!("[[[GL_TASK_{task_id}]]]")
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AcceptanceCommandResult {
     pub command: String,
@@ -178,6 +182,9 @@ pub struct TaskReport {
     #[serde(default)]
     pub acceptance_passed: Option<bool>,
     pub reported_at: String,
+    /// None denotes a legacy record whose provenance was not persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formal_receipt: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol_summary: Option<String>,
 }
@@ -208,11 +215,96 @@ pub struct AcceptanceRecordInput {
     pub symbol_summary: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchPhase {
+    Preparing,
+    Sending,
+    NotSent,
+    SendStateUnknown,
+    Sent,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BrowserRecovery {
+    pub cdp_port: u16,
+    pub ego_space: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mentioned_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_url: Option<String>,
+    pub selectors: crate::gemini_dom::DomSelectors,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserObservation {
+    pub generating: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_activity: Option<crate::gemini_dom::ResponseActivity>,
+    pub user_in_control: bool,
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approval_waiting: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub captcha_waiting: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<PendingApproval>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingApproval {
+    pub card: crate::gemini_dom::ApprovalCard,
+    pub target_id: String,
+    pub url: String,
+    pub completed_calls: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalAction {
+    AllowOnce,
+    Deny,
+    AlwaysAllow,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalDecision {
+    pub card_id: String,
+    pub action: ApprovalAction,
+    pub outcome: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TaskInstruction {
+    pub index: usize,
+    pub text: String,
+    pub queued_at: String,
+    pub delivered_at: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TaskRecord {
     pub task_id: String,
     pub mode: String,
     pub status: TaskStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_phase: Option<DispatchPhase>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worker_interrupted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_recovery: Option<BrowserRecovery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered_chat_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_observation: Option<BrowserObservation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approval_decisions: Vec<ApprovalDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_root: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instructions: Vec<TaskInstruction>,
     pub prompt: String,
     #[serde(default)]
     pub prompt_redactions: usize,
@@ -408,10 +500,99 @@ pub struct TaskSnapshot {
     pub seq: u64,
 }
 
+impl McpHeartbeat {
+    pub(crate) fn recent_activity(&self, window: Duration) -> bool {
+        self.last_activity_at
+            .as_deref()
+            .and_then(|timestamp| crate::clock::DateTime::parse_from_rfc3339(timestamp).ok())
+            .is_some_and(|timestamp| {
+                Utc::now()
+                    .signed_duration_since(timestamp.with_timezone(&Utc))
+                    .to_std()
+                    .is_ok_and(|elapsed| elapsed < window)
+            })
+    }
+}
+
+impl TaskSnapshot {
+    pub fn activity(&self) -> &'static str {
+        task_activity(&self.task, Some(&self.mcp_heartbeat))
+    }
+}
+
+fn task_activity(task: &TaskRecord, heartbeat: Option<&McpHeartbeat>) -> &'static str {
+    if task.status.is_terminal() {
+        return "terminal";
+    }
+    if heartbeat.is_some_and(|hb| hb.acceptance_in_flight > 0) {
+        return "acceptance_running";
+    }
+    if heartbeat.is_some_and(|hb| hb.in_flight_calls > 0) {
+        return "tool_running";
+    }
+    if let Some(browser) = &task.browser_observation {
+        if browser.user_in_control {
+            return "user_in_control";
+        }
+        if browser.approval_waiting {
+            return "approval_waiting";
+        }
+        if browser.captcha_waiting {
+            return "captcha_waiting";
+        }
+        if let Some(page) = &browser.response_activity {
+            if page.generating() {
+                return "generating";
+            }
+            if (page.turn_complete || page.tool_limit)
+                && task.dispatch_phase == Some(DispatchPhase::Sent)
+                && task.claimed_at.is_some()
+                && task
+                    .report
+                    .as_ref()
+                    .and_then(|report| report.formal_receipt)
+                    != Some(true)
+                && !heartbeat.is_some_and(|hb| hb.recent_activity(Duration::from_secs(15)))
+            {
+                return "idle_needs_continue";
+            }
+        } else if browser.generating && !task.worker_interrupted {
+            return "generating";
+        }
+    }
+    if task.worker_interrupted {
+        return "interrupted";
+    }
+    if task.claimed_at.is_some() {
+        return "claimed";
+    }
+    match task.dispatch_phase {
+        Some(DispatchPhase::Preparing) => "preparing",
+        Some(DispatchPhase::Sending) => "sending",
+        Some(DispatchPhase::SendStateUnknown) => "awaiting_page_receipt",
+        Some(DispatchPhase::NotSent) => "not_sent",
+        Some(DispatchPhase::Sent) => "awaiting_claim",
+        None => "pending",
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct TaskStoreData {
     tasks: Vec<TaskRecord>,
+    #[serde(default)]
+    notification_seq: u64,
+}
+
+impl TaskStoreData {
+    fn notification_seq(&self) -> u64 {
+        self.tasks
+            .iter()
+            .map(|task| task.seq)
+            .max()
+            .unwrap_or(0)
+            .max(self.notification_seq)
+    }
 }
 
 // Active tasks and managed recovery references are never evicted by history retention.
@@ -475,7 +656,7 @@ impl TaskBus {
             Err(error) => return Err(error.into()),
         };
         trim_history(&mut data);
-        let initial_seq = data.tasks.iter().map(|task| task.seq).max().unwrap_or(0);
+        let initial_seq = data.notification_seq();
         let (notify_tx, _) = watch::channel(initial_seq);
         Ok(Self {
             sandbox,
@@ -497,7 +678,7 @@ impl TaskBus {
         if let Some(data) = read_store(&path)? {
             let guard = self.state.get_mut().expect("task bus mutex poisoned");
             guard.data = data;
-            guard.seq = guard.data.tasks.iter().map(|t| t.seq).max().unwrap_or(0);
+            guard.seq = guard.data.notification_seq();
             self.notify_tx.send_replace(guard.seq);
         }
         self.global_storage = Some(path);
@@ -693,6 +874,7 @@ impl TaskBus {
         seq: u64,
         update: impl FnOnce(&mut BTreeMap<String, McpHeartbeat>),
     ) -> Result<(), TaskBusError> {
+        data.notification_seq = seq;
         self.persist(&mut data)?;
         let mut state = self.state.lock().expect("task bus mutex poisoned");
         let BusState {
@@ -914,6 +1096,14 @@ impl TaskBus {
             task_id: id.unwrap_or_else(generate_task_id),
             mode,
             status: TaskStatus::Pending,
+            dispatch_phase: None,
+            worker_interrupted: false,
+            browser_recovery: None,
+            recovered_chat_url: None,
+            browser_observation: None,
+            approval_decisions: Vec::new(),
+            execution_root: Some(sandbox.root().to_path_buf()),
+            instructions: Vec::new(),
             prompt_redactions,
             constraints: req.constraints,
             acceptance_criteria: req.acceptance_criteria,
@@ -1010,7 +1200,15 @@ impl TaskBus {
         if needs_nonce {
             record.nonce = Some(generate_nonce());
         }
-        if pending || needs_nonce {
+        let mut has_instructions = false;
+        let delivered_at = now();
+        for instruction in &mut record.instructions {
+            if instruction.delivered_at.is_none() {
+                instruction.delivered_at = Some(delivered_at.clone());
+                has_instructions = true;
+            }
+        }
+        if pending || needs_nonce || has_instructions {
             record.updated_at = now();
             record.seq = version.saturating_add(1);
         }
@@ -1024,9 +1222,12 @@ impl TaskBus {
                 "task changed during claim; retry get_pending_task".into(),
             ));
         };
-        if pending || needs_nonce {
+        if pending || needs_nonce || has_instructions {
             let mut next = guard.data.clone();
             record.seq = guard.seq.saturating_add(1);
+            record.dispatch_phase = guard.data.tasks[index].dispatch_phase;
+            record.browser_observation = guard.data.tasks[index].browser_observation.clone();
+            record.approval_decisions = guard.data.tasks[index].approval_decisions.clone();
             next.tasks[index] = record;
             let seq = guard.seq.saturating_add(1);
             drop(guard);
@@ -1048,6 +1249,13 @@ impl TaskBus {
             .iter_mut()
             .find(|t| t.task_id == id)
             .ok_or_else(|| TaskBusError::NotFound(id.into()))?;
+        if task
+            .instructions
+            .iter()
+            .any(|item| item.delivered_at.is_none())
+        {
+            return Err(TaskBusError::Conflict("call get_pending_task with the same task ID to read appended instructions before acceptance".into()));
+        }
         if task.status.is_terminal()
             || task.acceptance_attempts + 1 != attempt
             || attempt > task.max_acceptance_retries
@@ -1111,6 +1319,14 @@ impl TaskBus {
         let timestamp = now();
         let next_seq = guard.seq.saturating_add(1);
         let task = &mut next_data.tasks[index];
+        if status == ReportStatus::Completed
+            && task
+                .instructions
+                .iter()
+                .any(|item| item.delivered_at.is_none())
+        {
+            return Err(TaskBusError::Conflict("call get_pending_task with the same task ID to read appended instructions before reporting completion".into()));
+        }
         task.status = target_status;
         task.acceptance_pending = None;
         task.updated_at = timestamp.clone();
@@ -1127,6 +1343,7 @@ impl TaskBus {
             acceptance_passed,
             symbol_summary,
             reported_at: timestamp,
+            formal_receipt: Some(true),
         });
         let record = task.clone();
         drop(guard);
@@ -1194,6 +1411,7 @@ impl TaskBus {
             acceptance_passed: Some(true),
             symbol_summary,
             reported_at: timestamp,
+            formal_receipt: Some(true),
         });
         let record = task.clone();
         drop(guard);
@@ -1277,6 +1495,7 @@ impl TaskBus {
                 acceptance_passed: Some(false),
                 symbol_summary,
                 reported_at: timestamp,
+                formal_receipt: Some(true),
             });
         } else if task.status != TaskStatus::Running {
             task.status = TaskStatus::Running;
@@ -1356,20 +1575,23 @@ impl TaskBus {
             return self.archived(task_id).map(|record| (record, false));
         };
         let current = next_data.tasks[index].status;
-        // A browser confirmation card can be observed concurrently with an MCP report.
-        let approval_override = req.approval_card
-            && req.status == TaskStatus::NeedsHuman
-            && !matches!(
-                current,
-                TaskStatus::NeedsHuman | TaskStatus::Cancelled | TaskStatus::TimedOut
-            );
-        if current.is_terminal() && !approval_override {
+        if current.is_terminal() {
             return Ok((next_data.tasks[index].clone(), false));
         }
         let timestamp = now();
         let next_seq = guard.seq.saturating_add(1);
         let task = &mut next_data.tasks[index];
-        task.status = req.status;
+        let unclaimed_completion = task.managed
+            && task.claimed_at.is_none()
+            && matches!(
+                req.status,
+                TaskStatus::Completed | TaskStatus::CompletedUnreported
+            );
+        task.status = if unclaimed_completion {
+            TaskStatus::Failed
+        } else {
+            req.status
+        };
         task.acceptance_pending = None;
         task.updated_at = timestamp.clone();
         task.completed_at = Some(timestamp.clone());
@@ -1379,6 +1601,9 @@ impl TaskBus {
         }
         if req.error_code.is_some() {
             task.error_code = req.error_code;
+        }
+        if unclaimed_completion {
+            task.error_code = Some("task_not_claimed".into());
         }
         if req.duration_ms.is_some() {
             task.duration_ms = req.duration_ms;
@@ -1393,7 +1618,7 @@ impl TaskBus {
             || !req.questions.is_empty()
             || !req.risk_points.is_empty()
         {
-            let report_status = match req.status {
+            let report_status = match task.status {
                 TaskStatus::Completed | TaskStatus::CompletedUnreported => ReportStatus::Completed,
                 TaskStatus::NeedsInput => ReportStatus::NeedsInput,
                 _ => ReportStatus::Failed,
@@ -1409,6 +1634,7 @@ impl TaskBus {
                 acceptance_passed: None,
                 symbol_summary: None,
                 reported_at: timestamp,
+                formal_receipt: Some(false),
             });
         }
         if crate::budgets::encode_json(&task.report, crate::budgets::TASK_INPUT_BYTES).is_err() {
@@ -1489,6 +1715,26 @@ impl TaskBus {
         })
     }
 
+    pub fn recent_task_summaries(&self) -> Vec<serde_json::Value> {
+        let guard = self.state.lock().expect("task bus mutex poisoned");
+        guard
+            .data
+            .tasks
+            .iter()
+            .rev()
+            .map(|task| {
+                let heartbeat = guard.heartbeats.get(&task.task_id);
+                serde_json::json!({
+                    "task_id": task.task_id,
+                    "status": task.status,
+                    "activity": task_activity(task, heartbeat),
+                    "dispatch_phase": task.dispatch_phase,
+                    "created_at": task.created_at,
+                })
+            })
+            .collect()
+    }
+
     pub fn latest_task(&self) -> Option<TaskSnapshot> {
         let guard = self.state.lock().expect("task bus mutex poisoned");
         let task = guard.data.tasks.last().cloned()?;
@@ -1511,6 +1757,9 @@ impl TaskBus {
 
     fn redact_task(redactor: &Redactor, task: &mut TaskRecord) {
         task.prompt = redactor.redact(TextKind::Source, &task.prompt);
+        for instruction in &mut task.instructions {
+            instruction.text = redactor.redact(TextKind::Source, &instruction.text);
+        }
         redactor.redact_list(TextKind::Source, &mut task.constraints);
         redactor.redact_list(TextKind::Source, &mut task.acceptance_criteria);
         redactor.redact_list(TextKind::Output, &mut task.acceptance_commands);
@@ -1675,6 +1924,314 @@ impl TaskBus {
         heartbeat.recent_tools.drain(..excess);
     }
 
+    pub fn append_instruction(
+        &self,
+        task_id: &str,
+        text: &str,
+        validate: impl FnOnce(&TaskRecord) -> Result<(), TaskBusError>,
+    ) -> Result<TaskInstruction, TaskBusError> {
+        const MAX_INSTRUCTIONS: usize = 16;
+        const MAX_BYTES: usize = 4096;
+        let text = text.trim();
+        if text.is_empty() || text.len() > MAX_BYTES {
+            return Err(TaskBusError::InvalidInput(
+                "instruction must contain 1–4096 UTF-8 bytes".into(),
+            ));
+        }
+        let text = self.redactor().redact(TextKind::Source, text);
+        let _writer = self.writer.lock().expect("task writer mutex poisoned");
+        let state = self.state.lock().expect("task bus mutex poisoned");
+        let mut data = state.data.clone();
+        let seq = state.seq.saturating_add(1);
+        drop(state);
+        let task = data
+            .tasks
+            .iter_mut()
+            .find(|task| task.task_id == task_id)
+            .ok_or_else(|| TaskBusError::NotFound(task_id.into()))?;
+        if task.status.is_terminal() {
+            return Err(TaskBusError::Conflict("task already ended".into()));
+        }
+        if task.acceptance_pending.is_some() {
+            return Err(TaskBusError::Conflict(
+                "acceptance is already running".into(),
+            ));
+        }
+        if task.instructions.len() >= MAX_INSTRUCTIONS {
+            return Err(TaskBusError::InvalidInput(
+                "task already has 16 appended instructions".into(),
+            ));
+        }
+        let instruction = TaskInstruction {
+            index: task.instructions.len() + 1,
+            text,
+            queued_at: now(),
+            delivered_at: None,
+        };
+        task.instructions.push(instruction.clone());
+        validate(task)?;
+        task.updated_at = instruction.queued_at.clone();
+        task.seq = seq;
+        self.publish(data, seq, |_| {})?;
+        Ok(instruction)
+    }
+
+    pub fn record_dispatch_phase(
+        &self,
+        task_id: &str,
+        phase: DispatchPhase,
+    ) -> Result<(), TaskBusError> {
+        self.update_task_observation(task_id, |task| {
+            if task.status.is_terminal()
+                && matches!(phase, DispatchPhase::Preparing | DispatchPhase::Sending)
+            {
+                return Err(TaskBusError::Conflict("task ended before sending".into()));
+            }
+            if task.dispatch_phase == Some(phase)
+                || (task.status.is_terminal() && phase != DispatchPhase::Sent)
+            {
+                return Ok(false);
+            }
+            let valid = matches!(
+                (task.dispatch_phase, phase),
+                (None, DispatchPhase::Preparing)
+                    | (
+                        Some(DispatchPhase::Preparing),
+                        DispatchPhase::Sending | DispatchPhase::NotSent
+                    )
+                    | (
+                        Some(DispatchPhase::Sending),
+                        DispatchPhase::NotSent
+                            | DispatchPhase::SendStateUnknown
+                            | DispatchPhase::Sent
+                    )
+                    | (Some(DispatchPhase::SendStateUnknown), DispatchPhase::Sent)
+            );
+            if !valid {
+                return Err(TaskBusError::InvalidInput(
+                    "invalid dispatch phase transition".into(),
+                ));
+            }
+            task.dispatch_phase = Some(phase);
+            Ok(true)
+        })
+    }
+
+    /// Retain a task whose original prompt might already be in Gemini.
+    /// The browser worker is gone, but MCP calls for the original ID still work.
+    pub fn record_worker_interruption(&self, task_id: &str) -> Result<(), TaskBusError> {
+        self.update_task_observation(task_id, |task| {
+            if task.status.is_terminal() || task.worker_interrupted {
+                return Ok(false);
+            }
+            task.worker_interrupted = true;
+            task.browser_observation = None;
+            if task.dispatch_phase == Some(DispatchPhase::Sending) {
+                task.dispatch_phase = Some(DispatchPhase::SendStateUnknown);
+            }
+            Ok(true)
+        })
+    }
+
+    pub fn bind_browser_recovery(
+        &self,
+        task_id: &str,
+        binding: BrowserRecovery,
+    ) -> Result<(), TaskBusError> {
+        self.update_task_observation(task_id, |task| {
+            if !task.managed
+                || task.status.is_terminal()
+                || task.dispatch_phase != Some(DispatchPhase::Preparing)
+            {
+                return Err(TaskBusError::Conflict(
+                    "browser recovery must be bound before Send".into(),
+                ));
+            }
+            if let Some(url) = binding.chat_url.as_ref() {
+                if !crate::delegate::is_specific_gemini_chat_url(url) {
+                    return Err(TaskBusError::Conflict(
+                        "invalid browser recovery conversation".into(),
+                    ));
+                }
+                task.recovered_chat_url = Some(url.clone());
+            }
+            task.browser_recovery = Some(binding);
+            Ok(true)
+        })
+    }
+
+    pub fn confirm_browser_chat(
+        &self,
+        task_id: &str,
+        target_id: &str,
+        url: &str,
+    ) -> Result<(), TaskBusError> {
+        self.update_task_observation(task_id, |task| {
+            let matches_binding = task
+                .browser_recovery
+                .as_ref()
+                .and_then(|binding| binding.target_id.as_deref())
+                == Some(target_id);
+            if !matches_binding
+                || task.status.is_terminal()
+                || !matches!(
+                    task.dispatch_phase,
+                    Some(
+                        DispatchPhase::Sent
+                            | DispatchPhase::Sending
+                            | DispatchPhase::SendStateUnknown
+                    )
+                )
+                || !crate::delegate::is_specific_gemini_chat_url(url)
+                || task
+                    .recovered_chat_url
+                    .as_ref()
+                    .is_some_and(|previous| !crate::delegate::gemini_tab_urls_match(previous, url))
+            {
+                return Err(TaskBusError::Conflict(
+                    "browser conversation does not match the active binding".into(),
+                ));
+            }
+            if task.recovered_chat_url.as_deref() == Some(url) {
+                return Ok(false);
+            }
+            task.recovered_chat_url = Some(url.to_owned());
+            Ok(true)
+        })
+    }
+
+    pub(crate) fn record_recovered_chat(
+        &self,
+        task_id: &str,
+        url: &str,
+    ) -> Result<(), TaskBusError> {
+        self.update_task_observation(task_id, |task| {
+            if task.recovered_chat_url.as_deref() == Some(url) {
+                return Ok(false);
+            }
+            task.recovered_chat_url = Some(url.to_owned());
+            Ok(true)
+        })
+    }
+
+    pub fn record_browser_observation(
+        &self,
+        task_id: &str,
+        mut observation: BrowserObservation,
+    ) -> Result<(), TaskBusError> {
+        observation.model = observation.model.map(|model| {
+            truncate_utf8(&self.redactor().redact(TextKind::Source, &model), 128, "…")
+        });
+        if let Some(approval) = &mut observation.approval {
+            approval.card.visible_scope = approval.card.visible_scope.as_deref().map(|scope| {
+                truncate_utf8(&self.redactor().redact(TextKind::Source, scope), 240, "…")
+            });
+        }
+        self.update_task_observation(task_id, |task| {
+            if task.status.is_terminal() || task.browser_observation.as_ref() == Some(&observation)
+            {
+                return Ok(false);
+            }
+            task.browser_observation = Some(observation);
+            Ok(true)
+        })
+    }
+
+    pub(crate) fn clear_interrupted_browser_observation(
+        &self,
+        task_id: &str,
+    ) -> Result<(), TaskBusError> {
+        self.update_task_observation(task_id, |task| {
+            Ok(task.worker_interrupted
+                && !task.status.is_terminal()
+                && task.browser_observation.take().is_some())
+        })
+    }
+
+    pub fn reserve_approval(
+        &self,
+        task_id: &str,
+        pending: &PendingApproval,
+        action: ApprovalAction,
+    ) -> Result<bool, TaskBusError> {
+        let mut reserved = false;
+        self.update_task_observation(task_id, |task| {
+            if task
+                .approval_decisions
+                .iter()
+                .any(|decision| decision.card_id == pending.card.card_id)
+            {
+                return Ok(false);
+            }
+            if task.status.is_terminal()
+                || task.claimed_at.is_none()
+                || task.worker_interrupted
+                || task.acceptance_pending.is_some()
+                || task.dispatch_phase != Some(DispatchPhase::Sent)
+                || task.approval_decisions.len() >= 32
+                || task
+                    .browser_observation
+                    .as_ref()
+                    .and_then(|browser| browser.approval.as_ref())
+                    != Some(pending)
+            {
+                return Err(TaskBusError::Conflict(
+                    "approval no longer belongs to an active task".into(),
+                ));
+            }
+            task.approval_decisions.push(ApprovalDecision {
+                card_id: pending.card.card_id.clone(),
+                action,
+                outcome: "reserved".into(),
+            });
+            reserved = true;
+            Ok(true)
+        })?;
+        Ok(reserved)
+    }
+
+    pub fn record_approval_outcome(
+        &self,
+        task_id: &str,
+        card_id: &str,
+        outcome: &str,
+    ) -> Result<(), TaskBusError> {
+        self.update_task_observation(task_id, |task| {
+            let Some(decision) = task
+                .approval_decisions
+                .iter_mut()
+                .find(|decision| decision.card_id == card_id && decision.outcome == "reserved")
+            else {
+                return Ok(false);
+            };
+            decision.outcome = outcome.to_owned();
+            Ok(true)
+        })
+    }
+
+    fn update_task_observation(
+        &self,
+        task_id: &str,
+        update: impl FnOnce(&mut TaskRecord) -> Result<bool, TaskBusError>,
+    ) -> Result<(), TaskBusError> {
+        let _writer = self.writer.lock().expect("task writer mutex poisoned");
+        let state = self.state.lock().expect("task bus mutex poisoned");
+        let mut data = state.data.clone();
+        let seq = state.seq.saturating_add(1);
+        drop(state);
+        let task = data
+            .tasks
+            .iter_mut()
+            .find(|task| task.task_id == task_id)
+            .ok_or_else(|| TaskBusError::NotFound(task_id.into()))?;
+        if update(task)? {
+            // Observations wake status readers without invalidating prepared MCP claims.
+            task.updated_at = now();
+            self.publish(data, seq, |_| {})?;
+        }
+        Ok(())
+    }
+
     pub fn active_task_id(&self) -> Option<String> {
         let guard = self.state.lock().expect("task bus mutex poisoned");
         guard
@@ -1694,6 +2251,20 @@ impl TaskBus {
             .iter()
             .filter(|task| !task.status.is_terminal())
             .map(|task| task.task_id.clone())
+            .collect()
+    }
+
+    pub fn active_task_activity(&self) -> BTreeMap<String, &'static str> {
+        let guard = self.state.lock().expect("task bus mutex poisoned");
+        guard
+            .data
+            .tasks
+            .iter()
+            .filter(|task| !task.status.is_terminal())
+            .map(|task| {
+                let heartbeat = guard.heartbeats.get(&task.task_id);
+                (task.task_id.clone(), task_activity(task, heartbeat))
+            })
             .collect()
     }
 
@@ -1842,6 +2413,122 @@ mod tests {
             wait_for_global_slot: false,
             force,
         }
+    }
+
+    #[test]
+    fn managed_web_completion_requires_a_claim_and_preserves_receipt_provenance() {
+        let temp = tempdir().unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+        let mut request = sample_req("Inspect a fixture", true);
+        request.managed = Some(Default::default());
+        request.template = Some(TaskTemplate::Recon);
+        let finalize = || {
+            serde_json::from_value(serde_json::json!({
+                "status": "completed",
+                "summary": "A result from the Web page"
+            }))
+            .unwrap()
+        };
+        let unclaimed = bus.submit_task(request.clone()).unwrap();
+        let rejected = bus.finalize_task(&unclaimed.task_id, finalize()).unwrap();
+        assert_eq!(rejected.status, TaskStatus::Failed);
+        assert_eq!(rejected.error_code.as_deref(), Some("task_not_claimed"));
+        assert_eq!(rejected.report.unwrap().formal_receipt, Some(false));
+
+        let claimed = bus.submit_task(request).unwrap();
+        bus.claim_pending_task(Some(&claimed.task_id))
+            .unwrap()
+            .unwrap();
+        let completed = bus.finalize_task(&claimed.task_id, finalize()).unwrap();
+        assert_eq!(completed.status, TaskStatus::Completed);
+        assert_eq!(completed.report.unwrap().formal_receipt, Some(false));
+    }
+
+    #[test]
+    fn browser_receipt_does_not_invalidate_an_in_flight_worker_claim() {
+        let temp = tempdir().unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+        let id = bus
+            .submit_task(sample_req("receipt and claim race", false))
+            .unwrap()
+            .task_id;
+        bus.record_dispatch_phase(&id, DispatchPhase::Preparing)
+            .unwrap();
+        bus.record_dispatch_phase(&id, DispatchPhase::Sending)
+            .unwrap();
+
+        bus.claim_prepared(Some(&id), |_| {
+            bus.record_dispatch_phase(&id, DispatchPhase::Sent)
+        })
+        .unwrap()
+        .unwrap();
+
+        let task = bus.get_task(&id).unwrap().task;
+        assert_eq!(task.dispatch_phase, Some(DispatchPhase::Sent));
+        assert!(task.claimed_at.is_some());
+    }
+
+    #[test]
+    fn appended_instruction_waits_for_worker_fetch_after_restart() {
+        let temp = tempdir().unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+        let task = bus.submit_task(sample_req("initial", false)).unwrap();
+        bus.claim_pending_task(Some(&task.task_id)).unwrap();
+        let appended = bus
+            .append_instruction(&task.task_id, "add Android screenshot", |_| Ok(()))
+            .unwrap();
+        assert!(appended.delivered_at.is_none());
+        assert!(bus.begin_acceptance(&task.task_id, 1).is_err());
+        drop(bus);
+
+        let bus = TaskBus::load(temp.path()).unwrap();
+        let pending = bus.get_task(&task.task_id).unwrap().task;
+        assert!(pending.instructions[0].delivered_at.is_none());
+        let fetched = bus
+            .claim_pending_task(Some(&task.task_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(fetched.instructions[0].text, "add Android screenshot");
+        assert!(
+            bus.get_task(&task.task_id).unwrap().task.instructions[0]
+                .delivered_at
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn uncertain_dispatch_survives_restart_and_only_advances_to_confirmed() {
+        let temp = tempdir().unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+        let id = bus
+            .submit_task(sample_req("late receipt", false))
+            .unwrap()
+            .task_id;
+        for phase in [
+            DispatchPhase::Preparing,
+            DispatchPhase::Sending,
+            DispatchPhase::SendStateUnknown,
+        ] {
+            bus.record_dispatch_phase(&id, phase).unwrap();
+        }
+        let unknown = bus.get_task(&id).unwrap();
+        assert_eq!(unknown.activity(), "awaiting_page_receipt");
+        drop(bus);
+
+        let bus = TaskBus::load(temp.path()).unwrap();
+        assert_eq!(
+            bus.get_task(&id).unwrap().task.dispatch_phase,
+            unknown.task.dispatch_phase
+        );
+        assert!(
+            bus.record_dispatch_phase(&id, DispatchPhase::Sending)
+                .is_err()
+        );
+        bus.record_dispatch_phase(&id, DispatchPhase::Sent).unwrap();
+        let sent = bus.get_task(&id).unwrap();
+        assert_eq!(sent.activity(), "awaiting_claim");
+        assert!(sent.seq > unknown.seq);
+        assert!(sent.task.claimed_at.is_none());
     }
 
     #[test]
@@ -2012,7 +2699,131 @@ mod tests {
     }
 
     #[test]
-    fn detected_approval_card_overrides_a_concurrent_completion() {
+    fn interrupted_tasks_distinguish_a_finished_turn_from_tool_work() {
+        let temp = tempdir().unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+        let id = bus
+            .submit_task(sample_req("Continue original task", false))
+            .unwrap()
+            .task_id;
+        for phase in [
+            DispatchPhase::Preparing,
+            DispatchPhase::Sending,
+            DispatchPhase::Sent,
+        ] {
+            bus.record_dispatch_phase(&id, phase).unwrap();
+        }
+        bus.claim_pending_task(Some(&id)).unwrap();
+        bus.record_worker_interruption(&id).unwrap();
+        assert_eq!(bus.get_task(&id).unwrap().activity(), "interrupted");
+
+        let mut observation = BrowserObservation {
+            response_activity: Some(crate::gemini_dom::ResponseActivity {
+                sidebar_generating: Some(true),
+                turn_complete: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        bus.record_browser_observation(&id, observation.clone())
+            .unwrap();
+        assert_eq!(bus.active_task_activity()[&id], "generating");
+
+        observation
+            .response_activity
+            .as_mut()
+            .unwrap()
+            .sidebar_generating = Some(false);
+        bus.record_browser_observation(&id, observation).unwrap();
+        assert_eq!(bus.active_task_activity()[&id], "idle_needs_continue");
+        let mut snapshot = bus.get_task(&id).unwrap();
+        snapshot.mcp_heartbeat.in_flight_calls = 1;
+        assert_eq!(snapshot.activity(), "tool_running");
+        snapshot.mcp_heartbeat.in_flight_calls = 0;
+        snapshot.mcp_heartbeat.last_activity_at = Some(Utc::now().to_rfc3339());
+        assert_eq!(snapshot.activity(), "interrupted");
+        snapshot.task.status = TaskStatus::Completed;
+        assert_eq!(snapshot.activity(), "terminal");
+
+        bus.clear_interrupted_browser_observation(&id).unwrap();
+        assert_eq!(bus.active_task_activity()[&id], "interrupted");
+    }
+
+    #[test]
+    fn one_time_approval_survives_restart_and_cannot_reopen_terminal_task() {
+        let temp = tempdir().unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+        let id = bus.submit_task(sample_req("Build", false)).unwrap().task_id;
+        for phase in [
+            DispatchPhase::Preparing,
+            DispatchPhase::Sending,
+            DispatchPhase::Sent,
+        ] {
+            bus.record_dispatch_phase(&id, phase).unwrap();
+        }
+        bus.claim_pending_task(Some(&id)).unwrap();
+        let pending = PendingApproval {
+            card: crate::gemini_dom::ApprovalCard {
+                app: None,
+                card_id: "5560643e-04ff-4040-b2bf-1552acc2bf93".into(),
+                tool: "shell_exec".into(),
+                visible_scope: Some("fixture".into()),
+                options: vec!["allow_once".into(), "deny".into(), "always_allow".into()],
+            },
+            target_id: "ego://fixture/target".into(),
+            url: "https://gemini.google.com/app/fixture".into(),
+            completed_calls: 0,
+        };
+        bus.record_browser_observation(
+            &id,
+            BrowserObservation {
+                generating: false,
+                response_activity: None,
+                user_in_control: false,
+                model: None,
+                approval_waiting: true,
+                captcha_waiting: false,
+                approval: Some(pending.clone()),
+            },
+        )
+        .unwrap();
+        assert_eq!(bus.get_task(&id).unwrap().activity(), "approval_waiting");
+        assert!(
+            bus.reserve_approval(&id, &pending, ApprovalAction::AllowOnce)
+                .unwrap()
+        );
+        drop(bus);
+        let bus = TaskBus::load(temp.path()).unwrap();
+        assert!(
+            !bus.reserve_approval(&id, &pending, ApprovalAction::AllowOnce)
+                .unwrap()
+        );
+        assert!(
+            !bus.reserve_approval(&id, &pending, ApprovalAction::Deny)
+                .unwrap()
+        );
+        assert_eq!(
+            bus.get_task(&id).unwrap().task.approval_decisions[0].outcome,
+            "reserved"
+        );
+        bus.record_approval_outcome(&id, &pending.card.card_id, "allow_once_clicked")
+            .unwrap();
+        bus.finalize_task(
+            &id,
+            serde_json::from_str(r#"{"status":"timed_out"}"#).unwrap(),
+        )
+        .unwrap();
+        let mut stale = pending;
+        stale.card.card_id = "new-card".into();
+        assert!(
+            bus.reserve_approval(&id, &stale, ApprovalAction::AllowOnce)
+                .is_err()
+        );
+        assert_eq!(bus.get_task(&id).unwrap().task.status, TaskStatus::TimedOut);
+    }
+
+    #[test]
+    fn approval_card_cannot_overwrite_concurrent_completion() {
         let temp = tempdir().unwrap();
         let bus = TaskBus::load(temp.path()).unwrap();
         let id = bus.submit_task(sample_req("Build", false)).unwrap().task_id;
@@ -2021,9 +2832,9 @@ mod tests {
             (r#"{"status":"needs_human"}"#, TaskStatus::Completed),
             (
                 r#"{"status":"needs_human","approval_card":true,"summary":"Allow/Deny card"}"#,
-                TaskStatus::NeedsHuman,
+                TaskStatus::Completed,
             ),
-            (r#"{"status":"completed"}"#, TaskStatus::NeedsHuman),
+            (r#"{"status":"completed"}"#, TaskStatus::Completed),
         ] {
             let finalized = bus
                 .finalize_task(&id, serde_json::from_str(request).unwrap())
@@ -2446,7 +3257,7 @@ mod tests {
             0
         );
 
-        // Non-last task finalization + approval_override works even when another task is last.
+        // Non-last task finalization works even when another task is last.
         let (done_a, changed_a) = bus
             .finalize_with_transition(
                 &task_a.task_id,
@@ -2461,8 +3272,8 @@ mod tests {
                 serde_json::from_str(r#"{"status":"needs_human","approval_card":true}"#).unwrap(),
             )
             .unwrap();
-        assert!(changed_override);
-        assert_eq!(override_a.status, TaskStatus::NeedsHuman);
+        assert!(!changed_override);
+        assert_eq!(override_a.status, TaskStatus::Completed);
 
         // Cancel remaining task B.
         let (cancelled_b, changed_b) = bus.cancel_with_transition(&task_b.task_id).unwrap();

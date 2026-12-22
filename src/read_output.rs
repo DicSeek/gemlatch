@@ -7,8 +7,14 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    let mut digest = Sha256::new();
+    digest.update(bytes);
+    sha256_finish_hex(digest)
+}
+
+pub(crate) fn sha256_finish_hex(digest: Sha256) -> String {
     let mut hex = String::with_capacity(64);
-    for byte in Sha256::digest(bytes) {
+    for byte in digest.finalize() {
         write!(hex, "{byte:02x}").expect("writing to String");
     }
     hex

@@ -245,11 +245,15 @@ fn powershell_script(command: &str) -> String {
 #[cfg(windows)]
 fn cmd_command(command: &str) -> io::Result<Command> {
     let mut invocation = Command::new("cmd.exe");
-    invocation.args(["/D", "/S", "/C"]);
-    // cmd uses its own quoting rules, not the MSVC argv rules applied by arg().
-    // /S strips exactly the wrapper pair; embedded quotes/metacharacters belong
-    // to the explicitly supplied free-form shell command and remain unchanged.
-    invocation.raw_arg(format!("\"chcp 65001>nul & {command}\""));
+    invocation.args(["/D", "/V:ON", "/S", "/C"]);
+    // A hidden cmd can cache its initial encoding for redirected output.
+    // Start the command interpreter after chcp so it inherits UTF-8 on both pipes.
+    // Delayed expansion passes the script to the inner cmd without having the
+    // outer interpreter consume its quotes, percent signs, or metacharacters.
+    invocation.env("GEMLATCH_CMD_SCRIPT", command);
+    invocation.raw_arg(
+        r#""chcp 65001>nul & "%SystemRoot%\System32\cmd.exe" /D /S /C "!GEMLATCH_CMD_SCRIPT!"""#,
+    );
     Ok(invocation)
 }
 

@@ -240,7 +240,7 @@ async fn cmd_preserves_embedded_quotes_and_uses_validated_cwd() {
     std::fs::create_dir(root.path().join("目录")).unwrap();
     let result = shell::execute(
         root.path(),
-        "echo \"hello world\" > \"中文 文件.txt\" & type \"中文 文件.txt\"",
+        "echo \"hello & world!\" > \"中文 文件.txt\" & type \"中文 文件.txt\" & echo 中文",
         Some("目录"),
         shell::Shell::Cmd,
         Some(5000),
@@ -249,6 +249,7 @@ async fn cmd_preserves_embedded_quotes_and_uses_validated_cwd() {
     .await
     .unwrap();
     assert_eq!(result.exit_code, Some(0), "{result:?}");
-    assert!(result.stdout.contains("\"hello world\""), "{result:?}");
+    assert!(result.stdout.contains("\"hello & world!\""), "{result:?}");
+    assert!(result.stdout.contains("中文"), "{result:?}");
     assert!(root.path().join("目录/中文 文件.txt").is_file());
 }

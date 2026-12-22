@@ -69,6 +69,7 @@ jobs:
       - run: node tests/gemini_probe_fixtures.js
       - run: node tests/gemini_mode_fixtures.js
       - run: node tests/gemini_mention_fixtures.js
+      - run: node --test tests/ego_runner_release.mjs tests/gemini_notifications.mjs
       - run: python3 tests/release_receipts_test.py
 
   msrv:
