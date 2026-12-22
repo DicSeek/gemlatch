@@ -234,13 +234,28 @@ fn delegate_concurrent_flag_parsing_and_conflicts() {
     };
     assert!(args.concurrent);
 
-    for conflicting_flag in [
-        vec!["--force"],
-        vec!["--continue"],
-        vec!["--tab-url", "https://gemini.google.com/app/abc123"],
-    ] {
+    let pinned = Cli::try_parse_from([
+        "gemlatch",
+        "delegate",
+        "--prompt",
+        "task",
+        "--concurrent",
+        "--tab-url",
+        "https://gemini.google.com/app/abc123",
+    ])
+    .unwrap();
+    let Some(Commands::Delegate(args)) = pinned.command else {
+        panic!("expected delegate command");
+    };
+    assert!(args.concurrent);
+    assert_eq!(
+        args.tab_url.as_deref(),
+        Some("https://gemini.google.com/app/abc123")
+    );
+
+    for conflicting_flag in ["--force", "--continue"] {
         let mut argv = vec!["gemlatch", "delegate", "--prompt", "task", "--concurrent"];
-        argv.extend(conflicting_flag);
+        argv.push(conflicting_flag);
         assert!(
             Cli::try_parse_from(argv).is_err(),
             "expected --concurrent conflict"
