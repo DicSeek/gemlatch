@@ -421,7 +421,7 @@ pub(super) struct DelegateArgs {
     /// Start a fresh Gemini Web chat (default).
     #[arg(long, conflicts_with = "continue_chat")]
     pub(super) new_chat: bool,
-    /// Reuse the previous Gemini Web chat and reselect its configured app.
+    /// Reuse the previous Gemini Web chat and prefix the message with its configured @AppName.
     #[arg(long = "continue", conflicts_with = "new_chat")]
     pub(super) continue_chat: bool,
     /// Attach to an already-open Gemini Web tab matching this gemini.google.com URL (implies --continue).

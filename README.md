@@ -47,7 +47,7 @@ With the ego driver, add `--new-chat --delete-chat-on-close` to a delegate comma
    Open [gemini.google.com/devmode](https://gemini.google.com/devmode), add a Custom App with `https://<domain>/mcp/<key>`, choose `Streamable HTTP`, and save.
 
 3. **Choose how to work**
-   - **Direct in Gemini Web (local project)**: open a new Gemini Web chat, mention `@<AppName>` once (follow-up turns in the same chat do not need `@`), and inspect or edit your repo. Writes trigger Gemini's native **Allow / Deny** card.
+   - **Direct in Gemini Web (local project)**: open a new chat and mention `@<AppName>` to inspect or edit your repo. If Gemini says the app is unmounted in an existing chat, start your follow-up with `@<AppName>` using the name you entered during setup. Writes trigger Gemini's native **Allow / Deny** card.
    - **Host Agent Delegation (optional)**: restart with `--enable-delegate` (Windows: `start-delegate.bat`), launch Chrome with `--remote-debugging-port=9222 --user-data-dir=<dir>` (Windows: `.\scripts\start-chrome.ps1`), refresh your Custom App tools in Developer Mode, run:
      ```bash
      gemlatch install-rule --agent claude --mention "YOUR_APP_NAME"

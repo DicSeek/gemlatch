@@ -549,11 +549,10 @@ pub async fn send_prompt(
 pub(crate) async fn send_follow_up(
     cdp: &CdpClient,
     selectors: &DomSelectors,
-    mention: Option<&str>,
     text: &str,
     expected_url: &str,
 ) -> Result<(), DomError> {
-    let prepared = prepare_prompt(cdp, selectors, mention, text, Some(expected_url)).await?;
+    let prepared = prepare_prompt(cdp, selectors, None, text, Some(expected_url)).await?;
     submit_prepared_prompt(cdp, selectors, &prepared)
         .await
         .map(|_| ())

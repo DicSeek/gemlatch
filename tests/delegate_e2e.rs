@@ -1606,11 +1606,11 @@ async fn delegate_new_chat_continue_markdown_and_selectors_work() {
     assert!(String::from_utf8_lossy(&out2.stdout).contains("## GemLatch Delegate Report"));
     {
         let input = inserted.lock().unwrap();
-        assert_eq!(&input[..2], &["@", app]);
-        assert_eq!(input.iter().filter(|part| *part == "@").count(), 1);
+        assert_eq!(input.len(), 1, "{input:?}");
+        assert!(input[0].starts_with(&format!("@{app} Please call")));
     }
 
-    // A caller can select a different configured app when pinning the original tab.
+    // A caller can supply the installed app name when pinning the original tab.
     let explicit_app = "另一个测试应用";
     inserted.lock().unwrap().clear();
     let out3 = run_cli(vec![
@@ -1632,8 +1632,8 @@ async fn delegate_new_chat_continue_markdown_and_selectors_work() {
     let report3 = cli_json(&out3, 0);
     assert_eq!(report3["chat_url"], report["chat_url"]);
     let input = inserted.lock().unwrap();
-    assert_eq!(&input[..2], &["@", explicit_app]);
-    assert_eq!(input.iter().filter(|part| *part == "@").count(), 1);
+    assert_eq!(input.len(), 1, "{input:?}");
+    assert!(input[0].starts_with(&format!("@{explicit_app} Please call")));
 }
 
 #[tokio::test]
@@ -2933,9 +2933,8 @@ async fn verify_nonce_case(template: &str, case: NonceCase) {
 
     let input = inserted.lock().unwrap();
     if let Some(app) = app {
-        assert_eq!(input.len(), 8, "{input:?}");
+        assert_eq!(input.len(), 5, "{input:?}");
         assert_eq!(&input[..3], &["@", app, " "]);
-        assert_eq!(&input[4..7], &["@", app, " "]);
     }
     let prompts = input
         .iter()
@@ -2949,10 +2948,11 @@ async fn verify_nonce_case(template: &str, case: NonceCase) {
         assert_eq!(prompts.len(), 1, "{prompts:?}");
     } else {
         assert_eq!(prompts.len(), 2, "{prompts:?}");
+        let prefix = app.map_or_else(String::new, |app| format!("@{app} "));
         assert_eq!(
             prompts[1].as_str(),
             format!(
-                "Please resend the same result wrapped with [[[GL_RESULT_{nonce}]]] and [[[END_GL_RESULT_{nonce}]]]."
+                "{prefix}Please resend the same result wrapped with [[[GL_RESULT_{nonce}]]] and [[[END_GL_RESULT_{nonce}]]]."
             )
         );
     }

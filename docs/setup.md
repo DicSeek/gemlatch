@@ -107,7 +107,7 @@ Keep `--allowlist` outside `--root` (startup fails closed otherwise). If `./secr
 | Worker (`--enable-delegate`, `/mcp/<key>` via tunnel) | **11** | **12** | **13** |
 | Web Lead (`--enable-delegate --enable-web-lead`, `/mcp/lead/<lead_key>`) | **16** | **17** | **18** |
 | LocalHost (`--enable-delegate`, `http://127.0.0.1:3006/mcp/<key>`) | **18** | **19** | **20** |
-5. **Chat with `@<AppName>`**: mention `@<AppName>` **once per new conversation** to activate it (follow-up turns in the same chat do not need `@`; `gemlatch delegate --new-chat --mention <name>` handles activation and `--continue` skips `@`).
+5. **Chat with `@<AppName>`**: use the app name you entered in Gemini Web. `gemlatch delegate --new-chat --mention <name>` selects that app from the menu. When continuing a chat, GemLatch puts the configured or previously saved `@<AppName>` at the start of the message as plain text.
 
 ![Demo 1: @gemlatch local coding agent & official Allow/Deny card](images/demo-1-coding-agent.gif)
 

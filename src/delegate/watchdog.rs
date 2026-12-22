@@ -413,14 +413,11 @@ impl DelegatePage<'_> {
     }
 
     async fn send_follow_up(&self, text: &str) -> Result<(), DomError> {
-        send_follow_up(
-            &self.cdp,
-            self.selectors,
-            self.mentioned_app.as_deref(),
-            text,
-            &self.current_url,
-        )
-        .await
+        let text = self
+            .mentioned_app
+            .as_deref()
+            .map_or_else(|| text.to_owned(), |app| format!("@{app} {text}"));
+        send_follow_up(&self.cdp, self.selectors, &text, &self.current_url).await
     }
 
     async fn bound_reply(&self) -> Option<String> {
@@ -2207,7 +2204,15 @@ impl DelegatePage<'_> {
         trigger.push_str(&format!(
             " Pass task_id=\"{task_id}\" on every GemLatch tool call, including read-only tools and commands."
         ));
-        let trigger = self.redactor.redact(TextKind::Source, &trigger);
+        let mut trigger = self.redactor.redact(TextKind::Source, &trigger);
+        let menu_mention = if required_chat.is_some() {
+            if let Some(app) = mentioned_app.as_deref() {
+                trigger = format!("@{app} {trigger}");
+            }
+            None
+        } else {
+            mentioned_app.as_deref()
+        };
         if opts
             .dispatch_paused
             .as_ref()
@@ -2218,7 +2223,7 @@ impl DelegatePage<'_> {
         let prepared = prepare_prompt(
             cdp,
             selectors,
-            mentioned_app.as_deref(),
+            menu_mention,
             &trigger,
             Some(required_chat.unwrap_or(current_url)),
         )
