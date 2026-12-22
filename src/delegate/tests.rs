@@ -156,7 +156,7 @@ async fn select_or_open_leased_tab_attaches_to_matching_tab_url_or_errors_cleanl
     ];
     let selectors = DomSelectors::default();
 
-    let (found, skip_mention, opened_new_tab, lease) = select_or_open_leased_tab(
+    let (found, opened_new_tab, lease) = select_or_open_leased_tab(
         port,
         &targets,
         None,
@@ -172,7 +172,6 @@ async fn select_or_open_leased_tab_attaches_to_matching_tab_url_or_errors_cleanl
     .await
     .unwrap();
     assert_eq!(found.id, "TAB_TARGET");
-    assert!(skip_mention);
     assert!(!opened_new_tab);
     let second = select_or_open_leased_tab(
         port,

@@ -412,6 +412,17 @@ impl DelegatePage<'_> {
         }
     }
 
+    async fn send_follow_up(&self, text: &str) -> Result<(), DomError> {
+        send_follow_up(
+            &self.cdp,
+            self.selectors,
+            self.mentioned_app.as_deref(),
+            text,
+            &self.current_url,
+        )
+        .await
+    }
+
     async fn bound_reply(&self) -> Option<String> {
         if self.web_meta.send_phase.as_deref() == Some("send_state_unknown") {
             return None;
@@ -1414,7 +1425,7 @@ pub(super) async fn execute_prepared(
         None
     };
     let dispatch_wait_started = Instant::now();
-    let (target, skip_mention, opened_new_tab, target_lease) = match select_or_open_leased_tab(
+    let (target, opened_new_tab, target_lease) = match select_or_open_leased_tab(
         opts.cdp_port,
         &targets,
         session.as_ref(),
@@ -1602,10 +1613,10 @@ pub(super) async fn execute_prepared(
         tokio::select! {
             biased;
             _ = ct.cancelled() => None,
-            res = Box::pin(page.prepare_and_send(session.as_ref(), skip_mention)) => Some(res),
+            res = Box::pin(page.prepare_and_send(session.as_ref())) => Some(res),
         }
     } else {
-        Some(Box::pin(page.prepare_and_send(session.as_ref(), skip_mention)).await)
+        Some(Box::pin(page.prepare_and_send(session.as_ref())).await)
     };
     let prepare_and_send_ms = prepare_started.elapsed().as_millis() as u64;
     let baseline = match prepare_outcome {
@@ -1829,7 +1840,6 @@ impl DelegatePage<'_> {
     async fn prepare_and_send(
         &mut self,
         session: Option<&DelegateSession>,
-        skip_mention: bool,
     ) -> Result<ReplyBaseline, StartError> {
         let Self {
             opts,
@@ -2168,16 +2178,7 @@ impl DelegatePage<'_> {
             .and_then(|saved| saved.mentioned_app.as_deref())
             .map(|name| name.trim().trim_start_matches('@'))
             .filter(|name| !name.is_empty());
-        *mentioned_app = match (skip_mention, requested_app, saved_app) {
-            (true, Some(requested), Some(saved)) if requested != saved => None,
-            (true, requested, saved) => requested.or(saved).map(str::to_owned),
-            (false, requested, _) => requested.map(str::to_owned),
-        };
-        let mention_to_use = if skip_mention {
-            None
-        } else {
-            opts.mention.as_deref()
-        };
+        *mentioned_app = requested_app.or(saved_app).map(str::to_owned);
         let mut trigger = if opts.template.is_some_and(TaskTemplate::is_read_only) {
             format!(
                 "Please call gemlatch tool `get_pending_task` with task_id=\"{task_id}\" to read the full specification. Use only read-only tools and wrap the result in your final assistant message with the nonce delimiters from the task instructions."
@@ -2217,7 +2218,7 @@ impl DelegatePage<'_> {
         let prepared = prepare_prompt(
             cdp,
             selectors,
-            mention_to_use,
+            mentioned_app.as_deref(),
             &trigger,
             Some(required_chat.unwrap_or(current_url)),
         )
@@ -3114,8 +3115,7 @@ async fn watchdog_loop(
                     "There are new requirements for task_id=\"{}\". Call get_pending_task for this exact ID, handle the appended instructions and then complete the same task.",
                     page.task_id
                 );
-                let outcome =
-                    send_follow_up(&page.cdp, page.selectors, &nudge, &page.current_url).await;
+                let outcome = page.send_follow_up(&nudge).await;
                 guard.release_after_send(page.opts.launch_stagger_ms).await;
                 if let Err(DomError::ApprovalRequired { url, .. }) = outcome
                     && page.observe_chat_url(&url, None, session, last_saved_url)
@@ -3260,8 +3260,7 @@ async fn watchdog_loop(
             let nudge = format!("Please resend the same result wrapped with {open} and {close}.");
             let follow_up_res = match page.acquire_follow_up_guard().await {
                 Some(guard) => {
-                    let res =
-                        send_follow_up(&page.cdp, page.selectors, &nudge, &page.current_url).await;
+                    let res = page.send_follow_up(&nudge).await;
                     guard.release_after_send(page.opts.launch_stagger_ms).await;
                     res
                 }
@@ -3308,8 +3307,7 @@ async fn watchdog_loop(
             );
             let nudge_res = match page.acquire_follow_up_guard().await {
                 Some(guard) => {
-                    let res =
-                        send_follow_up(&page.cdp, page.selectors, &nudge, &page.current_url).await;
+                    let res = page.send_follow_up(&nudge).await;
                     guard.release_after_send(page.opts.launch_stagger_ms).await;
                     res
                 }

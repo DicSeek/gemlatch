@@ -386,7 +386,7 @@ pub(super) async fn select_or_open_leased_tab(
     batch_id: Option<&str>,
     ttl_sec: u64,
     ui_lock_timeout: Duration,
-) -> Result<(CdpTarget, bool, bool, CdpTargetLease), String> {
+) -> Result<(CdpTarget, bool, CdpTargetLease), String> {
     let pages: Vec<&CdpTarget> = targets
         .iter()
         .filter(|t| t.target_type == "page" && t.web_socket_debugger_url.is_some())
@@ -403,7 +403,7 @@ pub(super) async fn select_or_open_leased_tab(
         for found in matches {
             matched_any = true;
             match CdpTargetLease::try_acquire(cdp_port, &found.id, task_id, batch_id, ttl_sec) {
-                Ok(Some(lease)) => return Ok(((*found).clone(), true, false, lease)),
+                Ok(Some(lease)) => return Ok(((*found).clone(), false, lease)),
                 Ok(None) => continue,
                 Err(err) => return Err(format!("failed to acquire CDP target lease: {err}")),
             }
@@ -436,7 +436,7 @@ pub(super) async fn select_or_open_leased_tab(
             for found in matches {
                 matched_any = true;
                 match CdpTargetLease::try_acquire(cdp_port, &found.id, task_id, batch_id, ttl_sec) {
-                    Ok(Some(lease)) => return Ok((found.clone(), true, false, lease)),
+                    Ok(Some(lease)) => return Ok((found.clone(), false, lease)),
                     Ok(None) => continue,
                     Err(err) => return Err(format!("failed to acquire CDP target lease: {err}")),
                 }
@@ -486,7 +486,7 @@ pub(super) async fn select_or_open_leased_tab(
             && !probe.rate_limited
             && idle_tab_input_is_empty(&cdp, selectors).await
         {
-            return Ok(((*candidate).clone(), false, false, lease));
+            return Ok(((*candidate).clone(), false, lease));
         }
         drop(lease);
     }
@@ -520,7 +520,7 @@ pub(super) async fn select_or_open_leased_tab(
         if reusable {
             let mut reused = (*found).clone();
             reused.url = GEMINI_APP_URL.to_string();
-            return Ok((reused, false, false, lease));
+            return Ok((reused, false, lease));
         }
         drop(lease);
     }
@@ -536,7 +536,7 @@ pub(super) async fn select_or_open_leased_tab(
             Err(error) => return Err(format!("failed to open Gemini tab via CDP: {error}")),
         };
         match CdpTargetLease::try_acquire(cdp_port, &tab.id, task_id, batch_id, ttl_sec) {
-            Ok(Some(lease)) => return Ok((tab, false, true, lease)),
+            Ok(Some(lease)) => return Ok((tab, true, lease)),
             Ok(None) => {
                 // Another concurrent worker observed and leased this fresh `/app` tab
                 // before our `open_tab` response returned; preserve that worker's tab

@@ -1513,6 +1513,7 @@ async fn delegate_preflight_failures_return_exit_code_one() {
 
 #[tokio::test]
 async fn delegate_new_chat_continue_markdown_and_selectors_work() {
+    let app = "小G测试应用";
     let gw = GatewayGuard::spawn(true).await;
     let (cdp_port, inserted) =
         spawn_mock_chrome(gw.port, gw.key.clone(), MockMode::NormalMcp).await;
@@ -1542,7 +1543,7 @@ async fn delegate_new_chat_continue_markdown_and_selectors_work() {
         "--cdp-port".into(),
         cdp_port.to_string(),
         "--mention".into(),
-        "gemlatch".into(),
+        app.into(),
         "--new-chat".into(),
         "--timeout-sec".into(),
         "15".into(),
@@ -1577,7 +1578,7 @@ async fn delegate_new_chat_continue_markdown_and_selectors_work() {
     assert!(gw.active_task_id().await.is_none());
     assert!(inserted.lock().unwrap().iter().any(|s| s == "@"));
 
-    // 2. --continue with --format markdown skips @ mention
+    // 2. --continue with --format markdown reselects the app saved by the first turn
     inserted.lock().unwrap().clear();
     let out2 = run_cli(vec![
         "delegate".into(),
@@ -1589,8 +1590,6 @@ async fn delegate_new_chat_continue_markdown_and_selectors_work() {
         gw.port.to_string(),
         "--cdp-port".into(),
         cdp_port.to_string(),
-        "--mention".into(),
-        "gemlatch".into(),
         "--continue".into(),
         "--timeout-sec".into(),
         "15".into(),
@@ -1605,7 +1604,36 @@ async fn delegate_new_chat_continue_markdown_and_selectors_work() {
         String::from_utf8_lossy(&out2.stderr)
     );
     assert!(String::from_utf8_lossy(&out2.stdout).contains("## GemLatch Delegate Report"));
-    assert!(!inserted.lock().unwrap().iter().any(|s| s == "@"));
+    {
+        let input = inserted.lock().unwrap();
+        assert_eq!(&input[..2], &["@", app]);
+        assert_eq!(input.iter().filter(|part| *part == "@").count(), 1);
+    }
+
+    // A caller can select a different configured app when pinning the original tab.
+    let explicit_app = "另一个测试应用";
+    inserted.lock().unwrap().clear();
+    let out3 = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "Follow up in the pinned conversation".into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        cdp_port.to_string(),
+        "--tab-url".into(),
+        report["chat_url"].as_str().unwrap().into(),
+        "--mention".into(),
+        explicit_app.into(),
+        "--timeout-sec".into(),
+        "15".into(),
+    ])
+    .await;
+    let report3 = cli_json(&out3, 0);
+    assert_eq!(report3["chat_url"], report["chat_url"]);
+    let input = inserted.lock().unwrap();
+    assert_eq!(&input[..2], &["@", explicit_app]);
+    assert_eq!(input.iter().filter(|part| *part == "@").count(), 1);
 }
 
 #[tokio::test]
@@ -2825,7 +2853,8 @@ async fn verify_nonce_case(template: &str, case: NonceCase) {
         },
     )
     .await;
-    let out = run_cli(vec![
+    let app = matches!(case, NonceCase::ValidAfterRetry).then_some("验收助手");
+    let mut args = vec![
         "delegate".into(),
         "--prompt".into(),
         "Find the project's entry point".into(),
@@ -2841,8 +2870,11 @@ async fn verify_nonce_case(template: &str, case: NonceCase) {
         "--allow-text-sentinel".into(),
         "--timeout-sec".into(),
         "25".into(),
-    ])
-    .await;
+    ];
+    if let Some(app) = app {
+        args.extend(["--mention".into(), app.into()]);
+    }
+    let out = run_cli(args).await;
     let invalid = checkpoint_blocked || matches!(case, NonceCase::InvalidAfterRetry);
     assert_eq!(
         out.status.code(),
@@ -2899,7 +2931,18 @@ async fn verify_nonce_case(template: &str, case: NonceCase) {
         assert!(full.get("partial_output").is_none());
     }
 
-    let prompts = inserted.lock().unwrap();
+    let input = inserted.lock().unwrap();
+    if let Some(app) = app {
+        assert_eq!(input.len(), 8, "{input:?}");
+        assert_eq!(&input[..3], &["@", app, " "]);
+        assert_eq!(&input[4..7], &["@", app, " "]);
+    }
+    let prompts = input
+        .iter()
+        .filter(|part| {
+            !part.trim().is_empty() && part.as_str() != "@" && Some(part.as_str()) != app
+        })
+        .collect::<Vec<_>>();
     assert!(!prompts[0].contains("report_task_done"), "{prompts:?}");
     assert!(!prompts[0].contains("GEMLATCH_DONE"), "{prompts:?}");
     if checkpoint_blocked || matches!(case, NonceCase::Valid) {
@@ -2907,7 +2950,7 @@ async fn verify_nonce_case(template: &str, case: NonceCase) {
     } else {
         assert_eq!(prompts.len(), 2, "{prompts:?}");
         assert_eq!(
-            prompts[1],
+            prompts[1].as_str(),
             format!(
                 "Please resend the same result wrapped with [[[GL_RESULT_{nonce}]]] and [[[END_GL_RESULT_{nonce}]]]."
             )

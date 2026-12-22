@@ -90,10 +90,10 @@ gemlatch task probe-cdp --cdp-port 9222
 # 2. 发起新对话委派（阻塞直到完工，等待期间上层 Agent 0 Token）
 gemlatch delegate --task-file .gemlatch/task.md --mention gemlatch --new-chat --format json
 
-# 3. 验收不通过时复用同一会话打回返工（跳过 @ 唤醒）
+# 3. 验收不通过时复用同一会话打回返工（自动重新 @ 已保存的应用）
 gemlatch delegate --task-file .gemlatch/review.md --continue --format json
 
-# 3b. 手动接管已打开的 Gemini 会话标签页（Gemini Web 改版导致 @ 菜单失效时的稳定兜底）
+# 3b. 指定已打开的 Gemini 会话，可用 --mention 指定要重新挂载的应用
 gemlatch delegate --task-file .gemlatch/task.md --continue --tab-url "https://gemini.google.com/app/<id>" --format json
 
 # 4. 查看当前任务状态与 MCP 心跳 / 取消卡死任务

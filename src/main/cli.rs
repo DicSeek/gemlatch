@@ -406,7 +406,7 @@ pub(super) struct DelegateArgs {
     /// Local Chrome DevTools Protocol (CDP) port.
     #[arg(long, default_value_t = 9222)]
     pub(super) cdp_port: u16,
-    /// Custom MCP App name to @-mention in a new Gemini Web chat (or GEMLATCH_MENTION env).
+    /// Custom MCP App name to @-mention in Gemini Web (or GEMLATCH_MENTION env).
     #[arg(long)]
     pub(super) mention: Option<String>,
     /// Required Gemini Web UI mode (e.g. "task" or "chat"; or GEMLATCH_UI_MODE env). Fails closed if unmet.
@@ -421,10 +421,10 @@ pub(super) struct DelegateArgs {
     /// Start a fresh Gemini Web chat (default).
     #[arg(long, conflicts_with = "continue_chat")]
     pub(super) new_chat: bool,
-    /// Reuse the previous Gemini Web chat tab and skip @-mention.
+    /// Reuse the previous Gemini Web chat and reselect its configured app.
     #[arg(long = "continue", conflicts_with = "new_chat")]
     pub(super) continue_chat: bool,
-    /// Attach to an already-open Gemini Web tab matching this gemini.google.com URL (implies --continue and skips @-mention).
+    /// Attach to an already-open Gemini Web tab matching this gemini.google.com URL (implies --continue).
     #[arg(long = "tab-url", conflicts_with = "new_chat")]
     pub(super) tab_url: Option<String>,
     /// Cancel any currently active task before submitting this one.
@@ -515,7 +515,7 @@ pub(super) struct DelegateBatchArgs {
     /// Local Chrome DevTools Protocol (CDP) port.
     #[arg(long, default_value_t = 9222)]
     pub(super) cdp_port: u16,
-    /// Custom MCP App name to @-mention in a new Gemini Web chat (or GEMLATCH_MENTION env).
+    /// Custom MCP App name to @-mention in Gemini Web (or GEMLATCH_MENTION env).
     #[arg(long)]
     pub(super) mention: Option<String>,
     /// Default Gemini Web UI mode (or GEMLATCH_UI_MODE env).
