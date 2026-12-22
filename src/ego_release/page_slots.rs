@@ -153,6 +153,15 @@ pub(crate) struct Reservation {
 }
 
 impl Reservation {
+    pub(crate) fn release_unopened(self, port: u16) {
+        if let Ok(Some(_lock)) = try_space_lock(&format!("ego page slots:{port}"), true)
+            && self.slot.target.is_none()
+            && still_reserved(&self.path, &self.slot)
+        {
+            let _ = fs::remove_file(self.path);
+        }
+    }
+
     pub(crate) fn bind(mut self, address: &str) -> io::Result<()> {
         let (space, target) = address
             .strip_prefix("ego://")
@@ -265,7 +274,7 @@ pub(super) async fn review_missing_record(port: u16, task_id: &str) -> io::Resul
         .into_iter()
         .find(|(_, slot)| slot.task_id == task_id)
     else {
-        return Ok(json!({"closed":false,"reason":"slot_absent"}));
+        return super::page_queue::review_saved_task_without_slot(port, task_id).await;
     };
     let Some(target) = slot.target.as_deref() else {
         return Ok(json!({"closed":false,"reason":"target_not_bound"}));

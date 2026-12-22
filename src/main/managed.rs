@@ -991,11 +991,22 @@ impl WorkspaceManager {
                             if let Some(bus) = current.task_bus() {
                                 if let Ok(snap) = bus.get_task(&lease.task_id)
                                     && !snap.task.status.is_terminal()
-                                    && let Err(error) = bus.finalize_task(
+                                {
+                                    let lost_before_send = snap.task.claimed_at.is_none()
+                                        && matches!(snap.task.dispatch_phase,
+                                            None | Some(gemlatch::task_bus::DispatchPhase::Preparing
+                                                | gemlatch::task_bus::DispatchPhase::NotSent))
+                                        && lease.worker_pid.is_some_and(|pid| !worker_may_be_alive(pid, None));
+                                    let (status, summary, code) = if lost_before_send {
+                                        (TaskStatus::Failed, "Managed worker exited before sending to Gemini.", "worker_lost_before_send")
+                                    } else {
+                                        (TaskStatus::TimedOut, "managed execution deadline or worker health failed", "timed_out")
+                                    };
+                                    if let Err(error) = bus.finalize_task(
                                         &lease.task_id,
                                         FinalizeTaskRequest {
-                                            status: TaskStatus::TimedOut,
-                                            summary: Some("managed execution deadline or worker health failed".into()),
+                                            status,
+                                            summary: Some(summary.into()),
                                             changed_files: vec![],
                                             verification: None,
                                             blockers: vec![],
@@ -1004,7 +1015,7 @@ impl WorkspaceManager {
                                             abort_inflight: true,
                                             approval_card: false,
                                             actual_model: None,
-                                            error_code: Some("timed_out".into()),
+                                            error_code: Some(code.into()),
                                             duration_ms: None,
                                             approval_tool: None,
                                         },
@@ -1017,6 +1028,7 @@ impl WorkspaceManager {
                                         &format!("cannot persist task cancellation: {error}"),
                                     );
                                     continue;
+                                }
                                 }
                                 if bus.in_flight_calls_for_task(&lease.task_id) > 0 {
                                     manager.record_recovery_or_log(

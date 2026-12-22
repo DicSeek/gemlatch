@@ -38,7 +38,22 @@ pub(super) async fn run_managed(
     let id = &prepared.submitted.task_id;
     match spawn_worker(&prepared) {
         Ok(pid) => {
-            let mut receipt = json!({"task_id": id, "status": "running", "worker_pid": pid, "session_url": prepared.session_url()});
+            // Persist the spawned PID before returning to a short-lived launcher.
+            // The worker also registers itself, so either side can win this race.
+            let registered = post_json::<Value>(
+                prepared.opts.port,
+                &format!("/local/tasks/{id}/worker"),
+                &json!({"pid":pid}),
+                Duration::from_secs(2),
+            )
+            .await
+            .is_ok();
+            let status = if registered {
+                "running"
+            } else {
+                "startup_unconfirmed"
+            };
+            let mut receipt = json!({"task_id": id, "status": status, "worker_pid": pid, "session_url": prepared.session_url()});
             if receipt.to_string().len() >= prepared.opts.max_stdout_bytes {
                 receipt.as_object_mut().unwrap().remove("session_url");
             }
@@ -72,11 +87,9 @@ fn spawn_worker(prepared: &PreparedDelegate) -> io::Result<u32> {
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
-        use std::os::windows::process::CommandExt;
         use windows_sys::Win32::Foundation::{
             HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
         };
-        use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, DETACHED_PROCESS};
         // A caller using Command::output waits for EOF. An inherited copy of
         // the dispatcher's pipe could keep the caller waiting until task exit.
         for handle in [
@@ -91,7 +104,6 @@ fn spawn_worker(prepared: &PreparedDelegate) -> io::Result<u32> {
                 return Err(io::Error::last_os_error());
             }
         }
-        command.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
     }
     #[cfg(unix)]
     {
@@ -107,6 +119,23 @@ fn spawn_worker(prepared: &PreparedDelegate) -> io::Result<u32> {
             });
         }
     }
+    #[cfg(windows)]
+    let mut child = {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+        use windows_sys::Win32::System::Threading::{
+            CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, DETACHED_PROCESS,
+        };
+        let flags = CREATE_NO_WINDOW | DETACHED_PROCESS;
+        command.creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB);
+        match command.spawn() {
+            Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+                command.creation_flags(flags).spawn()?
+            }
+            result => result?,
+        }
+    };
+    #[cfg(not(windows))]
     let mut child = command.spawn()?;
     let write = child
         .stdin

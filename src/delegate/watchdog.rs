@@ -303,6 +303,7 @@ struct DelegatePage<'a> {
     task_id: &'a str,
     current_url: String,
     allow_created_chat: bool,
+    confirmed_chat_saved: bool,
     captcha_seen: bool,
     mentioned_app: Option<String>,
     web_meta: WebSessionMeta,
@@ -1430,6 +1431,11 @@ pub(super) async fn execute_prepared(
     {
         Ok(quad) => quad,
         Err(err) => {
+            if err == super::session::PAGE_BUDGET_BEFORE_OPEN
+                && let Some(reservation) = page_slot
+            {
+                reservation.release_unopened(opts.port);
+            }
             handle_dispatch_error(&opts, &task_id, true).await;
             return Err(DelegateError::new(DelegateErrorKind::CdpUnavailable, err)
                 .with_send_phase("not_sent"));
@@ -1576,6 +1582,7 @@ pub(super) async fn execute_prepared(
         task_id: &task_id,
         current_url: target.url.clone(),
         allow_created_chat: false,
+        confirmed_chat_saved: false,
         captcha_seen: false,
         mentioned_app: None,
         web_meta: WebSessionMeta {
@@ -2251,6 +2258,9 @@ impl DelegatePage<'_> {
                     .map(|_| crate::ego_bridge::ego_space_name()),
                 target_id: web_meta.target_id.clone(),
                 mentioned_app: mentioned_app.clone(),
+                chat_url: required_chat
+                    .filter(|url| is_specific_gemini_chat_url(url))
+                    .map(str::to_owned),
                 selectors: (*selectors).clone(),
             };
             post_json::<Value>(
@@ -2771,6 +2781,24 @@ async fn watchdog_loop(
             )
         });
 
+        if bound_probe
+            && !page.confirmed_chat_saved
+            && page.opts.managed.is_some()
+            && is_specific_gemini_chat_url(&page.current_url)
+            && probe_res
+                .as_ref()
+                .is_ok_and(|probe| probe.value.last_user_task_id.as_deref() == Some(page.task_id))
+            && let Some(target_id) = page.web_meta.target_id.as_deref()
+        {
+            page.confirmed_chat_saved = post_json::<Value>(
+                page.opts.port,
+                &format!("/local/tasks/{}/chat-binding", page.task_id),
+                &json!({"target_id":target_id,"url":page.current_url}),
+                Duration::from_secs(2),
+            )
+            .await
+            .is_ok();
+        }
         if receipt_pending && bound_probe {
             let _ = record_dispatch_phase(
                 page.opts.port,
@@ -3637,6 +3665,20 @@ async fn finish_with_fallback(
     } else {
         super::exit_reason_for_code(super::exit_code_for_status(status))
     });
+    let report = assemble_and_persist_reports(
+        &page.report_context(envelope),
+        status,
+        ReportAssemblyInput {
+            summary: fallback_summary.into(),
+            git_stat,
+            questions: questions.clone(),
+            action_required,
+            web_reply_excerpt: Some(reply),
+            allow_compact_excerpt: true,
+            ..Default::default()
+        },
+    )
+    .report;
     let confirmation = finalize_remote(
         page.opts.port,
         page.task_id,
@@ -3649,20 +3691,6 @@ async fn finish_with_fallback(
         },
     )
     .await;
-    let report = assemble_and_persist_reports(
-        &page.report_context(envelope),
-        status,
-        ReportAssemblyInput {
-            summary: fallback_summary.into(),
-            git_stat,
-            questions,
-            action_required,
-            web_reply_excerpt: Some(reply),
-            allow_compact_excerpt: true,
-            ..Default::default()
-        },
-    )
-    .report;
     confirmed_report(report, confirmation)
 }
 

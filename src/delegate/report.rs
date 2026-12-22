@@ -188,6 +188,26 @@ impl DelegateReport {
             self.retry_after_sec = None;
         }
         self.status = task.status;
+        if self.target_id.is_none() {
+            self.target_id = task
+                .browser_recovery
+                .as_ref()
+                .and_then(|binding| binding.target_id.clone());
+        }
+        if self.chat_url.is_none() {
+            self.chat_url.clone_from(&task.recovered_chat_url);
+        }
+        if self.send_phase.is_none() {
+            self.send_phase = task.dispatch_phase.and_then(|phase| match phase {
+                crate::task_bus::DispatchPhase::Sent => Some("sent".into()),
+                crate::task_bus::DispatchPhase::NotSent => Some("not_sent".into()),
+                crate::task_bus::DispatchPhase::Sending
+                | crate::task_bus::DispatchPhase::SendStateUnknown => {
+                    Some("send_state_unknown".into())
+                }
+                crate::task_bus::DispatchPhase::Preparing => None,
+            });
+        }
         self.worker_claimed = Some(task.claimed_at.is_some());
         self.worker_claimed_at.clone_from(&task.claimed_at);
         let review_rejected = task.status == TaskStatus::Completed
@@ -347,7 +367,7 @@ pub(super) async fn build_final_report(
             blockers: rep.map(|r| r.blockers.clone()).unwrap_or_default(),
             web_reply_excerpt,
             action_required,
-            allow_compact_excerpt: raw_summary_empty,
+            allow_compact_excerpt: raw_summary_empty || status == TaskStatus::CompletedUnreported,
         },
     )
     .report
@@ -658,6 +678,9 @@ pub fn update_managed_full_report(path: &Path, compact: &DelegateReport) -> io::
     full.metrics = compact.metrics.clone();
     full.model_source.clone_from(&compact.model_source);
     full.prompt_truncated_bytes = compact.prompt_truncated_bytes;
+    if compact.chat_url.is_some() {
+        full.chat_url.clone_from(&compact.chat_url);
+    }
     if compact.target_id.is_some() {
         full.target_id.clone_from(&compact.target_id);
     }

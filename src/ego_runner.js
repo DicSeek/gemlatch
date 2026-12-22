@@ -293,7 +293,11 @@ async function closeFinished(args) {
     if (reason) return { closed: false, reason };
     if (!await stillOwned(true)) return { closed: false, reason: "target_or_owner_changed", historyDeleted: true };
   }
-  await page.close();
+  try {
+    await page.close();
+  } catch (error) {
+    if ((await task.tabs()).some(tab => tab.targetId === args.targetId)) throw error;
+  }
   const remaining = await task.tabs();
   if (remaining.some(tab => tab.targetId === args.targetId)) {
     return { closed: false, reason: "close_not_confirmed", remainingTabs: remaining.length };
@@ -480,7 +484,16 @@ async function main() {
       const tabs = await task.tabs();
       const before = new Set(tabs.map(({targetId}) => targetId));
       const starter = tabs.length === 1 && tabs[0].label && isOwnedBlank(tabs[0]) ? tabs[0] : null;
-      const page = starter ? task.page(starter.label) : await task.newPage();
+      let page;
+      try {
+        page = starter ? task.page(starter.label) : await task.newPage();
+      } catch (error) {
+        if (!starter && /^Page budget reached \(\d+\/\d+\) in space /.test(error?.message ?? "")) {
+          writeFileSync(OUT, JSON.stringify({ ok: true, value: { openRefusal: "page_budget" } }));
+          return;
+        }
+        throw error;
+      }
       const added = (await task.tabs()).filter(tab => starter ? tab.targetId === starter.targetId : !before.has(tab.targetId));
       if (added.length !== 1) throw new Error("cannot identify the new ego target");
       try {

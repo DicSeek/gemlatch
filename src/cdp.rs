@@ -16,6 +16,8 @@ use crate::local_http::{LocalHttpError, get_json, put_json, request_raw};
 
 #[derive(Debug, Error)]
 pub enum CdpError {
+    #[error("ego page budget reached before opening a tab")]
+    EgoPageBudget,
     #[error("non-loopback WebSocket URL is forbidden: {0}")]
     NonLoopbackWs(String),
     #[error("HTTP discovery error: {0}")]
@@ -141,6 +143,9 @@ pub async fn open_tab(cdp_port: u16, url: &str, timeout: Duration) -> Result<Cdp
             )
             .await
             .map_err(CdpError::Ego)?;
+            if tab["openRefusal"] == "page_budget" {
+                return Err(CdpError::EgoPageBudget);
+            }
             let tab: EgoTab =
                 serde_json::from_value(tab).map_err(|err| CdpError::Ego(err.to_string()))?;
             Ok(tab.into_target(&space))

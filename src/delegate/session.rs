@@ -17,6 +17,8 @@ use crate::task_bus::{McpHeartbeat, TaskRecord, TaskStatus};
 use super::cdp_lease::{CdpTargetLease, CdpUiDispatchGuard};
 use super::{DelegateError, DelegateErrorKind, GEMINI_APP_URL};
 
+pub(super) const PAGE_BUDGET_BEFORE_OPEN: &str = "ego page budget reached before opening a tab";
+
 const SESSION_REL_PATH: &str = ".mcp-trash/delegate-session.json";
 const TASK_SESSIONS_DIR_REL: &str = ".mcp-trash/delegate-sessions";
 
@@ -525,10 +527,14 @@ pub(super) async fn select_or_open_leased_tab(
     let _ui_guard = CdpUiDispatchGuard::acquire(cdp_port, ui_lock_timeout)
         .await
         .map_err(|e| format!("failed to acquire CDP UI dispatch lock: {e}"))?;
-    for _ in 0..crate::task_bus::MAX_CONCURRENT_TASKS {
-        let tab = open_tab(cdp_port, GEMINI_APP_URL, Duration::from_secs(5))
-            .await
-            .map_err(|e| format!("failed to open Gemini tab via CDP: {e}"))?;
+    for attempt in 0..crate::task_bus::MAX_CONCURRENT_TASKS {
+        let tab = match open_tab(cdp_port, GEMINI_APP_URL, Duration::from_secs(5)).await {
+            Ok(tab) => tab,
+            Err(crate::cdp::CdpError::EgoPageBudget) if attempt == 0 => {
+                return Err(PAGE_BUDGET_BEFORE_OPEN.into());
+            }
+            Err(error) => return Err(format!("failed to open Gemini tab via CDP: {error}")),
+        };
         match CdpTargetLease::try_acquire(cdp_port, &tab.id, task_id, batch_id, ttl_sec) {
             Ok(Some(lease)) => return Ok((tab, false, true, lease)),
             Ok(None) => {

@@ -233,6 +233,8 @@ pub struct BrowserRecovery {
     pub target_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mentioned_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_url: Option<String>,
     pub selectors: crate::gemini_dom::DomSelectors,
 }
 
@@ -2045,7 +2047,55 @@ impl TaskBus {
                     "browser recovery must be bound before Send".into(),
                 ));
             }
+            if let Some(url) = binding.chat_url.as_ref() {
+                if !crate::delegate::is_specific_gemini_chat_url(url) {
+                    return Err(TaskBusError::Conflict(
+                        "invalid browser recovery conversation".into(),
+                    ));
+                }
+                task.recovered_chat_url = Some(url.clone());
+            }
             task.browser_recovery = Some(binding);
+            Ok(true)
+        })
+    }
+
+    pub fn confirm_browser_chat(
+        &self,
+        task_id: &str,
+        target_id: &str,
+        url: &str,
+    ) -> Result<(), TaskBusError> {
+        self.update_task_observation(task_id, |task| {
+            let matches_binding = task
+                .browser_recovery
+                .as_ref()
+                .and_then(|binding| binding.target_id.as_deref())
+                == Some(target_id);
+            if !matches_binding
+                || task.status.is_terminal()
+                || !matches!(
+                    task.dispatch_phase,
+                    Some(
+                        DispatchPhase::Sent
+                            | DispatchPhase::Sending
+                            | DispatchPhase::SendStateUnknown
+                    )
+                )
+                || !crate::delegate::is_specific_gemini_chat_url(url)
+                || task
+                    .recovered_chat_url
+                    .as_ref()
+                    .is_some_and(|previous| !crate::delegate::gemini_tab_urls_match(previous, url))
+            {
+                return Err(TaskBusError::Conflict(
+                    "browser conversation does not match the active binding".into(),
+                ));
+            }
+            if task.recovered_chat_url.as_deref() == Some(url) {
+                return Ok(false);
+            }
+            task.recovered_chat_url = Some(url.to_owned());
             Ok(true)
         })
     }

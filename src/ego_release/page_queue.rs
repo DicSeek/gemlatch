@@ -415,18 +415,23 @@ pub(crate) fn terminal_approval(task: &TaskRecord) -> bool {
             .is_some_and(|observation| observation.user_in_control)
 }
 
+fn read_only_unreported(task: &TaskRecord) -> bool {
+    task.status == TaskStatus::CompletedUnreported
+        && task
+            .template
+            .is_some_and(crate::task_bus::TaskTemplate::is_read_only)
+}
+
 fn eligible(record: &PendingPage, snapshot: &Snapshot) -> Result<(), &'static str> {
     let task = &snapshot.task;
     if task.task_id != record.task_id
-        || task.status
-            != if record.timed_out {
-                TaskStatus::TimedOut
-            } else if record.terminal_approval {
-                TaskStatus::NeedsHuman
-            } else {
-                TaskStatus::Completed
-            }
-        || (record.terminal_approval && !terminal_approval(task))
+        || !(if record.timed_out {
+            task.status == TaskStatus::TimedOut || read_only_unreported(task)
+        } else if record.terminal_approval {
+            terminal_approval(task)
+        } else {
+            task.status == TaskStatus::Completed
+        })
         || task.dispatch_phase != Some(crate::task_bus::DispatchPhase::Sent)
         || task
             .recovered_chat_url
@@ -483,7 +488,11 @@ fn late_result<'a>(task: &TaskRecord, reply: &'a str) -> Option<&'a str> {
         .template
         .is_some_and(crate::task_bus::TaskTemplate::is_read_only)
     {
-        return extract_nonce_result(reply, task.nonce.as_deref()?);
+        return task
+            .nonce
+            .as_deref()
+            .and_then(|nonce| extract_nonce_result(reply, nonce))
+            .or_else(|| (read_only_unreported(task) && !reply.trim().is_empty()).then_some(reply));
     }
     let done = parse_sentinel(reply)?;
     (done.task_id.as_deref() == Some(task.task_id.as_str())
@@ -533,7 +542,8 @@ async fn review(port: u16, record: &PendingPage) -> Result<Value, String> {
             .redact(TextKind::Source, result);
         write_json(
             &artifact,
-            &json!({"task_id":record.task_id,"result":result}),
+            &json!({"task_id":record.task_id,"result":result,
+                "source":"gemini_web","formal_receipt":false}),
         )
         .map_err(|error| format!("cannot preserve late reply: {error}"))?;
         args["inspectOnly"] = json!(false);
@@ -582,6 +592,25 @@ pub(super) fn pending_reason(port: u16, task_id: &str) -> io::Result<Option<Stri
     }
 }
 
+pub(super) async fn review_saved_task_without_slot(port: u16, task_id: &str) -> io::Result<Value> {
+    let state = snapshot(port, task_id).await.map_err(io::Error::other)?;
+    let Some((space, target)) = state.task.browser_recovery.as_ref().and_then(|binding| {
+        let (space, target) = binding
+            .target_id
+            .as_deref()?
+            .strip_prefix("ego://")?
+            .rsplit_once('/')?;
+        (binding.ego_space.as_deref() == Some(space) && !target.is_empty())
+            .then_some((space, target))
+    }) else {
+        return Ok(json!({"closed":false,"reason":"saved_delivery_binding_missing"}));
+    };
+    let Some(_space_lock) = try_space_lock(space, true)? else {
+        return Ok(json!({"closed":false,"reason":"space_busy"}));
+    };
+    review_saved_delivery(port, task_id, space, target).await
+}
+
 pub(super) async fn review_saved_delivery(
     port: u16,
     task_id: &str,
@@ -596,24 +625,29 @@ pub(super) async fn review_saved_delivery(
     let Some(path) = summary.report_path else {
         return refused("saved_delegate_report_missing");
     };
-    let Some((report, url, binding)) = (|| {
-        let report = crate::runtime_state::read_json::<crate::delegate::DelegateReport>(
-            &path,
-            crate::budgets::REPORT_BYTES,
-        )
-        .ok()??;
-        let url = report.chat_url.clone()?;
-        let binding = state.task.browser_recovery.as_ref()?;
-        Some((report, url, binding))
-    })() else {
+    let Some(report) = crate::runtime_state::read_json::<crate::delegate::DelegateReport>(
+        &path,
+        crate::budgets::REPORT_BYTES,
+    )
+    .ok()
+    .flatten() else {
+        return refused("saved_report_unreadable");
+    };
+    let Some(binding) = state.task.browser_recovery.as_ref() else {
         return refused("saved_delivery_binding_missing");
     };
+    if report.task_id != task_id || report.status != state.task.status {
+        return refused("saved_delivery_binding_unverified");
+    }
     let address = format!("ego://{space}/{target}");
     if state.task.mode != "new"
-        || report.task_id != task_id
-        || report.status != state.task.status
-        || !matches!(report.status, TaskStatus::Completed | TaskStatus::TimedOut)
-        || report.send_phase.as_deref() != Some("sent")
+        || !(matches!(report.status, TaskStatus::Completed | TaskStatus::TimedOut)
+            || read_only_unreported(&state.task))
+        || state.task.dispatch_phase != Some(crate::task_bus::DispatchPhase::Sent)
+        || report
+            .send_phase
+            .as_deref()
+            .is_some_and(|phase| phase != "sent")
         || report.review.is_some()
         || report.report_copy_error.is_some()
         || report.report_copy_pending_since.is_some()
@@ -625,11 +659,37 @@ pub(super) async fn review_saved_delivery(
             .target_id
             .as_ref()
             .is_some_and(|target| target != &address)
-        || !crate::delegate::is_specific_gemini_chat_url(&url)
     {
         return refused("saved_delivery_binding_unverified");
     }
-    let timed_out = report.status == TaskStatus::TimedOut;
+    let url = match report
+        .chat_url
+        .clone()
+        .or_else(|| state.task.recovered_chat_url.clone())
+    {
+        Some(url) => url,
+        None => {
+            let probe = run_state_in_space(
+                space,
+                "inspectTaskTarget",
+                json!({
+                    "targetId": target, "taskId": task_id, "watch": true,
+                    "probe": crate::gemini_dom::page_probe_script(&binding.selectors, false)
+                }),
+                Duration::from_secs(10),
+            )
+            .await
+            .map_err(io::Error::other)?;
+            let Some(url) = probe["chat_url"].as_str() else {
+                return refused("saved_delivery_binding_missing");
+            };
+            url.to_owned()
+        }
+    };
+    if !crate::delegate::is_specific_gemini_chat_url(&url) {
+        return refused("saved_delivery_binding_unverified");
+    }
+    let timed_out = report.status == TaskStatus::TimedOut || read_only_unreported(&state.task);
     if !timed_out
         && (report.formal_receipt != Some(true) || report.exit_code != 0 || report.partial_output)
     {
@@ -1077,5 +1137,22 @@ mod tests {
             late_result(&task, &format!("{start} delivered {end}")),
             Some("delivered")
         );
+    }
+
+    #[test]
+    fn unreported_read_only_reply_is_preserved_without_promoting_to_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = crate::task_bus::TaskBus::load(dir.path()).unwrap();
+        let mut task = bus
+            .submit_task(
+                serde_json::from_value(json!({"prompt":"review", "template":"review"})).unwrap(),
+            )
+            .unwrap();
+        task.status = TaskStatus::CompletedUnreported;
+        assert_eq!(late_result(&task, "raw findings"), Some("raw findings"));
+        assert_eq!(late_result(&task, " "), None);
+        assert_eq!(task.status, TaskStatus::CompletedUnreported);
+        task.template = Some(crate::task_bus::TaskTemplate::Build);
+        assert_eq!(late_result(&task, "raw findings"), None);
     }
 }

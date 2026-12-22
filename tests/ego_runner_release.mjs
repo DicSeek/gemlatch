@@ -12,7 +12,7 @@ const finished = { url: chat, last_user_task_id: "t_abcd", input_ready: true, in
 
 function run({ state = "finish", labels = ["p1"], ownership = "agent", failure = null,
   tabs = labels.map(label => ({ label, targetId: label, openedBy: "agent", url: chat })),
-  probe = finished, refreshedProbe = probe, extraArgs = {}, absent = false, navigationFailure = false, historyStages = {} } = {}) {
+  probe = finished, refreshedProbe = probe, extraArgs = {}, absent = false, navigationFailure = false, openFailure = null, closeAfterRemovalError = false, historyStages = {} } = {}) {
   const directory = mkdtempSync(join(tmpdir(), "gemlatch-ego-release-"));
   try {
     const config = join(directory, "config.json");
@@ -50,11 +50,14 @@ function run({ state = "finish", labels = ["p1"], ownership = "agent", failure =
               record({ close: label });
               const index = tabs.findIndex(tab => tab.label === label);
               if (index >= 0) tabs.splice(index, 1);
+              if (${closeAfterRemovalError}) throw new Error("page was closed");
             },
           };
         },
         newPage: async () => {
           record({ page: "new" });
+          const error = ${JSON.stringify(openFailure)};
+          if (error) throw new Error(error);
           return {};
         },
         finish: async ({ keep }) => {
@@ -262,6 +265,31 @@ test("new space reuses its starter blank and cleans it if navigation fails", () 
   const failure = run({ state: "open", tabs, absent: true, navigationFailure: true });
   assert.deepEqual(failure.calls, [{ page: "p1" }, { goto: "p1" }, { close: "p1" }]);
   assert.match(failure.response.error, /navigation failed/);
+});
+
+test("opening reports a definitive page-budget refusal before navigation", () => {
+  const limited = run({ state: "open", openFailure: 'Page budget reached (8/8) in space "GemLatch".' });
+  assert.deepEqual(limited.response, { ok: true, value: { openRefusal: "page_budget" } });
+  assert.deepEqual(limited.calls, [{ page: "new" }]);
+  const unknown = run({ state: "open", openFailure: "connection timed out" });
+  assert.equal(unknown.response.ok, false);
+});
+
+test("close succeeds when ego reports an error after the exact target disappears", () => {
+  const result = run({ state: "closeFinished", closeAfterRemovalError: true });
+  assert.equal(result.response.value.closed, true);
+  assert.equal(result.response.value.remainingTabs, 0);
+});
+
+test("an empty query placeholder preserves the preceding task marker", () => {
+  const source = readFileSync(new URL("../src/gemini_probe.js", import.meta.url), "utf8");
+  const marker = new Function(source + "\nreturn lastTaskPromptId")();
+  const message = (innerText, attachment = false) => ({
+    innerText, querySelector: () => attachment, querySelectorAll: () => [],
+  });
+  assert.equal(marker([message('task_id="t_abcd"'), message("")]), "t_abcd");
+  assert.equal(marker([message('task_id="t_abcd"'), message("", true)]), null);
+  assert.equal(marker([message('task_id="t_abcd"'), message("A new request")]), null);
 });
 
 test("quota returns the refreshed document and leaves a non-quota page unchanged", () => {

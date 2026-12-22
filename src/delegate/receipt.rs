@@ -53,6 +53,33 @@ async fn recover_receipt(
     ) {
         return Err("this task has no recorded Send attempt".into());
     }
+    if task.task.status == TaskStatus::CompletedUnreported
+        && let Some(path) = task
+            .delegate_report
+            .as_ref()
+            .and_then(|report| report.report_path.as_deref())
+    {
+        let full = Path::new(path);
+        let late = full.with_extension("late-reply.json");
+        for (file, key) in [(full, "web_reply_excerpt"), (late.as_path(), "result")] {
+            if let Ok(Some(saved)) =
+                crate::runtime_state::read_json::<Value>(file, crate::budgets::REPORT_BYTES)
+                && saved["task_id"] == task_id
+                && saved[key]
+                    .as_str()
+                    .is_some_and(|reply| !reply.trim().is_empty())
+            {
+                return Ok(json!({
+                    "task_id": task_id, "status": task.task.status,
+                    "reply_path": file, "reply_field": key,
+                    "formal_receipt": false,
+                    "chat_url": task.task.recovered_chat_url.as_ref()
+                        .or_else(|| task.delegate_report.as_ref()?.chat_url.as_ref()),
+                    "worker_claimed": task.task.claimed_at.is_some(),
+                }));
+            }
+        }
+    }
     let selectors = DomSelectors::load_optional(selectors)?;
     let (page, _, unreadable_tabs) =
         find_original_message(cdp_port, &selectors, task_id, None).await?;

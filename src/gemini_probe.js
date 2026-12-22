@@ -86,7 +86,11 @@ function lastTaskPromptId(userMessages) {
         const message = userMessages[index];
         const task = (message.innerText || '').match(/task_id="((?:t|task)_[a-f0-9_]+)"/i);
         if (task) return task[1];
-        if (!isApprovalEcho(message)) break;
+        // Gemini can append an empty query placeholder after a finished turn.
+        // A real new query, including an attachment-only turn, still ends the search.
+        const placeholder = !message.innerText.trim() &&
+            !message.querySelector('img,video,audio,[data-test-id*="attachment"],[aria-label*="attachment" i]');
+        if (!placeholder && !isApprovalEcho(message)) break;
     }
     return null;
 }

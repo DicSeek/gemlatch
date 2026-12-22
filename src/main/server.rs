@@ -671,6 +671,20 @@ pub(super) fn app_with_max_mcp_body(
             }).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
         )
         .route(
+            "/local/tasks/{id}/chat-binding",
+            post(|State(state): State<LocalAppState>, AxumPath(id): AxumPath<String>, Json(body): Json<Value>| async move {
+                let Some(bus) = state.server.task_bus() else {
+                    return Err((StatusCode::FORBIDDEN, Json(json!({"error":"delegate mode is disabled"}))));
+                };
+                let (Some(target), Some(url)) = (body["target_id"].as_str(), body["url"].as_str()) else {
+                    return Err((StatusCode::BAD_REQUEST, Json(json!({"error":"target_id and url are required"}))));
+                };
+                bus.confirm_browser_chat(&id, target, url)
+                    .map(|()| Json(json!({"bound":true})))
+                    .map_err(|error| (task_bus_status(&error), Json(json!({"error":error.to_string()}))))
+            }).layer(axum::extract::DefaultBodyLimit::max(8192)),
+        )
+        .route(
             "/local/tasks/{id}/dispatch",
             post(|State(state): State<LocalAppState>, AxumPath(id): AxumPath<String>, Json(phase): Json<gemlatch::task_bus::DispatchPhase>| async move {
                 let Some(bus) = state.server.task_bus() else {
