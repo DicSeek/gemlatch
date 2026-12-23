@@ -48,7 +48,7 @@ All advanced features — **Swarm Mode** (up to 8 concurrent workers & DAG batch
 | [docs/delegate-guide.md](docs/delegate-guide.md) | Chrome 136 CDP setup, `--concurrent` & DAG Swarm Mode, Web Lead Mode (`@MY-Lead`), `--attach`, exit codes, and Allow/Deny FAQ |
 | [docs/reference.md](docs/reference.md) | Architecture, complete tool & 3-role permission matrix, `allowlist.toml`, secret redaction, CAS, recovery & resource limits, and ecosystem |
 | [examples/README.md](examples/README.md) | Multi-language `allowlist` presets, host-agent rules, and dispatch script templates |
-| [CHANGELOG.md](CHANGELOG.md) | Release notes and upgrade details (latest: [v0.8.0](https://github.com/DicSeek/gemlatch/releases/tag/v0.8.0)) |
+| [CHANGELOG.md](CHANGELOG.md) | Release notes and upgrade details (latest: [v0.8.1](https://github.com/DicSeek/gemlatch/releases/tag/v0.8.1)) |
 
 ## License
 

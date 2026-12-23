@@ -48,7 +48,7 @@
 | [docs/delegate-guide.md](docs/delegate-guide.md) | Chrome 136 CDP 配置、`--concurrent` / DAG 蜂群模式、Web Lead 双主控（`@MY-Lead`）、`--attach`、退出码与弹窗 FAQ |
 | [docs/reference.md](docs/reference.md) | 架构原理、完整工具与三角色权限矩阵、`allowlist.toml`、密钥脱敏、CAS、恢复与资源策略及配套生态 |
 | [examples/README.md](examples/README.md) | 多语言 `allowlist` 模板、主 Agent 委派规则与派单脚本 |
-| [CHANGELOG.md](CHANGELOG.md) | 版本更新日志与升级说明（最新：[v0.8.0](https://github.com/DicSeek/gemlatch/releases/tag/v0.8.0)） |
+| [CHANGELOG.md](CHANGELOG.md) | 版本更新日志与升级说明（最新：[v0.8.1](https://github.com/DicSeek/gemlatch/releases/tag/v0.8.1)） |
 
 ## 开源协议
 
