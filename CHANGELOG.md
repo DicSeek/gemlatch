@@ -1,5 +1,10 @@
 # Changelog / 更新说明
 
+## 0.8.2 (2026-12-27)
+
+- **Unified DOM error logging / 网页端 DOM 异常统一落盘**: Add `src/error_log.rs` (`schema_version = 1`, `source = "gemlatch"`) and hook `record_dom_error` into selector validation, CDP page probing, DOM JavaScript exception classification, and blocking approval detection. Honors `ORCH_ERROR_LOG_PATH` / `GEMLATCH_ERROR_LOG_PATH` for cross-process OrchRuntime diagnostics or falls back to `<gemlatch_root>/.runtime/errors.jsonl` in standalone release runs, enforcing local path / reparse-point safety and secret/path redaction. / 新增 `src/error_log.rs` 统一 v1 错误落盘模块，接入选择器校验、CDP 页面探测、DOM JS 异常分类与阻塞弹窗检测；支持 `ORCH_ERROR_LOG_PATH` 跨进程协同或独立运行 `.runtime/errors.jsonl` 落盘，并执行重解析点防护与路径/密钥脱敏。
+- **Worker schema slimming & Neon Connecting recovery / Worker 工具精简与 Neon Connecting 自愈 (#55, #63)**: Slim worker MCP tool schemas and auto-recover wedged `Neon` `Connecting` turns during delegated sessions. / 精简 Worker 端 MCP Schema 并支持委派会话中卡住的 `Neon` `Connecting` 轮次自动恢复。
+
 ## 0.8.1 (2026-12-23)
 
 - **Model menu compatibility / 模型菜单兼容 (#58)**: `TaskReasoning::Everyday` / `Auto` now prefer `Helium` and fall back to legacy `Hydrogen` via `TaskReasoning::web_model_candidates()`; `advice.rs` classifies `helium` as `ModelTier::Standard` and derives synthetic cooldown checks from the candidate list. CLI help and `docs/delegate-guide.md` updated. / `Everyday` / `Auto` 档位改为优先匹配 `Helium` 并兼容回退旧版 `Hydrogen`，同步更新并发建议器与文档。
