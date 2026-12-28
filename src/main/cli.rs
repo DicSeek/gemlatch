@@ -117,6 +117,11 @@ pub(super) enum Commands {
     },
     /// Execute a sequential batch queue of delegated tasks from a JSON manifest.
     DelegateBatch(DelegateBatchArgs),
+    /// Manage Gemini Web conversations (exact-id deletion).
+    Chat {
+        #[command(subcommand)]
+        action: ChatAction,
+    },
     /// Manage delegated tasks or probe Chrome CDP connectivity.
     Task {
         #[command(subcommand)]
@@ -131,6 +136,34 @@ pub(super) enum Commands {
     Doctor(DoctorArgs),
     /// Install a GemLatch delegation rule for Antigravity, Claude Code, Cursor, or Codex.
     InstallRule(InstallRuleArgs),
+}
+
+#[derive(Subcommand)]
+pub(super) enum ChatAction {
+    /// Safely delete one Gemini Web conversation selected by its exact /app/<id>.
+    Delete(ChatDeleteArgs),
+}
+
+#[derive(Args)]
+pub(super) struct ChatDeleteArgs {
+    /// Exact Gemini conversation id (the /app/<id> path segment).
+    #[arg(long, conflicts_with = "url")]
+    pub(super) chat_id: Option<String>,
+    /// Full https://gemini.google.com/app/<id> conversation URL.
+    #[arg(long, conflicts_with = "chat_id")]
+    pub(super) url: Option<String>,
+    /// Local Chrome DevTools Protocol (CDP) port.
+    #[arg(long, default_value_t = 9222)]
+    pub(super) cdp_port: u16,
+    /// Local gemlatch gateway port (used for the active-task safety guard).
+    #[arg(long, default_value_t = 3006)]
+    pub(super) port: u16,
+    /// Optional CDP target id to navigate back to a blank /app page after deleting that chat.
+    #[arg(long)]
+    pub(super) reset_tab_id: Option<String>,
+    /// Skip the active-task and gateway-availability checks.
+    #[arg(long)]
+    pub(super) force: bool,
 }
 
 #[derive(Args)]
