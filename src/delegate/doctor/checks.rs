@@ -339,6 +339,13 @@ fn gemini_language_check(probe: &PageProbe) -> DoctorCheck {
             format!("page lang='{lang}' (English UI)"),
             None,
         )
+    } else if lower == "zh" || lower.starts_with("zh-") {
+        check(
+            "gemini_language",
+            Pass,
+            format!("page lang='{lang}' (Chinese UI, DOM-based selectors)"),
+            None,
+        )
     } else {
         check(
             "gemini_language",
@@ -619,7 +626,7 @@ mod tests {
         for (lang, expected) in [
             (Some("en-US"), Pass),
             (Some("EN"), Pass),
-            (Some("zh-CN"), Warn),
+            (Some("zh-CN"), Pass),
             (Some("english"), Warn),
             (Some(""), Skip),
             (None, Skip),

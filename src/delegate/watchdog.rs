@@ -711,6 +711,29 @@ pub(super) async fn prepare_delegate(
 
     super::worker::filter_models(&mut opts, health.redaction.is_some()).await?;
 
+    // Quota preflight: if the requested model is disabled with a quota-reset label on an
+    // existing Gemini tab, stop before submitting a task, opening a tab, or creating a chat.
+    // Fetch the targets here (the main target list is resolved only after task submission).
+    let preflight_targets = list_targets(opts.cdp_port, Duration::from_secs(3))
+        .await
+        .unwrap_or_default();
+    if let Some(limit_label) = crate::gemini_dom::detect_preflight_model_limit(
+        &preflight_targets,
+        &selectors,
+        &opts.web_model_candidates,
+    )
+    .await
+    {
+        return Err(DelegateError::new(
+            DelegateErrorKind::RateLimited,
+            format!(
+                "Gemini Web model {} quota limit detected: {}; no new chat was started",
+                opts.web_model_candidates.join(", "),
+                limit_label
+            ),
+        ));
+    }
+
     let mode = if opts.continue_chat {
         "continue"
     } else {
