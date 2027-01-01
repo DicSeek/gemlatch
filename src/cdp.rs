@@ -35,10 +35,17 @@ pub enum CdpError {
     },
     #[error("CDP JS exception: {0}")]
     JsException(String),
+    #[error("ego browser error: {0}")]
+    Ego(String),
 }
 
 impl CdpError {
     pub(crate) fn is_connection_fault(&self) -> bool {
+        if let Self::Ego(detail) = self {
+            // User takeover is not a transport fault: retrying or reconnecting
+            // cannot help until the user hands the space back.
+            return !crate::ego_bridge::is_user_in_control_error(detail);
+        }
         matches!(self, Self::Closed | Self::Ws(_) | Self::Timeout { .. })
             || matches!(
                 self,
@@ -63,25 +70,70 @@ pub struct CdpTarget {
 }
 
 pub async fn list_targets(cdp_port: u16, timeout: Duration) -> Result<Vec<CdpTarget>, CdpError> {
-    Ok(get_json(cdp_port, "/json/list", timeout).await?)
+    match crate::ego_bridge::resolve_driver(cdp_port).await {
+        crate::ego_bridge::ResolvedDriver::Ego => ego_list_targets().await.map_err(CdpError::Ego),
+        crate::ego_bridge::ResolvedDriver::Cdp => {
+            Ok(get_json(cdp_port, "/json/list", timeout).await?)
+        }
+    }
+}
+
+/// The ego driver exposes exactly one page: the agent-owned task-space tab.
+async fn ego_list_targets() -> Result<Vec<CdpTarget>, String> {
+    let space = crate::ego_bridge::ego_space_name();
+    let url = crate::ego_bridge::current_page_url(&space).await?;
+    Ok(vec![CdpTarget {
+        id: crate::ego_bridge::EGO_TARGET_ID.to_owned(),
+        target_type: "page".to_owned(),
+        title: format!("GemLatch ego task space '{space}'"),
+        url,
+        web_socket_debugger_url: Some(format!("ego://{space}/p1")),
+    }])
 }
 
 pub async fn open_tab(cdp_port: u16, url: &str, timeout: Duration) -> Result<CdpTarget, CdpError> {
-    let path = format!("/json/new?{url}");
-    match put_json(cdp_port, &path, timeout).await {
-        Ok(target) => Ok(target),
-        Err(LocalHttpError::HttpStatus { status: 405, .. }) => {
-            Ok(get_json(cdp_port, &path, timeout).await?)
+    match crate::ego_bridge::resolve_driver(cdp_port).await {
+        crate::ego_bridge::ResolvedDriver::Ego => {
+            let space = crate::ego_bridge::ego_space_name();
+            crate::ego_bridge::navigate_page(&space, url)
+                .await
+                .map_err(CdpError::Ego)?;
+            Ok(CdpTarget {
+                id: crate::ego_bridge::EGO_TARGET_ID.to_owned(),
+                target_type: "page".to_owned(),
+                title: format!("GemLatch ego task space '{space}'"),
+                url: url.to_owned(),
+                web_socket_debugger_url: Some(format!("ego://{space}/p1")),
+            })
         }
-        Err(error) => Err(error.into()),
+        crate::ego_bridge::ResolvedDriver::Cdp => {
+            let path = format!("/json/new?{url}");
+            match put_json(cdp_port, &path, timeout).await {
+                Ok(target) => Ok(target),
+                Err(LocalHttpError::HttpStatus { status: 405, .. }) => {
+                    Ok(get_json(cdp_port, &path, timeout).await?)
+                }
+                Err(error) => Err(error.into()),
+            }
+        }
     }
 }
 
 pub async fn activate_tab(
     cdp_port: u16,
-    target_id: &str,
-    timeout: Duration,
+    _target_id: &str,
+    _timeout: Duration,
 ) -> Result<(), CdpError> {
+    if matches!(
+        crate::ego_bridge::resolve_driver(cdp_port).await,
+        crate::ego_bridge::ResolvedDriver::Ego
+    ) {
+        // The task-space page is always the operative surface; no global
+        // activation concept to emulate.
+        return Ok(());
+    }
+    let target_id = _target_id;
+    let timeout = _timeout;
     if target_id.is_empty() || target_id.contains(['/', '?', '#', ' ']) {
         return Err(CdpError::Protocol(format!(
             "invalid target_id: {target_id}"
@@ -107,6 +159,14 @@ pub async fn activate_tab(
 }
 
 pub async fn close_tab(cdp_port: u16, target_id: &str, timeout: Duration) -> Result<(), CdpError> {
+    if matches!(
+        crate::ego_bridge::resolve_driver(cdp_port).await,
+        crate::ego_bridge::ResolvedDriver::Ego
+    ) {
+        // Never close the shared task-space page; callers close tabs to prune
+        // overflow tabs, which cannot exist in the ego driver.
+        return Ok(());
+    }
     if target_id.is_empty() || target_id.contains(['/', '?', '#', ' ']) {
         return Err(CdpError::Protocol(format!(
             "invalid target_id: {target_id}"
@@ -179,6 +239,10 @@ pub struct CdpEvent {
 }
 
 pub struct CdpClient {
+    inner: Inner,
+}
+
+pub(crate) struct WsClient {
     ws_url: String,
     next_id: AtomicU64,
     tx: mpsc::Sender<(u64, String)>,
@@ -189,8 +253,45 @@ pub struct CdpClient {
     _writer: tokio::task::JoinHandle<()>,
 }
 
+enum Inner {
+    Ws(WsClient),
+    Ego(EgoClient),
+}
+
+/// CDP-style client backed by the ego lite task-space bridge. CDP method
+/// calls are translated onto the `ego-browser` line protocol (see
+/// [`crate::ego_bridge`]) so downstream DOM logic is transport-agnostic.
+struct EgoClient {
+    space: String,
+    pressed: std::sync::Mutex<Option<(f64, f64)>>,
+    last_selector: std::sync::Mutex<Option<String>>,
+    events_tx: std::sync::OnceLock<broadcast::Sender<CdpEvent>>,
+}
+
 impl CdpClient {
     pub async fn connect(ws_url: &str, connect_timeout: Duration) -> Result<Self, CdpError> {
+        if let Some(rest) = ws_url.strip_prefix("ego://") {
+            let space = rest.split('/').next().unwrap_or_default().trim();
+            if space.is_empty() {
+                return Err(CdpError::Ego(format!("invalid ego target URL: {ws_url}")));
+            }
+            return Ok(Self {
+                inner: Inner::Ego(EgoClient {
+                    space: space.to_owned(),
+                    pressed: std::sync::Mutex::new(None),
+                    last_selector: std::sync::Mutex::new(None),
+                    events_tx: std::sync::OnceLock::new(),
+                }),
+            });
+        }
+        Ok(Self {
+            inner: Inner::Ws(WsClient::connect(ws_url, connect_timeout).await?),
+        })
+    }
+}
+
+impl WsClient {
+    async fn connect(ws_url: &str, connect_timeout: Duration) -> Result<WsClient, CdpError> {
         validate_loopback_ws(ws_url)?;
         let (ws_stream, _) = tokio::time::timeout(
             connect_timeout,
@@ -304,7 +405,7 @@ impl CdpClient {
             fail_all_pending(&reader_pending);
         });
 
-        Ok(Self {
+        Ok(WsClient {
             ws_url: ws_url.to_owned(),
             next_id: AtomicU64::new(1),
             tx,
@@ -314,16 +415,6 @@ impl CdpClient {
             _reader: reader,
             _writer: writer,
         })
-    }
-
-    pub(crate) async fn reconnect_for_observation(
-        &mut self,
-        timeout: Duration,
-    ) -> Result<(), CdpError> {
-        // Reuse the original page endpoint. Pending calls and queued frames belong
-        // to the old connection and never transfer to the replacement.
-        *self = Box::pin(Self::connect(&self.ws_url, timeout)).await?;
-        Ok(())
     }
 
     pub async fn call(
@@ -377,6 +468,48 @@ impl CdpClient {
                 timeout_ms: timeout.as_millis() as u64,
             }),
         }
+    }
+}
+
+impl CdpClient {
+    pub(crate) async fn reconnect_for_observation(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<(), CdpError> {
+        match &mut self.inner {
+            Inner::Ws(ws) => {
+                // Reuse the original page endpoint. Pending calls and queued frames belong
+                // to the old connection and never transfer to the replacement.
+                *ws = Box::pin(WsClient::connect(&ws.ws_url, timeout)).await?;
+                Ok(())
+            }
+            Inner::Ego(ego) => {
+                // Every call is a fresh ego process; reset one-shot state only.
+                *ego.pressed.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *ego.last_selector.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                Ok(())
+            }
+        }
+    }
+
+    pub async fn call(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, CdpError> {
+        match &self.inner {
+            Inner::Ws(ws) => ws.call(method, params, timeout).await,
+            Inner::Ego(ego) => ego_call(ego, method, &params, timeout).await,
+        }
+    }
+
+    /// True when this client talks through the ego task-space driver instead
+    /// of a raw CDP WebSocket. Callers use this to skip CDP-only flows (for
+    /// example file-chooser interception, which cannot span separate
+    /// `ego-browser` processes).
+    pub fn is_ego(&self) -> bool {
+        matches!(self.inner, Inner::Ego(_))
     }
 
     pub async fn navigate(&self, url: &str) -> Result<Value, CdpError> {
@@ -536,7 +669,13 @@ impl CdpClient {
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<CdpEvent> {
-        self.events_tx.subscribe()
+        match &self.inner {
+            Inner::Ws(ws) => ws.events_tx.subscribe(),
+            Inner::Ego(ego) => {
+                let tx = ego.events_tx.get_or_init(|| broadcast::channel(8).0);
+                tx.subscribe()
+            }
+        }
     }
 
     pub async fn wait_for_event(
@@ -545,6 +684,14 @@ impl CdpClient {
         method: &str,
         timeout: Duration,
     ) -> Result<Value, CdpError> {
+        if matches!(self.inner, Inner::Ego(_)) {
+            // Event streaming is not available over the ego driver; callers
+            // treat this as a timeout and fall back to DOM probing.
+            return Err(CdpError::Timeout {
+                method: method.to_owned(),
+                timeout_ms: timeout.as_millis() as u64,
+            });
+        }
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let now = tokio::time::Instant::now();
@@ -670,12 +817,223 @@ impl CdpClient {
     }
 }
 
-impl Drop for CdpClient {
-    fn drop(&mut self) {
-        self.closed.cancel();
-        self._reader.abort();
-        self._writer.abort();
-    }
+/// Translate one CDP method call onto an ego state-machine execution.
+/// Each call spawns one `ego-browser nodejs` process (see `ego_bridge`).
+async fn ego_call(
+    ego: &EgoClient,
+    method: &str,
+    params: &Value,
+    timeout: Duration,
+) -> Result<Value, CdpError> {
+    let run = async {
+        match method {
+            "Runtime.evaluate" => {
+                let expr = params
+                    .get("expression")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let resp = crate::ego_bridge::run_state_in_space(
+                    &ego.space,
+                    "eval",
+                    json!({
+                        "expr": expr,
+                        "timeoutMs": timeout.as_millis() as u64,
+                    }),
+                    timeout + Duration::from_secs(20),
+                )
+                .await
+                .map_err(CdpError::Ego)?;
+                if let Some(exception) = resp.get("exception") {
+                    return Ok(json!({ "exceptionDetails": { "text": exception } }));
+                }
+                Ok(json!({
+                    "result": { "value": resp.get("value").cloned().unwrap_or(Value::Null) }
+                }))
+            }
+            "Page.navigate" => {
+                let url = params
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                crate::ego_bridge::run_state_in_space(
+                    &ego.space,
+                    "goto",
+                    json!({ "url": url }),
+                    Duration::from_secs(45),
+                )
+                .await
+                .map_err(CdpError::Ego)?;
+                Ok(json!({ "frameId": "ego", "loaderId": "ego" }))
+            }
+            "Page.bringToFront" | "Page.enable" | "DOM.enable" | "Runtime.enable" => {
+                Ok(Value::Null)
+            }
+            "Input.insertText" => {
+                let text = params
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                crate::ego_bridge::run_state_in_space(
+                    &ego.space,
+                    "insertText",
+                    json!({ "text": text }),
+                    timeout + Duration::from_secs(20),
+                )
+                .await
+                .map_err(CdpError::Ego)?;
+                Ok(Value::Null)
+            }
+            "Input.dispatchKeyEvent" => {
+                let event_type = params
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if event_type == "rawKeyDown" {
+                    let key = params
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let modifiers = params.get("modifiers").and_then(Value::as_i64).unwrap_or(0);
+                    let combo = match key {
+                        "Enter" | "Backspace" | "Escape" | "Tab" | "Delete" | "ArrowUp"
+                        | "ArrowDown" | "ArrowLeft" | "ArrowRight" => Some(key.to_owned()),
+                        "a" if modifiers & 2 != 0 => Some("Control+a".to_owned()),
+                        "a" if modifiers & 4 != 0 => Some("Meta+a".to_owned()),
+                        _ => None,
+                    };
+                    if let Some(k) = combo {
+                        crate::ego_bridge::run_state_in_space(
+                            &ego.space,
+                            "press",
+                            json!({ "key": k }),
+                            timeout + Duration::from_secs(20),
+                        )
+                        .await
+                        .map_err(CdpError::Ego)?;
+                    }
+                }
+                Ok(Value::Null)
+            }
+            "Input.dispatchMouseEvent" => {
+                let event_type = params
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let x = params.get("x").and_then(Value::as_f64).unwrap_or_default();
+                let y = params.get("y").and_then(Value::as_f64).unwrap_or_default();
+                match event_type {
+                    "mousePressed" => {
+                        *ego.pressed.lock().unwrap_or_else(|e| e.into_inner()) = Some((x, y));
+                        Ok(Value::Null)
+                    }
+                    "mouseReleased" => {
+                        let target = ego
+                            .pressed
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                            .unwrap_or((x, y));
+                        crate::ego_bridge::run_state_in_space(
+                            &ego.space,
+                            "click",
+                            json!({ "x": target.0, "y": target.1 }),
+                            timeout + Duration::from_secs(20),
+                        )
+                        .await
+                        .map_err(CdpError::Ego)?;
+                        Ok(Value::Null)
+                    }
+                    _ => Ok(Value::Null),
+                }
+            }
+            "Page.setInterceptFileChooserDialog" => {
+                // File-chooser interception cannot span separate ego processes;
+                // the DOM fallback (static file input + setInputFiles) still
+                // works, otherwise attachment fails with a clear error.
+                Ok(Value::Null)
+            }
+            "DOM.getDocument" => Ok(json!({ "root": { "nodeId": 1 } })),
+            "DOM.querySelector" => {
+                let selector = params
+                    .get("selector")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let resp = crate::ego_bridge::run_state_in_space(
+                    &ego.space,
+                    "eval",
+                    json!({
+                        "expr": format!(
+                            "!!document.querySelector({})",
+                            serde_json::to_string(selector)
+                                .unwrap_or_else(|_| "''".to_owned())
+                        ),
+                        "timeoutMs": timeout.as_millis() as u64,
+                    }),
+                    timeout + Duration::from_secs(20),
+                )
+                .await
+                .map_err(CdpError::Ego)?;
+                let exists = resp.get("value").and_then(Value::as_bool).unwrap_or(false);
+                if exists {
+                    *ego.last_selector.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(selector.to_owned());
+                    Ok(json!({ "nodeId": 1 }))
+                } else {
+                    Ok(json!({ "nodeId": 0 }))
+                }
+            }
+            "DOM.setFileInputFiles" => {
+                let files: Vec<String> = params
+                    .get("files")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let node_id = params.get("nodeId").and_then(Value::as_i64);
+                // Extract the selector before the await below: a MutexGuard
+                // held across an await makes this future !Send (the let-chain
+                // temporary would otherwise live to the end of the if block).
+                let selector = if node_id.is_some_and(|id| id > 0) {
+                    ego.last_selector
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                } else {
+                    None
+                };
+                if let Some(selector) = selector {
+                    crate::ego_bridge::run_state_in_space(
+                        &ego.space,
+                        "setInputFiles",
+                        json!({ "selector": selector, "files": files }),
+                        Duration::from_secs(40),
+                    )
+                    .await
+                    .map_err(CdpError::Ego)?;
+                    return Ok(Value::Null);
+                }
+                Err(CdpError::Ego(
+                    "file chooser attachment is not supported by the ego driver (only static file inputs)".to_owned(),
+                ))
+            }
+            other => Err(CdpError::Ego(format!(
+                "CDP method '{other}' is not supported by the ego driver"
+            ))),
+        }
+    };
+    let request_timeout = timeout + Duration::from_secs(30);
+    tokio::time::timeout(request_timeout, run)
+        .await
+        .unwrap_or_else(|_| {
+            Err(CdpError::Timeout {
+                method: format!("{method} (ego)"),
+                timeout_ms: request_timeout.as_millis() as u64,
+            })
+        })
 }
 
 fn fail_all_pending(pending: &PendingMap) {
@@ -690,6 +1048,26 @@ fn fail_pending_limit(pending: &PendingMap, resource: &'static str, limit: usize
     if let Ok(mut map) = pending.lock() {
         for (_, waiter) in map.drain() {
             let _ = waiter.send(Err(CdpError::ResourceLimit { resource, limit }));
+        }
+    }
+}
+
+impl Drop for CdpClient {
+    fn drop(&mut self) {
+        if let Inner::Ws(ws) = &self.inner {
+            ws.closed.cancel();
+            ws._reader.abort();
+            ws._writer.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+impl CdpClient {
+    fn ws_pending(&self) -> PendingMap {
+        match &self.inner {
+            Inner::Ws(ws) => ws.pending.clone(),
+            Inner::Ego(_) => panic!("test requires the ws transport"),
         }
     }
 }
@@ -737,7 +1115,7 @@ mod resource_tests {
                 ..
             })
         ));
-        assert!(client.pending.lock().unwrap().is_empty());
+        assert!(client.ws_pending().lock().unwrap().is_empty());
         assert_eq!(
             client
                 .call("valid", Value::Null, Duration::from_secs(3))
@@ -776,7 +1154,7 @@ mod resource_tests {
                 matches!(result, Err(CdpError::ResourceLimit { .. })),
                 "{result:?}"
             );
-            assert!(client.pending.lock().unwrap().is_empty());
+            assert!(client.ws_pending().lock().unwrap().is_empty());
             drop(client);
             peer.await.unwrap();
         }
@@ -797,7 +1175,7 @@ mod resource_tests {
         let mut receivers = Vec::new();
         for id in 100..100 + crate::budgets::CDP_PENDING as u64 {
             let (tx, rx) = oneshot::channel();
-            client.pending.lock().unwrap().insert(id, tx);
+            client.ws_pending().lock().unwrap().insert(id, tx);
             receivers.push(rx);
         }
         assert!(matches!(
@@ -809,22 +1187,32 @@ mod resource_tests {
                 ..
             })
         ));
-        client.pending.lock().unwrap().clear();
+        client.ws_pending().lock().unwrap().clear();
         assert!(matches!(
             client
                 .call("timeout", Value::Null, Duration::from_millis(20))
                 .await,
             Err(CdpError::Timeout { .. })
         ));
-        assert!(client.pending.lock().unwrap().is_empty());
+        assert!(client.ws_pending().lock().unwrap().is_empty());
         let cancelled = client.call("cancelled", Value::Null, Duration::from_secs(10));
         assert!(
             tokio::time::timeout(Duration::from_millis(20), cancelled)
                 .await
                 .is_err()
         );
-        assert!(client.pending.lock().unwrap().is_empty());
+        assert!(client.ws_pending().lock().unwrap().is_empty());
         drop(client);
         peer.abort();
+    }
+
+    #[test]
+    fn ego_user_in_control_is_not_a_connection_fault() {
+        let takeover = CdpError::Ego(
+            "EGO_TASK_SPACE_USER_IN_CONTROL: user is controlling the task space".to_owned(),
+        );
+        assert!(!takeover.is_connection_fault());
+        let transport = CdpError::Ego("ego state 'eval' timed out after 5000 ms".to_owned());
+        assert!(transport.is_connection_fault());
     }
 }
