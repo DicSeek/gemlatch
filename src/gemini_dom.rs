@@ -666,6 +666,20 @@ pub(crate) async fn prepare_prompt(
         cdp.insert_text(" ").await?;
     }
 
+    type_prompt(cdp, selectors, expected_url, text).await?;
+    Ok(PreparedPrompt {
+        url: expected_url.to_owned(),
+        text: text.to_owned(),
+        has_mention: mention.is_some_and(|name| !name.trim().is_empty()),
+    })
+}
+
+async fn type_prompt(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    expected_url: &str,
+    text: &str,
+) -> Result<(), DomError> {
     // Insert prompt text in UTF-8-safe chunks via CDP Input.insertText so Quill/Angular updates.
     let mut start = 0;
     while start < text.len() {
@@ -673,14 +687,17 @@ pub(crate) async fn prepare_prompt(
         while !text.is_char_boundary(end) {
             end -= 1;
         }
+        // The editor can leave the caret short of the end, which would put the next chunk inside
+        // the previous one. Re-check the page and require caret repositioning to succeed.
+        if start > 0 {
+            let current = probe_unblocked_page(cdp, selectors).await?;
+            guard_prompt_page(&current, expected_url, false)?;
+            collapse_caret_to_end_strict(cdp, selectors, &current.url).await?;
+        }
         cdp.insert_text(&text[start..end]).await?;
         start = end;
     }
-    Ok(PreparedPrompt {
-        url: expected_url.to_owned(),
-        text: text.to_owned(),
-        has_mention: mention.is_some_and(|name| !name.trim().is_empty()),
-    })
+    Ok(())
 }
 
 pub(crate) struct PreparedPrompt {
@@ -852,31 +869,99 @@ async fn clear_input(cdp: &CdpClient, selectors: &DomSelectors) -> Result<(), Do
     Ok(())
 }
 
-async fn collapse_caret_to_end(cdp: &CdpClient, selectors: &DomSelectors) -> Result<(), DomError> {
+fn collapse_caret_script(
+    selectors: &DomSelectors,
+    require_selection: bool,
+    expected_url: Option<&str>,
+) -> String {
     let sel_json = serde_json::to_string(&selectors.input).unwrap_or_else(|_| "[]".into());
-    let script = format!(
-        r#"(() => {{
-            {VISIBILITY_HELPER}
-            for (const q of {sel_json}) {{
-                for (const el of document.querySelectorAll(q)) {{
-                    if (isVis(el)) {{
-                        el.focus();
+    let expected_json = serde_json::to_string(&expected_url).unwrap_or_else(|_| "null".into());
+    let check_url = if expected_url.is_some() {
+        r#"if (expectedUrl && window.location && window.location.href !== expectedUrl) return false;"#
+    } else {
+        ""
+    };
+    let verify_script = if require_selection {
+        r#"
+                        if (el.isConnected === false) return false;
+                        if (document.activeElement !== el) return false;
+                        if (expectedUrl && window.location && window.location.href !== expectedUrl) return false;
                         const sel = window.getSelection && window.getSelection();
-                        if (sel && document.createRange) {{
+                        if (!sel || !document.createRange) return false;
+                        const endRange = document.createRange();
+                        endRange.selectNodeContents(el);
+                        endRange.collapse(false);
+                        sel.removeAllRanges();
+                        sel.addRange(endRange);
+                        if (document.activeElement !== el) return false;
+                        if (expectedUrl && window.location && window.location.href !== expectedUrl) return false;
+                        if (sel.rangeCount !== 1 || sel.isCollapsed !== true) return false;
+                        const anchor = sel.anchorNode;
+                        if (!anchor || (anchor !== el && (typeof el.contains !== 'function' || !el.contains(anchor)))) return false;
+                        const actual = typeof sel.getRangeAt === 'function' ? sel.getRangeAt(0) : null;
+                        if (actual) {
+                            const expectedEnd = document.createRange();
+                            expectedEnd.selectNodeContents(el);
+                            expectedEnd.collapse(false);
+                            if (typeof actual.compareBoundaryPoints === 'function' && actual.compareBoundaryPoints(0, expectedEnd) !== 0) {
+                                return false;
+                            }
+                            if (actual.endContainer === el && el.childNodes && actual.endOffset !== el.childNodes.length) {
+                                return false;
+                            }
+                        } else if (anchor === el && el.childNodes && typeof sel.anchorOffset === 'number' && sel.anchorOffset !== el.childNodes.length) {
+                            return false;
+                        }
+                        return true;"#
+    } else {
+        r#"
+                        const sel = window.getSelection && window.getSelection();
+                        if (sel && document.createRange) {
                             const range = document.createRange();
                             range.selectNodeContents(el);
                             range.collapse(false);
                             sel.removeAllRanges();
                             sel.addRange(range);
-                        }}
-                        return true;
+                        }
+                        return true;"#
+    };
+    format!(
+        r#"(() => {{
+            {VISIBILITY_HELPER}
+            const expectedUrl = {expected_json};
+            {check_url}
+            for (const q of {sel_json}) {{
+                for (const el of document.querySelectorAll(q)) {{
+                    if (isVis(el)) {{
+                        el.focus();{verify_script}
                     }}
                 }}
             }}
             return false;
         }})()"#
-    );
-    let _ = cdp.eval_json(&script).await?;
+    )
+}
+
+async fn collapse_caret_to_end(cdp: &CdpClient, selectors: &DomSelectors) -> Result<(), DomError> {
+    let _ = cdp
+        .eval_json(&collapse_caret_script(selectors, false, None))
+        .await?;
+    Ok(())
+}
+
+async fn collapse_caret_to_end_strict(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    expected_url: &str,
+) -> Result<(), DomError> {
+    let moved = cdp
+        .eval_json(&collapse_caret_script(selectors, true, Some(expected_url)))
+        .await?;
+    if moved.as_bool() != Some(true) {
+        return Err(DomError::DispatchBlocked(
+            "could not move caret to end of prompt editor",
+        ));
+    }
     Ok(())
 }
 
@@ -1899,6 +1984,224 @@ mod tests {
             !send_observed(&bound, &after, &prepared),
             "a bound chat may not switch to a different chat"
         );
+    }
+
+    #[tokio::test]
+    async fn long_prompt_rechecks_page_and_moves_caret_before_each_later_chunk() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        async fn run_with(
+            caret_reply: &'static str,
+            probe_url: &'static str,
+        ) -> (Result<(), DomError>, Vec<String>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = calls.clone();
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let req: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    let id = req["id"].as_u64().unwrap();
+                    let method = req["method"].as_str().unwrap_or("");
+                    let result = if method == "Input.insertText" {
+                        let chunk = req["params"]["text"].as_str().unwrap_or("");
+                        log.lock()
+                            .unwrap()
+                            .push(format!("insert:{}", chunk.len()));
+                        serde_json::json!({})
+                    } else {
+                        let expr = req["params"]["expression"].as_str().unwrap_or("");
+                        if expr.contains("selectNodeContents") {
+                            log.lock().unwrap().push("caret".into());
+                            serde_json::json!({
+                                "result": { "type": "object", "value": serde_json::from_str::<serde_json::Value>(caret_reply).unwrap() }
+                            })
+                        } else {
+                            log.lock().unwrap().push("probe".into());
+                            let probe = serde_json::to_value(PageProbe {
+                                url: probe_url.into(),
+                                logged_in: true,
+                                input_ready: true,
+                                send_enabled: true,
+                                ..Default::default()
+                            })
+                            .unwrap();
+                            serde_json::json!({ "result": { "type": "object", "value": probe } })
+                        }
+                    };
+                    let reply = serde_json::json!({ "id": id, "result": result });
+                    ws.send(Message::Text(reply.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+            });
+            let cdp = CdpClient::connect(&format!("ws://{addr}"), Duration::from_secs(5))
+                .await
+                .unwrap();
+            let prompt = "a".repeat(2500);
+            let res = type_prompt(
+                &cdp,
+                &DomSelectors::default(),
+                "https://gemini.google.com/app",
+                &prompt,
+            )
+            .await;
+            let recorded = calls.lock().unwrap().clone();
+            (res, recorded)
+        }
+
+        let (ok, calls) = run_with("true", "https://gemini.google.com/app").await;
+        assert!(ok.is_ok(), "unexpected error: {ok:?}");
+        assert_eq!(calls, vec!["insert:2048", "probe", "caret", "insert:452"]);
+
+        let (caret_failed, calls) = run_with("false", "https://gemini.google.com/app").await;
+        assert!(matches!(caret_failed, Err(DomError::DispatchBlocked(_))));
+        assert_eq!(calls, vec!["insert:2048", "probe", "caret"]);
+
+        let (navigated, calls) = run_with("true", "https://gemini.google.com/app/other").await;
+        assert!(matches!(navigated, Err(DomError::DispatchBlocked(_))));
+        assert_eq!(calls, vec!["insert:2048", "probe"]);
+    }
+
+    #[test]
+    fn collapse_caret_script_requires_selection_and_collapses_to_end() {
+        let script = collapse_caret_script(
+            &DomSelectors::default(),
+            true,
+            Some("https://gemini.google.com/app"),
+        );
+        let harness = format!(
+            r#"
+            const assert = (ok, msg) => {{ if (!ok) throw new Error(msg); }};
+            const makeEl = (overrides = {{}}) => ({{
+                isConnected: true,
+                focused: false,
+                offsetParent: {{}},
+                contains: (node) => node === el,
+                getBoundingClientRect: () => ({{ width: 100, height: 40 }}),
+                getClientRects: () => [{{ width: 100, height: 40 }}],
+                focus() {{ this.focused = true; globalThis.document.activeElement = this; }},
+                ...overrides,
+            }});
+            globalThis.getComputedStyle = () => ({{ display: 'block', visibility: 'visible', opacity: '1' }});
+            let el = makeEl();
+            let added = null;
+            let removed = false;
+            const makeSel = (overrides = {{}}) => ({{
+                rangeCount: 1,
+                isCollapsed: true,
+                anchorNode: el,
+                removeAllRanges() {{ removed = true; }},
+                addRange(r) {{ added = r; }},
+                ...overrides,
+            }});
+            const reset = (url = 'https://gemini.google.com/app', sel = makeSel()) => {{
+                added = null;
+                removed = false;
+                globalThis.document = {{
+                    activeElement: null,
+                    querySelectorAll: () => [el],
+                    createRange: () => ({{
+                        selected: null, collapsed: null,
+                        selectNodeContents(node) {{ this.selected = node; }},
+                        collapse(toStart) {{ this.collapsed = toStart; }},
+                    }}),
+                }};
+                globalThis.window = {{
+                    location: {{ href: url }},
+                    getSelection: () => sel,
+                }};
+            }};
+
+            // Happy path
+            el = makeEl(); reset();
+            assert(({script}) === true, 'expected true with visible connected editor, focus and collapsed selection');
+            assert(el.focused && removed && added && added.selected === el && added.collapsed === false, 'expected range collapsed to end');
+
+            // Detached editor
+            el = makeEl({{ isConnected: false }}); reset();
+            assert(({script}) === false, 'expected false for detached editor');
+
+            // Ignored focus (both null and another element)
+            el = makeEl({{ focus() {{}} }}); reset();
+            assert(({script}) === false, 'expected false when focus is a no-op with null activeElement');
+            el = makeEl({{ focus() {{ globalThis.document.activeElement = {{}}; }} }}); reset();
+            assert(({script}) === false, 'expected false when focus moves to another element');
+
+            // Focus lost during addRange
+            el = makeEl(); reset('https://gemini.google.com/app', makeSel({{ addRange(r) {{ added = r; globalThis.document.activeElement = {{}}; }} }}));
+            assert(({script}) === false, 'expected false when focus is lost during addRange');
+
+            // Empty selection after addRange
+            el = makeEl(); reset('https://gemini.google.com/app', makeSel({{ rangeCount: 0 }}));
+            assert(({script}) === false, 'expected false when rangeCount is 0');
+
+            // Uncollapsed selection
+            el = makeEl(); reset('https://gemini.google.com/app', makeSel({{ isCollapsed: false }}));
+            assert(({script}) === false, 'expected false when selection is not collapsed');
+
+            // Collapsed at wrong offset (0 of 3)
+            el = makeEl({{ childNodes: [{{}}, {{}}, {{}}] }});
+            reset('https://gemini.google.com/app', makeSel({{
+                anchorOffset: 0,
+                getRangeAt: () => ({{ endContainer: el, endOffset: 0 }}),
+            }}));
+            assert(({script}) === false, 'expected false when caret collapses to offset 0 of 3');
+
+            // Live range mutated by addRange must not compare against itself
+            el = makeEl({{ childNodes: [{{}}, {{}}, {{}}] }});
+            reset('https://gemini.google.com/app', makeSel({{
+                anchorOffset: 3,
+                addRange(r) {{
+                    added = r;
+                    r.endContainer = el;
+                    r.endOffset = this.anchorOffset = 0;
+                    r.compareBoundaryPoints = (_, other) => r.endOffset - (other.endOffset ?? 3);
+                }},
+                getRangeAt() {{ return added; }},
+            }}));
+            assert(({script}) === false, 'expected false when addRange mutates supplied live range to offset 0 of 3');
+
+            // Missing Selection API
+            el = makeEl(); reset('https://gemini.google.com/app', null);
+            assert(({script}) === false, 'expected false when selection API is missing');
+
+            // Conversation switched during focus (must not mutate selection)
+            el = makeEl({{ focus() {{ globalThis.document.activeElement = this; globalThis.window.location.href = 'https://gemini.google.com/app/other'; }} }}); reset();
+            assert(({script}) === false && !removed && !added, 'expected false and no selection mutation when location changes during focus');
+
+            // Conversation switched during addRange
+            el = makeEl(); reset('https://gemini.google.com/app', makeSel({{ addRange(r) {{ added = r; globalThis.window.location.href = 'https://gemini.google.com/app/other'; }} }}));
+            assert(({script}) === false, 'expected false when location changes during addRange');
+
+            // Conversation already wrong before focus (must not focus or mutate selection)
+            el = makeEl(); reset('https://gemini.google.com/app/other');
+            assert(({script}) === false && !el.focused && !removed && !added, 'expected false with no focus or selection mutation on wrong URL');
+
+            // No visible editor
+            el = makeEl(); reset();
+            globalThis.document.querySelectorAll = () => [];
+            assert(({script}) === false, 'expected false when no visible editor exists');
+            "#
+        );
+        match std::process::Command::new("node")
+            .arg("-e")
+            .arg(harness)
+            .output()
+        {
+            Ok(out) => assert!(
+                out.status.success(),
+                "node failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("Node.js unavailable; skipping JS behavioral check.");
+            }
+            Err(err) => panic!("failed to run node: {err}"),
+        }
     }
 
     #[test]
