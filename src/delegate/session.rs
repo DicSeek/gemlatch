@@ -160,6 +160,17 @@ pub(super) fn classify_http_error(err: &LocalHttpError, context: &str) -> Delega
 
 pub(super) fn classify_dom_error(err: DomError) -> DelegateError {
     crate::error_log::record_dom_error("gemini_dom", &err);
+    if let DomError::ModelCandidatesMismatch { available, .. } = &err
+        && let Some(label) = available
+            .iter()
+            .find(|label| crate::gemini_dom::has_model_limit_marker(label))
+    {
+        let clean = crate::gemini_dom::clean_limit_label(label);
+        return DelegateError::new(
+            DelegateErrorKind::RateLimited,
+            format!("{err} (quota limit: {clean})"),
+        );
+    }
     let kind = match &err {
         DomError::UiModeMismatch { .. }
         | DomError::ModelMismatch { .. }

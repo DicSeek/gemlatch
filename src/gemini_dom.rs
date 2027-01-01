@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::cdp::{CdpClient, CdpError};
+use crate::cdp::{CdpClient, CdpError, CdpTarget};
 use crate::delegate::{gemini_tab_urls_match, is_specific_gemini_chat_url};
 use crate::task_bus::{ReportStatus, result_delimiters};
 
@@ -87,9 +87,11 @@ impl Default for DomSelectors {
                 "div[role=\"textbox\"][contenteditable=\"true\"]".into(),
             ],
             send_button: vec![
-                "button[aria-label*=\"Send\"]".into(),
-                "button[aria-label*=\"发送\"]".into(),
-                "button[aria-label*=\"提交\"]".into(),
+                "button[aria-label=\"Send message\"]".into(),
+                "button[aria-label=\"Send\"]".into(),
+                "button[aria-label=\"发送消息\"]".into(),
+                "button[aria-label=\"发送\"]".into(),
+                "button[aria-label=\"提交\"]".into(),
                 "button[data-test-id=\"send-button\"]".into(),
                 "button.send-button".into(),
             ],
@@ -141,6 +143,9 @@ impl Default for DomSelectors {
             model_picker: vec![
                 "button[data-test-id=\"bard-mode-menu-button\"]".into(),
                 "button[aria-label*=\"mode picker\"]".into(),
+                "button[aria-label*=\"模式选择器\"]".into(),
+                "button[aria-label*=\"模式选择\"]".into(),
+                "button[aria-label*=\"模型选择\"]".into(),
             ],
             model_option: vec![
                 "[role=\"menuitemradio\"]".into(),
@@ -1062,6 +1067,16 @@ async fn click_send_button(
     let script = format!(
         r#"(() => {{
             {VISIBILITY_HELPER}
+            const isUsableSend = (btn) => {{
+                if (!isVis(btn)) return false;
+                if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return false;
+                const st = getComputedStyle(btn);
+                if (st.pointerEvents === 'none' || parseFloat(st.opacity) === 0) return false;
+                if (btn.closest && btn.closest('bard-sidenav, side-navigation-content, nav, [role="navigation"], conversation-list, [data-test-id="all-conversations"], [role="dialog"], .cdk-overlay-pane')) return false;
+                const label = btn.getAttribute('aria-label') || '';
+                if (/^more options/i.test(label) || /更多选项/.test(label)) return false;
+                return true;
+            }};
             const sel = {sel_json};
             const actual = new URL(location.href);
             const expected = new URL({expected_url});
@@ -1083,15 +1098,27 @@ async fn click_send_button(
             const text = normal(input.innerText || '');
             const prompt = normal({expected_text});
             if (!prompt || (text !== prompt && (!{has_mention} || !text.endsWith(' ' + prompt)))) return false;
+            const ir = input.getBoundingClientRect();
+            const candidates = [];
+            const seen = new Set();
             for (const q of sel.send_button) {{
                 for (const btn of document.querySelectorAll(q)) {{
-                    if (isVis(btn) && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {{
-                        btn.click();
-                        return true;
+                    if (seen.has(btn) || !isUsableSend(btn)) continue;
+                    seen.add(btn);
+                    const r = btn.getBoundingClientRect();
+                    let score = candidates.length;
+                    if (ir) {{
+                        const dy = Math.abs((r.top + r.height / 2) - (ir.top + ir.height / 2));
+                        const dx = Math.abs((r.left + r.width / 2) - ir.right);
+                        score = dy + dx;
                     }}
+                    candidates.push({{ btn, score, order: candidates.length }});
                 }}
             }}
-            return false;
+            if (!candidates.length) return false;
+            candidates.sort((a, b) => a.score - b.score || a.order - b.order);
+            candidates[0].btn.click();
+            return true;
         }})()"#
     );
     cdp.eval_json(&script)
@@ -1134,6 +1161,47 @@ pub fn ui_mode_matches(observed: Option<&str>, expected: &str) -> bool {
     observed.is_some_and(|obs| obs.trim().eq_ignore_ascii_case(exp))
 }
 
+fn canonical_model_name(text: &str) -> Option<&'static str> {
+    let tokens = normalized_tokens(text);
+    if tokens
+        .iter()
+        .any(|t| matches!(t.as_str(), "hydrogen" | "氢" | "氫"))
+    {
+        return Some("Hydrogen");
+    }
+    if tokens.iter().any(|t| matches!(t.as_str(), "helium" | "氦")) {
+        return Some("Helium");
+    }
+    let lower = text.to_lowercase();
+    if lower.contains("更深入的分析")
+        || lower.contains("更深入分析")
+        || lower.contains("深入分析")
+        || lower.contains("deeper analysis")
+        || lower.contains("neon")
+    {
+        return Some("Neon");
+    }
+    if lower.contains("代码和复杂工作")
+        || lower.contains("code & complex work")
+        || lower.contains("carbon")
+    {
+        return Some("Carbon");
+    }
+    let first = lower
+        .lines()
+        .map(|line| line.trim())
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if first == "自动"
+        || first == "auto"
+        || lower.contains("根据需求调整回答")
+        || lower.contains("adapts to your needs")
+    {
+        return Some("Auto");
+    }
+    None
+}
+
 pub fn web_model_matches(observed: Option<&str>, expected: &str) -> bool {
     let exp_tokens = normalized_tokens(expected);
     if exp_tokens.is_empty() {
@@ -1143,9 +1211,16 @@ pub fn web_model_matches(observed: Option<&str>, expected: &str) -> bool {
         return false;
     };
     let obs_tokens = normalized_tokens(obs);
-    exp_tokens
+    let direct = exp_tokens
         .iter()
-        .all(|needle| obs_tokens.iter().any(|hay| hay == needle))
+        .all(|needle| obs_tokens.iter().any(|hay| hay == needle));
+    if direct {
+        return true;
+    }
+    match (canonical_model_name(expected), canonical_model_name(obs)) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    }
 }
 
 async fn locate_mode_button_point(
@@ -1205,6 +1280,8 @@ async fn locate_model_picker_point(
 
 const DISABLED_OPTION_HELPER: &str = r#"const isDisabledOption = (el) => {
     if (!el) return true;
+    const limitLabel = String(el.innerText || el.getAttribute('aria-label') || '').toLowerCase();
+    if (/limit resets|用量限额重置时间|限额重置时间|额度将于.*重置/.test(limitLabel)) return true;
     if (el.disabled === true || el.hasAttribute('disabled')) return true;
     if (el.getAttribute('aria-disabled') === 'true') return true;
     if (el.classList && (el.classList.contains('mat-mdc-menu-item-disabled') || el.classList.contains('disabled'))) return true;
@@ -1227,26 +1304,47 @@ async fn locate_model_option_point(
     let sel_json = serde_json::to_string(&selectors.model_option).unwrap_or_else(|_| "[]".into());
     let tokens_json =
         serde_json::to_string(&normalized_tokens(expected_model)).unwrap_or_else(|_| "[]".into());
+    let expected_canon_json =
+        serde_json::to_string(&canonical_model_name(expected_model).map(str::to_lowercase))
+            .unwrap_or_else(|_| "null".into());
     let click_flag = if dom_click { "true" } else { "false" };
     let script = format!(
         r#"(() => {{
             {VISIBILITY_HELPER}
             {DISABLED_OPTION_HELPER}
             const needles = {tokens_json};
-            if (!needles.length) return null;
+            const expectedCanon = {expected_canon_json};
+            if (!needles.length && !expectedCanon) return null;
             const tokenize = (s) => (s || '').toLowerCase().split(/[^\p{{L}}\p{{N}}]+/u).filter(Boolean);
+            const canonicalModel = (text) => {{
+                const t = String(text || '').toLowerCase();
+                const tokens = tokenize(t);
+                if (tokens.some(token => ['hydrogen', '氢', '氫'].includes(token))) return 'hydrogen';
+                if (tokens.some(token => ['helium', '氦'].includes(token))) return 'helium';
+                if (t.includes('更深入的分析') || t.includes('更深入分析') || t.includes('深入分析') || t.includes('deeper analysis') || t.includes('neon')) return 'neon';
+                if (t.includes('代码和复杂工作') || t.includes('code & complex work') || t.includes('carbon')) return 'carbon';
+                const first = t.split(/\r?\n/).map(s => s.trim()).find(Boolean) || '';
+                if (first === '自动' || first === 'auto' || t.includes('根据需求调整回答') || t.includes('adapts to your needs')) return 'auto';
+                return null;
+            }};
             const visOptions = [];
             for (const q of {sel_json}) {{
                 for (const el of document.querySelectorAll(q)) {{
                     if (!isVis(el) || isDisabledOption(el)) continue;
                     const st = getComputedStyle(el);
                     if (st.opacity === '0' || st.pointerEvents === 'none') continue;
-                    const toks = tokenize(el.innerText || el.getAttribute('aria-label') || '');
-                    visOptions.push({{ el, toks }});
+                    const text = [el.innerText, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-tooltip')]
+                        .filter(Boolean).join(String.fromCharCode(10));
+                    visOptions.push({{ el, toks: tokenize(text), text }});
                 }}
             }}
+            // Match by visible localized labels only. Never rely on data-mode-id or other generated IDs.
+            const byCanon = visOptions.find(({{ text }}) => {{
+                const canon = canonicalModel(text);
+                return !!(expectedCanon && canon && canon === expectedCanon);
+            }});
             const exact = visOptions.find(({{ toks }}) => toks.length === needles.length && needles.every((n, i) => toks[i] === n));
-            const matched = exact || visOptions.find(({{ toks }}) => needles.every(n => toks.includes(n)));
+            const matched = byCanon || exact || visOptions.find(({{ toks }}) => needles.length > 0 && needles.every(n => toks.includes(n)));
             if (matched) {{
                 if (typeof matched.el.scrollIntoView === 'function') {{
                     matched.el.scrollIntoView({{ block: 'center', inline: 'center' }});
@@ -1573,6 +1671,128 @@ pub async fn ensure_web_model_candidates(
         available: last_available,
         observed: final_probe.web_model,
     })
+}
+
+pub(crate) fn has_model_limit_marker(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    [
+        "limit resets",
+        "limit reached",
+        "用量限额重置时间",
+        "限额重置时间",
+        "已达到上限",
+        "达到上限",
+        "额度将于",
+        "重置时间",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+pub fn clean_limit_label(label: &str) -> String {
+    label.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Open the Gemini model picker, read the visible option states, and close it again.
+pub async fn inspect_model_option_states(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+) -> Result<Vec<ModelOptionState>, DomError> {
+    let _ = cdp.bring_to_front().await;
+    let states = open_model_picker_options(cdp, selectors).await?;
+    let _ = cdp.press_key("Escape", "Escape", 27).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    Ok(states)
+}
+
+/// Read-only preflight: check existing Gemini app tabs for the requested model(s) being
+/// disabled with a quota-reset label. Returns the limit label when every requested candidate
+/// is unavailable due to quota, so callers can stop *before* opening a tab or creating a chat.
+pub async fn detect_preflight_model_limit(
+    targets: &[CdpTarget],
+    selectors: &DomSelectors,
+    candidates: &[String],
+) -> Option<String> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let pages: Vec<&CdpTarget> = targets
+        .iter()
+        .filter(|t| {
+            t.target_type == "page"
+                && t.web_socket_debugger_url.is_some()
+                && t.url.starts_with("https://gemini.google.com/")
+                && t.url.contains("/app")
+        })
+        .collect();
+    for page in pages {
+        let Some(ws_url) = page.web_socket_debugger_url.as_deref() else {
+            continue;
+        };
+        let Ok(cdp) = CdpClient::connect(ws_url, Duration::from_secs(2)).await else {
+            continue;
+        };
+        let Ok(Ok(probe)) =
+            tokio::time::timeout(Duration::from_secs(3), probe_page(&cdp, selectors)).await
+        else {
+            continue;
+        };
+        if probe.login_redirect || probe.captcha_required || probe.generating || !probe.input_ready
+        {
+            continue;
+        }
+        let Ok(Ok(states)) = tokio::time::timeout(
+            Duration::from_secs(8),
+            inspect_model_option_states(&cdp, selectors),
+        )
+        .await
+        else {
+            continue;
+        };
+        if states.is_empty() {
+            // Fallback when the model picker is not mounted (for example in Task mode):
+            // inspect visible quota banners on this ready tab.
+            if let Ok(val) = cdp
+                .eval_json(
+                    r#"(() => {
+                        const nodes = [...document.querySelectorAll('.inline-upgrade-banner-row, .inline-upgrade-banner-text, .ai-credits-input-plate-indicator, [role="alert"]')]
+                            .filter(el => el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0);
+                        for (const n of nodes) {
+                            const text = (n.innerText || '').replace(/\s+/g, ' ').trim();
+                            if (/(limit resets|limit reached|用量限额重置时间|已达到上限|达到上限|额度将于|重置时间|try again in)/i.test(text)) {
+                                return text.slice(0, 200);
+                            }
+                        }
+                        return null;
+                    })()"#,
+                )
+                .await
+                && let Some(text) = val.as_str()
+                && !text.trim().is_empty()
+            {
+                return Some(clean_limit_label(text));
+            }
+            continue;
+        }
+        if !pick_selectable_candidates(candidates, &states).is_empty() {
+            return None;
+        }
+        let limit_label = states
+            .iter()
+            .filter(|opt| {
+                opt.disabled
+                    && candidates
+                        .iter()
+                        .any(|c| web_model_matches(Some(opt.label.as_str()), c))
+            })
+            .map(|opt| opt.label.as_str())
+            .find(|label| has_model_limit_marker(label));
+        if let Some(label) = limit_label {
+            return Some(clean_limit_label(label));
+        }
+        return None;
+    }
+    None
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -2290,6 +2510,40 @@ mod tests {
         assert!(!web_model_matches(Some("Neon"), "Hydrogen"));
         assert!(!web_model_matches(Some("Neon Medium"), "Hydrogen"));
         assert!(!web_model_matches(None, "Hydrogen"));
+    }
+
+    #[test]
+    fn default_send_button_selectors_are_specific() {
+        let selectors = DomSelectors::default().send_button;
+        assert!(selectors.iter().any(|s| s.contains("Send message")));
+        assert!(!selectors.iter().any(|s| s.contains("aria-label*=\"Send\"")));
+        assert!(!selectors.iter().any(|s| s.contains("aria-label*=\"发送\"")));
+    }
+
+    #[test]
+    fn localized_model_labels_match_without_dom_ids() {
+        assert_eq!(canonical_model_name("Neon"), Some("Neon"));
+        assert_eq!(
+            canonical_model_name("更深入的分析\n用量限额重置时间：12月17日 19:18"),
+            Some("Neon")
+        );
+        assert_eq!(canonical_model_name("Deeper analysis 4 Neon"), Some("Neon"));
+        assert_eq!(canonical_model_name("日常帮助"), None);
+        assert_eq!(canonical_model_name("日常帮助 氦"), Some("Helium"));
+        assert_eq!(canonical_model_name("日常帮助 氢"), Some("Hydrogen"));
+        assert_eq!(canonical_model_name("自动"), Some("Auto"));
+        assert_eq!(canonical_model_name("代码和复杂工作"), Some("Carbon"));
+        assert!(web_model_matches(Some("更深入的分析"), "Neon"));
+        assert!(!web_model_matches(Some("更深入的分析"), "Hydrogen"));
+        assert!(web_model_matches(Some("自动"), "Auto"));
+        assert!(!web_model_matches(Some("日常帮助"), "Neon"));
+        assert!(!web_model_matches(Some("日常帮助"), "Helium"));
+        assert!(web_model_matches(Some("日常帮助 氦"), "Helium"));
+        assert!(web_model_matches(Some("日常幫助 氦"), "Helium"));
+        assert!(web_model_matches(Some("Everyday help Helium"), "氦"));
+        assert!(web_model_matches(Some("日常帮助 氢"), "Hydrogen"));
+        assert!(web_model_matches(Some("日常幫助 氫"), "Hydrogen"));
+        assert!(web_model_matches(Some("Everyday help Hydrogen"), "氢"));
     }
 
     #[test]
