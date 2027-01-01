@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use crate::clock::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 
-use crate::cdp::{CdpClient, CdpTarget, activate_tab, close_tab, list_targets};
+use crate::cdp::{CdpClient, CdpError, CdpTarget, activate_tab, close_tab, list_targets};
 use crate::gemini_dom::{
     DomError, DomSelectors, PageProbe, SentinelDone, attach_files_bound, click_stop_and_wait_idle,
     ensure_ui_mode, ensure_web_model_candidates, extract_nonce_result, parse_sentinel,
@@ -173,6 +173,9 @@ impl DelegatePage<'_> {
     }
 
     async fn bound_reply(&self) -> Option<String> {
+        if self.web_meta.send_phase.as_deref() == Some("send_state_unknown") {
+            return None;
+        }
         let (probe, reply) = probe_page_with_reply(&self.cdp, self.selectors)
             .await
             .ok()?;
@@ -187,7 +190,8 @@ impl DelegatePage<'_> {
 
     async fn cdp_monitor_error(&self, err: DomError) -> DelegateError {
         handle_dispatch_error(self.opts, self.task_id, true).await;
-        classify_dom_error(err).with_send_phase("sent")
+        let phase = self.web_meta.send_phase.as_deref().unwrap_or("sent");
+        classify_dom_error(err).with_send_phase(phase)
     }
 
     fn session(&self, target_id: String) -> DelegateSession {
@@ -326,6 +330,12 @@ impl DelegatePage<'_> {
             self.allow_created_chat = false;
             self.current_url = candidate.to_owned();
         }
+        if self.web_meta.send_phase.as_deref() == Some("send_state_unknown") {
+            if observed_task_id != Some(self.task_id) {
+                return false;
+            }
+            self.web_meta.send_phase = Some("sent".into());
+        }
         maybe_update_session_chat_url(
             self.opts.persist_session,
             self.workspace_root,
@@ -407,23 +417,6 @@ async fn handle_dispatch_error(opts: &DelegateOptions, task_id: &str, blocking: 
         )
         .await;
     }
-}
-
-async fn dispatch_claimed(port: u16, task_id: &str) -> bool {
-    let route = format!("/local/tasks/{task_id}");
-    for attempt in 0..3 {
-        if attempt != 0 {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-        }
-        if let Ok(snapshot) =
-            get_json::<TaskEnvelope>(port, &route, Duration::from_millis(400)).await
-            && snapshot.task.task_id == task_id
-            && snapshot.task.claimed_at.is_some()
-        {
-            return true;
-        }
-    }
-    false
 }
 
 fn paused_before_send() -> DelegateError {
@@ -1176,7 +1169,6 @@ pub(super) async fn execute_prepared(
             ));
         }
         Some(Ok(baseline)) => {
-            page.web_meta.send_phase = Some("sent".into());
             page.web_meta.target_id = Some(target.id.clone());
             ui_guard.release_after_send(opts.launch_stagger_ms).await;
             baseline
@@ -1647,19 +1639,10 @@ impl DelegatePage<'_> {
             if matches!(err, DomError::ApprovalRequired { .. }) {
                 return Err(StartError::from_dom(err));
             }
-            if !dispatch_claimed(opts.port, task_id).await {
-                return Err(StartError::Delegate(
-                    DelegateError::new(
-                        DelegateErrorKind::CdpUnavailable,
-                        format!("failed to confirm trigger prompt: {err}"),
-                    )
-                    .with_send_phase("send_state_unknown"),
-                ));
-            }
-            // The exact task was claimed despite the missing page acknowledgement.
-            // A known fresh landing may now bind the created chat once, but only
-            // when that page also exposes our exact task ID in its user turn.
+            // The click may have reached Gemini. Keep the original task available
+            // and let the watchdog observe its page receipt and gateway state.
             *allow_created_chat = is_fresh_gemini_app_url(current_url);
+            return Ok(baseline);
         }
         web_meta.send_phase = Some("sent".into());
         if let Err(error) = patch_batch_item(opts, None, None, None, Some("sent"), None, None).await
@@ -2021,6 +2004,37 @@ impl AcceptanceDeadline {
     }
 }
 
+/// Returns true when a probe failure after an ambiguous send indicates a permanent
+/// disconnect, closed target, or configuration error rather than a transient
+/// navigation/evaluation blip while Gemini Web settles.
+fn is_fatal_receipt_probe_error(err: &DomError) -> bool {
+    match err {
+        DomError::Cdp(cdp_err) => match cdp_err {
+            CdpError::Closed
+            | CdpError::Ws(_)
+            | CdpError::Http(_)
+            | CdpError::NonLoopbackWs(_)
+            | CdpError::ResourceLimit { .. } => true,
+            CdpError::Protocol(detail) => {
+                let lower = detail.to_ascii_lowercase();
+                [
+                    "target closed",
+                    "no target with given id",
+                    "session with given id not found",
+                    "inspected target navigated or closed",
+                    "connection closed",
+                    "websocket",
+                ]
+                .iter()
+                .any(|marker| lower.contains(marker))
+            }
+            CdpError::Timeout { .. } | CdpError::JsException(_) => false,
+        },
+        DomError::Selectors(_) => true,
+        _ => false,
+    }
+}
+
 async fn watchdog_loop(
     mut page: DelegatePage<'_>,
     mut baseline: ReplyBaseline,
@@ -2103,6 +2117,7 @@ async fn watchdog_loop(
                 .await
                 {
                     if env.task.status.is_terminal() {
+                        page.refresh_chat_url(session, last_saved_url).await;
                         return Ok(build_final_report(
                             &page.report_context(Some(&env)),
                             env.task.status,
@@ -2159,6 +2174,7 @@ async fn watchdog_loop(
             }
         };
 
+        let receipt_pending = page.web_meta.send_phase.as_deref() == Some("send_state_unknown");
         let bound_probe = probe_res.as_ref().is_ok_and(|probe| {
             page.observe_chat_url(
                 &probe.value.url,
@@ -2168,6 +2184,10 @@ async fn watchdog_loop(
             )
         });
 
+        if receipt_pending && bound_probe {
+            let _ = patch_batch_item(page.opts, None, None, None, Some("sent"), None, None).await;
+        }
+
         let task =
             wait_res.map_err(|err| classify_http_error(&err, "Gateway observation failed"))?;
         let env = task.value;
@@ -2175,7 +2195,9 @@ async fn watchdog_loop(
         if env.task.status.is_terminal() {
             page.refresh_chat_url(session, last_saved_url).await;
             let status = env.task.status;
-            let reply = if has_partial_output(status) {
+            let reply = if has_partial_output(status)
+                && page.web_meta.send_phase.as_deref() != Some("send_state_unknown")
+            {
                 let preview = if bound_probe {
                     probe_res
                         .as_ref()
@@ -2216,6 +2238,10 @@ async fn watchdog_loop(
 
         let probe = match probe_res {
             Ok(probe) => probe,
+            Err(err) if receipt_pending && !is_fatal_receipt_probe_error(&err) => {
+                sleep_remainder(iter_started, Duration::from_millis(500)).await;
+                continue;
+            }
             Err(err) => return Err(page.cdp_monitor_error(err).await),
         };
         if !bound_probe {
@@ -3073,5 +3099,43 @@ mod tests {
             super::extract_approval_tool("Let Gemini use rm -rf /; bad?"),
             None
         );
+    }
+
+    #[test]
+    fn fatal_receipt_probe_error_distinguishes_disconnects_from_transient_blips() {
+        use crate::cdp::CdpError;
+        use crate::gemini_dom::DomError;
+
+        assert!(super::is_fatal_receipt_probe_error(&DomError::Cdp(
+            CdpError::Closed
+        )));
+        assert!(super::is_fatal_receipt_probe_error(&DomError::Cdp(
+            CdpError::Protocol("Target closed".into())
+        )));
+        assert!(super::is_fatal_receipt_probe_error(&DomError::Cdp(
+            CdpError::Protocol("No target with given id".into())
+        )));
+        assert!(super::is_fatal_receipt_probe_error(&DomError::Cdp(
+            CdpError::Protocol("Session with given id not found".into())
+        )));
+        assert!(super::is_fatal_receipt_probe_error(&DomError::Selectors(
+            "bad toml".into()
+        )));
+
+        assert!(!super::is_fatal_receipt_probe_error(&DomError::Cdp(
+            CdpError::Timeout {
+                method: "Runtime.evaluate".into(),
+                timeout_ms: 2500,
+            }
+        )));
+        assert!(!super::is_fatal_receipt_probe_error(&DomError::Cdp(
+            CdpError::Protocol("Execution context was destroyed".into())
+        )));
+        assert!(!super::is_fatal_receipt_probe_error(&DomError::Cdp(
+            CdpError::Protocol("Cannot find default execution context".into())
+        )));
+        assert!(!super::is_fatal_receipt_probe_error(&DomError::Cdp(
+            CdpError::JsException("transient".into())
+        )));
     }
 }
